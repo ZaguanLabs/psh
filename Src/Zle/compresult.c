@@ -1925,10 +1925,10 @@ asklist(void)
 
 	zsetterm();
 	l = (listdat.nlist > 0 ?
-	     fprintf(shout, "zsh: do you wish to see all %d possibilities (%d lines)? ",
-		     listdat.nlist, listdat.nlines) :
-	     fprintf(shout, "zsh: do you wish to see all %d lines? ",
-		     listdat.nlines));
+	     fprintf(shout, "%s: do you wish to see all %d possibilities (%d lines)? ",
+		     shell_diag_name(), listdat.nlist, listdat.nlines) :
+	     fprintf(shout, "%s: do you wish to see all %d lines? ",
+		     shell_diag_name(), listdat.nlines));
 	qup = ((l + zterm_columns - 1) / zterm_columns) - 1;
 	fflush(shout);
 	if (!getzlequery()) {

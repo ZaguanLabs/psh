@@ -2705,9 +2705,10 @@ listlist(LinkList l)
 
 	zsetterm();
 	l = (num > 0 ?
-	     fprintf(shout, "zsh: do you wish to see all %d possibilities (%d lines)? ",
-		     num, nlines) :
-	     fprintf(shout, "zsh: do you wish to see all %d lines? ", nlines));
+	     fprintf(shout, "%s: do you wish to see all %d possibilities (%d lines)? ",
+		     shell_diag_name(), num, nlines) :
+	     fprintf(shout, "%s: do you wish to see all %d lines? ",
+		     shell_diag_name(), nlines));
 	qup = ((l + zterm_columns - 1) / zterm_columns) - 1;
 	fflush(shout);
 	if (!getzlequery()) {

@@ -392,7 +392,8 @@ cond_pcre_match(char **a, int id)
 		 * r > 0 => (r-1) substrings found; r==1 => no substrings
 		 */
     		if (r==0) {
-		    zwarn("reportable zsh problem: pcre2_match() returned 0");
+		    zwarn("reportable %s problem: pcre2_match() returned 0",
+			  shell_diag_name());
 		    return_value = 1;
 		    break;
 		}

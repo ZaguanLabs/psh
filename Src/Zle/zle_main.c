@@ -1447,8 +1447,12 @@ execzlefunc(Thingy func, char **args, int set_bindk, int set_lbindk)
 	 */
 	if (keybuf[0] == eofchar && !keybuf[1] && args == zlenoargs &&
 	    !zlell && isfirstln && (zlereadflags & ZLRF_IGNOREEOF)) {
-	    showmsg((!islogin) ? "zsh: use 'exit' to exit." :
-		    "zsh: use 'logout' to logout.");
+	    int is_psh = (strcmp(shell_diag_name(), "psh") == 0);
+	    showmsg((!islogin)
+		    ? (is_psh ? "psh: use 'exit' to exit."
+			      : "zsh: use 'exit' to exit.")
+		    : (is_psh ? "psh: use 'logout' to logout."
+			      : "zsh: use 'logout' to logout."));
 	    use_exit_printed = 1;
 	    eofsent = 1;
 	    ret = 1;

@@ -54,6 +54,33 @@ mod_export char *scriptname;     /* is sometimes a function name */
 /**/
 mod_export char *scriptfilename;
 
+/*
+ * Shell name for user-facing diagnostic and prompt prefixes.
+ * Uses "psh" when invoked as psh (including psh-* and rpsh), and keeps
+ * upstream "zsh" when invoked as zsh or under sh/ksh/csh ARGV0 emulation
+ * so zsh symlinks and upstream tests retain exact Zsh stderr prefixes.
+ */
+static const char *shell_diag_prefix = "zsh";
+
+/**/
+void
+init_shell_diag_name(const char *name)
+{
+    if (name && (strcmp(name, "psh") == 0 ||
+		 strncmp(name, "psh-", 4) == 0 ||
+		 strcmp(name, "rpsh") == 0))
+	shell_diag_prefix = "psh";
+    else
+	shell_diag_prefix = "zsh";
+}
+
+/**/
+mod_export const char *
+shell_diag_name(void)
+{
+    return shell_diag_prefix;
+}
+
 /* != 0 if we are in a new style completion function */
 
 /**/
@@ -168,7 +195,7 @@ zwarning(const char *cmd, const char *fmt, va_list ap)
 	 * program/script is running.  It's also set in shell functions,
 	 * so test locallevel, too.
 	 */
-	nicezputs((isset(SHINSTDIN) && !locallevel) ? "zsh" : prefix, stderr);
+	nicezputs((isset(SHINSTDIN) && !locallevel) ? shell_diag_name() : prefix, stderr);
 	fputc((unsigned char)':', stderr);
     }
 
@@ -2957,16 +2984,18 @@ checkrmall(char *s)
 	closedir(rmd);
     }
     if (count > max_count)
-	fprintf(shout, "zsh: sure you want to delete more than %d files in ",
-		max_count);
+	fprintf(shout, "%s: sure you want to delete more than %d files in ",
+		shell_diag_name(), max_count);
     else if (count == 1)
-	fprintf(shout, "zsh: sure you want to delete the only file in ");
+	fprintf(shout, "%s: sure you want to delete the only file in ",
+		shell_diag_name());
     else if (count > 0)
-	fprintf(shout, "zsh: sure you want to delete all %d files in ",
-		count);
+	fprintf(shout, "%s: sure you want to delete all %d files in ",
+		shell_diag_name(), count);
     else {
 	/* We don't know how many files the glob will expand to; see 41707. */
-	fprintf(shout, "zsh: sure you want to delete all the files in ");
+	fprintf(shout, "%s: sure you want to delete all the files in ",
+		shell_diag_name());
     }
     nicezputs(s, shout);
     if(isset(RMSTARWAIT)) {

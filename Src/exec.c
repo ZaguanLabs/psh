@@ -1888,7 +1888,8 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 			} else
 			    zerr("pipe failed: %e", errno);
 			zleentry(ZLE_CMD_TRASH);
-			fprintf(stderr, "zsh: job can't be suspended\n");
+			fprintf(stderr, "%s: job can't be suspended\n",
+				shell_diag_name());
 			fflush(stderr);
 			makerunning(jn);
 			killjb(jn, SIGCONT);
@@ -4293,9 +4294,9 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 	    if (isset(PRINTEXITVALUE) && isset(SHINSTDIN) &&
 		lastval && !subsh) {
 #if defined(ZLONG_IS_LONG_LONG) && defined(PRINTF_HAS_LLD)
-		fprintf(stderr, "zsh: exit %lld\n", lastval);
+		fprintf(stderr, "%s: exit %lld\n", shell_diag_name(), lastval);
 #else
-		fprintf(stderr, "zsh: exit %ld\n", (long)lastval);
+		fprintf(stderr, "%s: exit %ld\n", shell_diag_name(), (long)lastval);
 #endif
 		fflush(stderr);
 	    }
@@ -5486,9 +5487,9 @@ execfuncdef(Estate state, Eprog redir_prog)
 	    if (isset(PRINTEXITVALUE) && isset(SHINSTDIN) &&
 		lastval) {
 #if defined(ZLONG_IS_LONG_LONG) && defined(PRINTF_HAS_LLD)
-		fprintf(stderr, "zsh: exit %lld\n", lastval);
+		fprintf(stderr, "%s: exit %lld\n", shell_diag_name(), lastval);
 #else
-		fprintf(stderr, "zsh: exit %ld\n", (long)lastval);
+		fprintf(stderr, "%s: exit %ld\n", shell_diag_name(), (long)lastval);
 #endif
 		fflush(stderr);
 	    }

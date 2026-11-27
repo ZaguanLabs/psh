@@ -1220,7 +1220,7 @@ printjob(Job jn, int lng, int synch)
 		    else
 			fprintf(fout, (job > 9) ? "        " : "       ");
 		} else
-		    fprintf(fout, "zsh: ");
+		    fprintf(fout, "%s: ", shell_diag_name());
 		if (lng & 1)
 		    fprintf(fout, "%ld ", (long) pn->pid);
 		else if (lng & 2) {

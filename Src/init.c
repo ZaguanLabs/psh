@@ -470,7 +470,7 @@ parseopts(char *nam, char ***argvp, char *new_opts, char **cmdp,
 		*cmdp = *argv;
 		new_opts[INTERACTIVE] &= 1;
 		if (toplevel)
-		    scriptname = scriptfilename = ztrdup("zsh");
+		    scriptname = scriptfilename = ztrdup(shell_diag_name());
 	    } else if (**argv == 'o') {
 		if (!*++*argv)
 		    argv++;
@@ -1065,7 +1065,9 @@ setupvals(char *cmd, char *runscript, char *zsh_name)
     prompt3 = ztrdup("?# ");
     prompt4 = EMULATION(EMULATE_KSH|EMULATE_SH)
 	? ztrdup("+ ") : ztrdup("+%N:%i> ");
-    sprompt = ztrdup("zsh: correct '%R' to '%r' [nyae]? ");
+    sprompt = ztrdup(strcmp(shell_diag_name(), "psh") == 0
+		     ? "psh: correct '%R' to '%r' [nyae]? "
+		     : "zsh: correct '%R' to '%r' [nyae]? ");
 
     ifs         = EMULATION(EMULATE_KSH|EMULATE_SH) ?
 	ztrdup(DEFAULT_IFS_SH) : ztrdup(DEFAULT_IFS);
@@ -1466,7 +1468,7 @@ source(char *s)
 
     fstack.name = scriptfilename;
     fstack.caller = funcstack ? funcstack->name :
-	dupstring(old_scriptfilename ? old_scriptfilename : "zsh");
+	dupstring(old_scriptfilename ? old_scriptfilename : shell_diag_name());
     fstack.flineno = 0;
     fstack.lineno = oldlineno;
     fstack.filename = scriptfilename;
@@ -1757,6 +1759,8 @@ zsh_main(UNUSED(int argc), char **argv)
 	  break;
     } while (zsh_name);
 
+    init_shell_diag_name(zsh_name);
+
     fdtable_size = zopenmax();
     fdtable = zshcalloc(fdtable_size*sizeof(*fdtable));
     fdtable[0] = fdtable[1] = fdtable[2] = FDT_EXTERNAL;
@@ -1830,7 +1834,7 @@ zsh_main(UNUSED(int argc), char **argv)
 	 * the display tidy.
 	 */
 	if (!use_exit_printed)
-	    zerrnam("zsh", (!islogin) ? "use 'exit' to exit."
+	    zerrnam(shell_diag_name(), (!islogin) ? "use 'exit' to exit."
 		    : "use 'logout' to logout.");
     }
 }
