@@ -428,7 +428,7 @@ mbc_init_table(void)
     int i;
     static const char allowed[] =
 	"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
-	" \t\n\"+-*/%&|^~!<>=?:,()";
+	" \t\n\"+-*/%&|^~!<>=?:,().";
     memset(mbc_bad_char, 1, sizeof(mbc_bad_char));
     mbc_bad_char[0] = 0;
     for (i = 0; allowed[i]; i++)
@@ -443,12 +443,16 @@ mbc_init_table(void)
 #define MBC_F_HAS_DIV         (1U << 2)
 #define MBC_F_HAS_BRANCH      (1U << 3)
 #define MBC_F_HAS_COMMA       (1U << 4)
+#define MBC_F_MIXED           (1U << 5)
+#define MBC_F_FROUND_NEAREST  (1U << 6)
+#define MBC_F_HAS_BITOP       (1U << 7)
 
 #define MBC_TOK_BAD (-1)
 #define MBC_OP(op, arg) ((unsigned short)(((unsigned)(op) << 8) | ((unsigned)(arg) & 0xffU)))
 
 enum {
     MBC_PUSH_CONST = 1,
+    MBC_PUSH_FCONST,
     MBC_LOAD_VAR,
     MBC_STORE_VAR,
     MBC_PREINC,
@@ -494,8 +498,14 @@ enum {
     MBC_JMP
 };
 
+union mbc_const {
+    zlong l;
+    double d;
+};
+
 struct mbc_hdr {
     unsigned hash;
+    unsigned const_fmask;
     unsigned short src_len;
     unsigned short write_mask;
     unsigned char cprec;
@@ -504,11 +514,12 @@ struct mbc_hdr {
     unsigned char nconsts;
     unsigned char nops;
     unsigned char flags;
-    Wordcode site;
-    unsigned long site_gen;
+    unsigned long epoch;
 };
 
-#define MBC_SITE_CACHE_SIZE 128
+static unsigned long mbc_slot_epoch_counter = 1;
+
+#define MBC_SITE_CACHE_SIZE 256
 #define MBC_TIER_NONE  0
 #define MBC_TIER_SMALL 1
 #define MBC_TIER_LARGE 2
@@ -517,6 +528,7 @@ struct mbc_hdr {
 struct mbc_site_entry {
     Wordcode site;
     unsigned long gen;
+    unsigned long bc_epoch;
     unsigned char cprec;
     unsigned char tier;
     unsigned char slot;
@@ -528,7 +540,7 @@ static inline unsigned
 mbc_site_index(Wordcode site)
 {
     uintptr_t p = (uintptr_t)site;
-    return (unsigned)((p >> 2) ^ (p >> 9)) & (MBC_SITE_CACHE_SIZE - 1);
+    return (unsigned)((p >> 2) ^ (p >> 10)) & (MBC_SITE_CACHE_SIZE - 1);
 }
 
 struct math_bc_small {
@@ -537,7 +549,7 @@ struct math_bc_small {
     char var_buf[MBC_SMALL_VARBUF];
     unsigned char var_off[MBC_SMALL_VARS];
     unsigned var_hash[MBC_SMALL_VARS];
-    zlong consts[MBC_SMALL_CONSTS];
+    union mbc_const consts[MBC_SMALL_CONSTS];
     unsigned short ops[MBC_SMALL_OPS];
 };
 
@@ -547,7 +559,7 @@ struct math_bc_large {
     char var_buf[MBC_LARGE_VARBUF];
     unsigned char var_off[MBC_LARGE_VARS];
     unsigned var_hash[MBC_LARGE_VARS];
-    zlong consts[MBC_LARGE_CONSTS];
+    union mbc_const consts[MBC_LARGE_CONSTS];
     unsigned short ops[MBC_LARGE_OPS];
 };
 
@@ -557,7 +569,7 @@ struct mbc_view {
     char *var_buf;
     unsigned char *var_off;
     unsigned *var_hash;
-    zlong *consts;
+    union mbc_const *consts;
     unsigned short *ops;
     unsigned short max_vars;
     unsigned short max_varbuf;
@@ -575,12 +587,16 @@ struct mbc_compile_ctx {
     int tok;
     int unary;
     int tok_var;
+    int tok_is_float;
     zlong tok_val;
+    double tok_fval;
     unsigned char var_used;
     unsigned char write_count;
     short last_write_op;
     int failed;
 };
+
+static int math_lex_plain_float(const char **pp, double *out);
 
 static int
 mbc_emit(struct mbc_compile_ctx *ctx, unsigned op_code, unsigned arg)
@@ -602,13 +618,32 @@ mbc_add_const(struct mbc_compile_ctx *ctx, zlong val)
     struct mbc_hdr *h = vw->h;
     int i;
     for (i = 0; i < (int)h->nconsts; i++)
-	if (vw->consts[i] == val)
+	if (!(h->const_fmask & (1U << i)) && vw->consts[i].l == val)
 	    return i;
     if (h->nconsts >= vw->max_consts) {
 	ctx->failed = 1;
 	return -1;
     }
-    vw->consts[h->nconsts] = val;
+    vw->consts[h->nconsts].l = val;
+    return (int)(h->nconsts++);
+}
+
+static int
+mbc_add_fconst(struct mbc_compile_ctx *ctx, double val)
+{
+    struct mbc_view *vw = ctx->vw;
+    struct mbc_hdr *h = vw->h;
+    int i;
+    for (i = 0; i < (int)h->nconsts; i++)
+	if ((h->const_fmask & (1U << i)) &&
+	    memcmp(&vw->consts[i].d, &val, sizeof(double)) == 0)
+	    return i;
+    if (h->nconsts >= vw->max_consts) {
+	ctx->failed = 1;
+	return -1;
+    }
+    h->const_fmask |= (1U << h->nconsts);
+    vw->consts[h->nconsts].d = val;
     return (int)(h->nconsts++);
 }
 
@@ -682,12 +717,81 @@ mbc_lex_decimal(const char **pp, zlong *out)
     }
 }
 
+static int
+mbc_lex_float(const char **pp, double *out, int *round_sensitive)
+{
+    const char *start = *pp, *p = start;
+    zulong acc = 0, nz_acc = 0;
+    int sig_digits = 0, total_digits = 0, nz_frac = 0, frac_digits = 0;
+    int saved_errno, prev_except;
+    const char *q;
+    double dv;
+
+#ifdef PSH_MATH_LOCALE_OBJECT
+    if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
+	return 0;
+#endif
+
+    while ((unsigned char)(*p - '0') <= 9U) {
+	unsigned d = (unsigned)(*p - '0');
+	if (acc || d) {
+	    if (sig_digits <= 15) {
+		sig_digits++;
+		acc = acc * 10 + d;
+	    }
+	}
+	total_digits++;
+	p++;
+    }
+    if (*p != '.')
+	return 0;
+    p++;
+    nz_acc = acc;
+    while ((unsigned char)(*p - '0') <= 9U) {
+	unsigned d = (unsigned)(*p - '0');
+	frac_digits++;
+	if (d != 0)
+	    nz_frac = frac_digits;
+	total_digits++;
+	p++;
+    }
+    if (!total_digits || *p == '.' || *p == 'e' || *p == 'E' ||
+	*p == '_' || *p == '#')
+	return 0;
+
+    if (nz_frac == 0 && sig_digits <= 15) {
+	*pp = p;
+	*out = (double)nz_acc;
+	*round_sensitive = 0;
+	return 1;
+    }
+
+    if (fegetround() != FE_TONEAREST)
+	return 0;
+#ifdef PSH_MATH_LOCALE_OBJECT
+    if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
+	return 0;
+#endif
+    saved_errno = errno;
+    prev_except = fetestexcept(FE_ALL_EXCEPT);
+    q = start;
+    if (!math_lex_plain_float(&q, &dv) || q != p)
+	return 0;
+    if (errno != saved_errno || fetestexcept(FE_ALL_EXCEPT) != prev_except)
+	return 0;
+    *pp = p;
+    *out = dv;
+    *round_sensitive = 1;
+    return 1;
+}
+
 static void
 mbc_next(struct mbc_compile_ctx *ctx)
 {
     const char *p = ctx->p;
     int tok = MBC_TOK_BAD;
 
+    ctx->tok_is_float = 0;
     if (ctx->failed) {
 	ctx->tok = MBC_TOK_BAD;
 	return;
@@ -721,19 +825,26 @@ mbc_next(struct mbc_compile_ctx *ctx)
 		p++;
 		tok = MINUSEQ;
 	    } else if (ctx->unary) {
-		if ((unsigned char)(*p - '0') <= 9U) {
+		if ((unsigned char)(*p - '0') <= 9U || *p == '.') {
 		    zlong v;
-		    if (!mbc_lex_decimal(&p, &v)) {
+		    double dv;
+		    int rs = 0;
+		    if (*p != '.' && mbc_lex_decimal(&p, &v)) {
+			ctx->tok_val = -v;
+			ctx->tok_is_float = 0;
+			tok = NUM;
+		    } else if (mbc_lex_float(&p, &dv, &rs)) {
+			ctx->tok_fval = -dv;
+			ctx->tok_is_float = 1;
+			ctx->vw->h->flags |= MBC_F_MIXED;
+			if (rs)
+			    ctx->vw->h->flags |= MBC_F_FROUND_NEAREST;
+			tok = NUM;
+		    } else {
 			ctx->failed = 1;
 			ctx->tok = MBC_TOK_BAD;
 			return;
 		    }
-		    ctx->tok_val = -v;
-		    tok = NUM;
-		} else if (*p == '.') {
-		    ctx->failed = 1;
-		    ctx->tok = MBC_TOK_BAD;
-		    return;
 		} else {
 		    tok = UMINUS;
 		}
@@ -847,15 +958,26 @@ mbc_next(struct mbc_compile_ctx *ctx)
 	    break;
 	default:
 	    p--;
-	    if ((unsigned char)(*p - '0') <= 9U) {
+	    if ((unsigned char)(*p - '0') <= 9U || *p == '.') {
 		zlong v;
-		if (!mbc_lex_decimal(&p, &v)) {
+		double dv;
+		int rs = 0;
+		if (*p != '.' && mbc_lex_decimal(&p, &v)) {
+		    ctx->tok_val = v;
+		    ctx->tok_is_float = 0;
+		    tok = NUM;
+		} else if (mbc_lex_float(&p, &dv, &rs)) {
+		    ctx->tok_fval = dv;
+		    ctx->tok_is_float = 1;
+		    ctx->vw->h->flags |= MBC_F_MIXED;
+		    if (rs)
+			ctx->vw->h->flags |= MBC_F_FROUND_NEAREST;
+		    tok = NUM;
+		} else {
 		    ctx->failed = 1;
 		    ctx->tok = MBC_TOK_BAD;
 		    return;
 		}
-		ctx->tok_val = v;
-		tok = NUM;
 	    } else if ((unsigned char)*p <= 0x7f &&
 		       (typtab[(unsigned char)*p] & IIDENT)) {
 		const char *start = p;
@@ -939,9 +1061,15 @@ mbc_parse_expr(struct mbc_compile_ctx *ctx, int pc, int depth)
 
     switch (ctx->tok) {
     case NUM: {
-	int ci = mbc_add_const(ctx, ctx->tok_val);
-	if (ci < 0 || mbc_emit(ctx, MBC_PUSH_CONST, (unsigned)ci) < 0)
-	    return 0;
+	if (ctx->tok_is_float) {
+	    int ci = mbc_add_fconst(ctx, ctx->tok_fval);
+	    if (ci < 0 || mbc_emit(ctx, MBC_PUSH_FCONST, (unsigned)ci) < 0)
+		return 0;
+	} else {
+	    int ci = mbc_add_const(ctx, ctx->tok_val);
+	    if (ci < 0 || mbc_emit(ctx, MBC_PUSH_CONST, (unsigned)ci) < 0)
+		return 0;
+	}
 	mbc_next(ctx);
 	break;
     }
@@ -973,11 +1101,11 @@ mbc_parse_expr(struct mbc_compile_ctx *ctx, int pc, int depth)
 	    case MULEQ:     op_code = MBC_C_MUL; break;
 	    case DIVEQ:     op_code = MBC_C_DIV; bc->flags |= MBC_F_HAS_DIV; break;
 	    case MODEQ:     op_code = MBC_C_MOD; bc->flags |= MBC_F_HAS_DIV; break;
-	    case ANDEQ:     op_code = MBC_C_AND; break;
-	    case XOREQ:     op_code = MBC_C_XOR; break;
-	    case OREQ:      op_code = MBC_C_OR; break;
-	    case SHLEFTEQ:  op_code = MBC_C_SHL; break;
-	    case SHRIGHTEQ: op_code = MBC_C_SHR; break;
+	    case ANDEQ:     op_code = MBC_C_AND; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case XOREQ:     op_code = MBC_C_XOR; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case OREQ:      op_code = MBC_C_OR;  bc->flags |= MBC_F_HAS_BITOP; break;
+	    case SHLEFTEQ:  op_code = MBC_C_SHL; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case SHRIGHTEQ: op_code = MBC_C_SHR; bc->flags |= MBC_F_HAS_BITOP; break;
 	    default:        ctx->failed = 1; return 0;
 	    }
 	    pos = mbc_emit(ctx, op_code, (unsigned)vid);
@@ -1023,6 +1151,7 @@ mbc_parse_expr(struct mbc_compile_ctx *ctx, int pc, int depth)
 	mbc_next(ctx);
 	if (!mbc_parse_expr(ctx, ptab[COMP], depth + 1))
 	    return 0;
+	bc->flags |= MBC_F_HAS_BITOP;
 	if (mbc_emit(ctx, MBC_COMP, 0) < 0)
 	    return 0;
 	break;
@@ -1143,18 +1272,18 @@ mbc_parse_expr(struct mbc_compile_ctx *ctx, int pc, int depth)
 	    case MOD:     op_code = MBC_MOD; bc->flags |= MBC_F_HAS_DIV; break;
 	    case PLUS:    op_code = MBC_ADD; break;
 	    case MINUS:   op_code = MBC_SUB; break;
-	    case SHLEFT:  op_code = MBC_SHL; break;
-	    case SHRIGHT: op_code = MBC_SHR; break;
+	    case SHLEFT:  op_code = MBC_SHL; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case SHRIGHT: op_code = MBC_SHR; bc->flags |= MBC_F_HAS_BITOP; break;
 	    case LES:     op_code = MBC_LES; break;
 	    case LEQ:     op_code = MBC_LEQ; break;
 	    case GRE:     op_code = MBC_GRE; break;
 	    case GEQ:     op_code = MBC_GEQ; break;
 	    case DEQ:     op_code = MBC_DEQ; break;
 	    case NEQ:     op_code = MBC_NEQ; break;
-	    case AND:     op_code = MBC_AND; break;
-	    case XOR:     op_code = MBC_XOR; break;
-	    case OR:      op_code = MBC_OR; break;
-	    case DXOR:    op_code = MBC_DXOR; break;
+	    case AND:     op_code = MBC_AND; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case XOR:     op_code = MBC_XOR; bc->flags |= MBC_F_HAS_BITOP; break;
+	    case OR:      op_code = MBC_OR;  bc->flags |= MBC_F_HAS_BITOP; break;
+	    case DXOR:    op_code = MBC_DXOR; bc->flags |= MBC_F_HAS_BITOP; break;
 	    case POWER:   op_code = MBC_POWER; bc->flags |= MBC_F_HAS_DIV; break;
 	    default:      ctx->failed = 1; return 0;
 	    }
@@ -1178,6 +1307,7 @@ mbc_compile(struct mbc_view *vw, const char *s, unsigned len,
     struct mbc_hdr *bc = vw->h;
 
     bc->hash = hash;
+    bc->const_fmask = 0;
     bc->src_len = (unsigned short)len;
     bc->write_mask = 0;
     bc->cprec = (unsigned char)cprec;
@@ -1186,6 +1316,7 @@ mbc_compile(struct mbc_view *vw, const char *s, unsigned len,
     bc->nconsts = 0;
     bc->nops = 0;
     bc->flags = 0;
+    bc->epoch = ++mbc_slot_epoch_counter;
     memcpy(vw->src, s, len);
 
     ctx.vw = vw;
@@ -1194,7 +1325,9 @@ mbc_compile(struct mbc_view *vw, const char *s, unsigned len,
     ctx.tok = MBC_TOK_BAD;
     ctx.unary = 1;
     ctx.tok_var = -1;
+    ctx.tok_is_float = 0;
     ctx.tok_val = 0;
+    ctx.tok_fval = 0.0;
     ctx.var_used = 0;
     ctx.write_count = 0;
     ctx.last_write_op = -1;
@@ -1337,6 +1470,550 @@ mbc_view_large(struct mbc_view *vw, unsigned slot)
     vw->max_ops = MBC_LARGE_OPS;
 }
 
+static int mbc_exec_vm_mixed(const struct mbc_view *vw,
+			     struct mbc_site_entry *se, mnumber *out);
+
+static inline int
+mbc_is_writable_num(Param pm)
+{
+    int pmt;
+    if (!pm || pm->env ||
+	(pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_READONLY|
+			   PM_RESTRICTED|PM_EXPORTED|PM_DEFAULTED)) ||
+	(isset(WARNNESTEDVAR) && pm->level < locallevel))
+	return 0;
+    pmt = PM_TYPE(pm->node.flags);
+    if (pmt == PM_INTEGER && pm->gsu.i == &stdinteger_gsu)
+	return 1;
+    if ((pmt == PM_FFLOAT || pmt == PM_EFLOAT) && pm->gsu.f == &stdfloat_gsu)
+	return 2;
+    return 0;
+}
+
+static inline int
+mbc_read_var_num(const struct mbc_view *vw, Param *pms, unsigned vi,
+		 mnumber *out)
+{
+    Param pm = pms[vi];
+    int pmt;
+
+    if (pm) {
+	pmt = PM_TYPE(pm->node.flags);
+	if (pmt == PM_INTEGER) {
+	    out->type = MN_INTEGER;
+	    out->u.l = pm->u.val;
+	} else {
+	    out->type = MN_FLOAT;
+	    out->u.d = pm->u.dval;
+	}
+	return 1;
+    }
+    pm = mbc_lookup_param(vw->var_buf + vw->var_off[vi], vw->var_hash[vi]);
+    if (!pm) {
+	if (isset(UNSET)) {
+	    out->type = MN_INTEGER;
+	    out->u.l = 0;
+	    return 1;
+	}
+	return 0;
+    }
+    if (pm->node.flags & PM_AUTOLOAD)
+	return 0;
+    if (pm->node.flags & PM_UNSET) {
+	if (isset(UNSET)) {
+	    out->type = MN_INTEGER;
+	    out->u.l = 0;
+	    return 1;
+	}
+	return 0;
+    }
+    pmt = PM_TYPE(pm->node.flags);
+    if (pmt == PM_INTEGER && pm->gsu.i == &stdinteger_gsu) {
+	pms[vi] = pm;
+	out->type = MN_INTEGER;
+	out->u.l = pm->u.val;
+	return 1;
+    }
+    if ((pmt == PM_FFLOAT || pmt == PM_EFLOAT) && pm->gsu.f == &stdfloat_gsu) {
+	pms[vi] = pm;
+	out->type = MN_FLOAT;
+	out->u.d = pm->u.dval;
+	return 1;
+    }
+    if (pmt == PM_SCALAR && pm->gsu.s == &stdscalar_gsu) {
+	const char *sv = pm->u.str;
+	zlong iv;
+	double dv;
+	if (!sv || !*sv) {
+	    out->type = MN_INTEGER;
+	    out->u.l = 0;
+	    return 1;
+	}
+	if (math_parse_plain_decimal(sv, &iv)) {
+	    out->type = MN_INTEGER;
+	    out->u.l = iv;
+	    return 1;
+	}
+	{
+	    int neg = 0;
+	    const char *sp = sv;
+	    if (*sp == '-') {
+		if (fegetround() != FE_TONEAREST)
+		    return 0;
+		neg = 1;
+		sp++;
+	    }
+	    if (math_lex_plain_float(&sp, &dv) && !*sp) {
+		out->type = MN_FLOAT;
+		out->u.d = neg ? -dv : dv;
+		return 1;
+	    }
+	}
+    }
+    return 0;
+}
+
+static inline Param
+mbc_get_writable_num(const struct mbc_view *vw, Param *pms, unsigned vi,
+		     int *kind_out)
+{
+    Param pm = pms[vi];
+    int kind;
+    if (!pm)
+	pm = mbc_lookup_param(vw->var_buf + vw->var_off[vi], vw->var_hash[vi]);
+    kind = mbc_is_writable_num(pm);
+    if (!kind)
+	return NULL;
+    pms[vi] = pm;
+    *kind_out = kind;
+    return pm;
+}
+
+static inline int
+mbc_to_zlong_safe(mnumber v, zlong *out)
+{
+    if (v.type == MN_INTEGER) {
+	*out = v.u.l;
+	return 1;
+    }
+    if (v.u.d >= -9007199254740992.0 && v.u.d <= 9007199254740992.0) {
+	*out = (zlong)v.u.d;
+	return 1;
+    }
+    return 0;
+}
+
+static inline int
+mbc_bop_truthy(mnumber v, int *truth_out)
+{
+    if (v.type == MN_INTEGER) {
+	*truth_out = (v.u.l != 0);
+	return 1;
+    }
+    /* Match bop()'s int truncation of (zlong)d; bail outside 32-bit range or NaN. */
+    if (v.u.d > -2147483648.0 && v.u.d < 2147483648.0) {
+	*truth_out = ((zlong)v.u.d != 0);
+	return 1;
+    }
+    return 0;
+}
+
+static int
+mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
+		  mnumber *out)
+{
+    struct mbc_hdr *bc = vw->h;
+    Param pms[MBC_MAX_VARS];
+    mnumber stk[MBC_STACK_SZ];
+    int top = -1;
+    unsigned pc = 0, nops, vi;
+    int demote = 0;
+
+    if (bc->const_fmask) {
+#ifdef PSH_MATH_LOCALE_OBJECT
+	if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
+	    return 0;
+#endif
+	if ((bc->flags & MBC_F_FROUND_NEAREST) &&
+	    fegetround() != FE_TONEAREST)
+	    return 0;
+    }
+
+    for (vi = 0; vi < bc->nvars; vi++)
+	pms[vi] = NULL;
+
+    queue_signals();
+
+    if ((bc->flags & MBC_F_HAS_WRITE) && !(bc->flags & MBC_F_SAFE_SINGLE_END)) {
+	/* Disallow multi-write mixed bytecode when any bitop or PM_INTEGER
+	 * write could bail on float->zlong narrowing after a prior write. */
+	if (bc->flags & MBC_F_HAS_BITOP)
+	    goto fallback;
+	for (vi = 0; vi < bc->nvars; vi++) {
+	    if (bc->write_mask & (1U << vi)) {
+		int kind;
+		if (!mbc_get_writable_num(vw, pms, vi, &kind)) {
+		    demote = 1;
+		    goto fallback;
+		}
+		if (kind == 1)
+		    goto fallback;
+	    } else {
+		mnumber dummy;
+		if (!mbc_read_var_num(vw, pms, vi, &dummy)) {
+		    demote = 1;
+		    goto fallback;
+		}
+	    }
+	}
+    }
+
+    nops = bc->nops;
+    while (pc < nops) {
+	unsigned short ins = vw->ops[pc++];
+	unsigned op_code = ins >> 8;
+	unsigned arg = ins & 0xffU;
+
+	switch (op_code) {
+	case MBC_PUSH_CONST:
+	    stk[++top].type = MN_INTEGER;
+	    stk[top].u.l = vw->consts[arg].l;
+	    break;
+	case MBC_PUSH_FCONST:
+	    stk[++top].type = MN_FLOAT;
+	    stk[top].u.d = vw->consts[arg].d;
+	    break;
+	case MBC_LOAD_VAR: {
+	    Param pm = pms[arg];
+	    if (pm) {
+		if (PM_TYPE(pm->node.flags) == PM_INTEGER) {
+		    stk[++top].type = MN_INTEGER;
+		    stk[top].u.l = pm->u.val;
+		} else {
+		    stk[++top].type = MN_FLOAT;
+		    stk[top].u.d = pm->u.dval;
+		}
+	    } else {
+		mnumber v;
+		if (!mbc_read_var_num(vw, pms, arg, &v)) {
+		    demote = 1;
+		    goto fallback;
+		}
+		stk[++top] = v;
+	    }
+	    break;
+	}
+	case MBC_STORE_VAR: {
+	    int kind;
+	    Param pm = mbc_get_writable_num(vw, pms, arg, &kind);
+	    if (!pm) { demote = 1; goto fallback; }
+	    if (kind == 1) {
+		zlong iv;
+		if (!mbc_to_zlong_safe(stk[top], &iv))
+		    goto fallback;
+		pm->u.val = iv;
+		stk[top].type = MN_INTEGER;
+		stk[top].u.l = iv;
+	    } else {
+		double dv = (stk[top].type == MN_FLOAT) ? stk[top].u.d
+							: (double)stk[top].u.l;
+		pm->u.dval = dv;
+		stk[top].type = MN_FLOAT;
+		stk[top].u.d = dv;
+	    }
+	    break;
+	}
+	case MBC_PREINC:
+	case MBC_PREDEC:
+	case MBC_POSTINC:
+	case MBC_POSTDEC: {
+	    int kind;
+	    Param pm = mbc_get_writable_num(vw, pms, arg, &kind);
+	    if (!pm) { demote = 1; goto fallback; }
+	    if (kind == 1) {
+		zlong oldv = pm->u.val;
+		zlong newv = (op_code == MBC_PREINC || op_code == MBC_POSTINC)
+		    ? (zlong)((zulong)oldv + 1U)
+		    : (zlong)((zulong)oldv - 1U);
+		pm->u.val = newv;
+		stk[++top].type = MN_INTEGER;
+		stk[top].u.l = (op_code == MBC_PREINC || op_code == MBC_PREDEC) ? newv : oldv;
+	    } else {
+		double oldv = pm->u.dval;
+		double newv = (op_code == MBC_PREINC || op_code == MBC_POSTINC)
+		    ? (oldv + 1.0) : (oldv - 1.0);
+		pm->u.dval = newv;
+		stk[++top].type = MN_FLOAT;
+		stk[top].u.d = (op_code == MBC_PREINC || op_code == MBC_PREDEC) ? newv : oldv;
+	    }
+	    break;
+	}
+	case MBC_C_ADD:
+	case MBC_C_SUB:
+	case MBC_C_MUL:
+	case MBC_C_DIV:
+	case MBC_C_MOD: {
+	    int kind;
+	    Param pm = mbc_get_writable_num(vw, pms, arg, &kind);
+	    mnumber a, b = stk[top], res;
+	    if (!pm) { demote = 1; goto fallback; }
+	    if (kind == 1) { a.type = MN_INTEGER; a.u.l = pm->u.val; }
+	    else           { a.type = MN_FLOAT;   a.u.d = pm->u.dval; }
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		res.type = MN_INTEGER;
+		if (op_code == MBC_C_ADD)
+		    res.u.l = (zlong)((zulong)a.u.l + (zulong)b.u.l);
+		else if (op_code == MBC_C_SUB)
+		    res.u.l = (zlong)((zulong)a.u.l - (zulong)b.u.l);
+		else if (op_code == MBC_C_MUL)
+		    res.u.l = (zlong)((zulong)a.u.l * (zulong)b.u.l);
+		else if (op_code == MBC_C_DIV) {
+		    if (b.u.l == 0) goto fallback;
+		    res.u.l = (b.u.l == -1) ? (zlong)(-(zulong)a.u.l) : (a.u.l / b.u.l);
+		} else {
+		    if (b.u.l == 0) goto fallback;
+		    res.u.l = (b.u.l == -1) ? 0 : (a.u.l % b.u.l);
+		}
+	    } else {
+		double da = (a.type == MN_FLOAT) ? a.u.d : (double)a.u.l;
+		double db = (b.type == MN_FLOAT) ? b.u.d : (double)b.u.l;
+		res.type = MN_FLOAT;
+		if (op_code == MBC_C_ADD)      res.u.d = da + db;
+		else if (op_code == MBC_C_SUB) res.u.d = da - db;
+		else if (op_code == MBC_C_MUL) res.u.d = da * db;
+		else if (op_code == MBC_C_DIV) res.u.d = da / db;
+		else                           res.u.d = fmod(da, db);
+	    }
+	    if (kind == 1) {
+		zlong iv;
+		if (!mbc_to_zlong_safe(res, &iv))
+		    goto fallback;
+		pm->u.val = iv;
+	    } else {
+		pm->u.dval = (res.type == MN_FLOAT) ? res.u.d : (double)res.u.l;
+	    }
+	    stk[top] = res;
+	    break;
+	}
+	case MBC_C_AND:
+	case MBC_C_XOR:
+	case MBC_C_OR:
+	case MBC_C_SHL:
+	case MBC_C_SHR: {
+	    int kind;
+	    Param pm = mbc_get_writable_num(vw, pms, arg, &kind);
+	    mnumber a;
+	    zlong ia, ib, res;
+	    if (!pm) { demote = 1; goto fallback; }
+	    if (kind == 1) { a.type = MN_INTEGER; a.u.l = pm->u.val; }
+	    else           { a.type = MN_FLOAT;   a.u.d = pm->u.dval; }
+	    if (!mbc_to_zlong_safe(a, &ia) || !mbc_to_zlong_safe(stk[top], &ib))
+		goto fallback;
+	    if (op_code == MBC_C_AND)      res = ia & ib;
+	    else if (op_code == MBC_C_XOR) res = ia ^ ib;
+	    else if (op_code == MBC_C_OR)  res = ia | ib;
+	    else if (op_code == MBC_C_SHL) res = ia << ib;
+	    else                           res = ia >> ib;
+	    if (kind == 1) pm->u.val = res;
+	    else           pm->u.dval = (double)res;
+	    stk[top].type = MN_INTEGER;
+	    stk[top].u.l = res;
+	    break;
+	}
+	case MBC_NEG:
+	    if (stk[top].type == MN_FLOAT)
+		stk[top].u.d = -stk[top].u.d;
+	    else
+		stk[top].u.l = (zlong)(-(zulong)stk[top].u.l);
+	    break;
+	case MBC_NOT:
+	    if (stk[top].type == MN_FLOAT) {
+		stk[top].u.l = !stk[top].u.d;
+		stk[top].type = MN_INTEGER;
+	    } else {
+		stk[top].u.l = !stk[top].u.l;
+	    }
+	    break;
+	case MBC_COMP: {
+	    zlong iv;
+	    if (!mbc_to_zlong_safe(stk[top], &iv))
+		goto fallback;
+	    stk[top].type = MN_INTEGER;
+	    stk[top].u.l = ~iv;
+	    break;
+	}
+	case MBC_TOBOOL: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[top], &tr))
+		goto fallback;
+	    stk[top].type = MN_INTEGER;
+	    stk[top].u.l = (zlong)tr;
+	    break;
+	}
+	case MBC_POP:
+	    top--;
+	    break;
+	case MBC_ADD:
+	case MBC_SUB:
+	case MBC_MUL:
+	case MBC_DIV:
+	case MBC_MOD: {
+	    mnumber b = stk[top--];
+	    mnumber a = stk[top];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		stk[top].type = MN_INTEGER;
+		if (op_code == MBC_ADD)
+		    stk[top].u.l = (zlong)((zulong)a.u.l + (zulong)b.u.l);
+		else if (op_code == MBC_SUB)
+		    stk[top].u.l = (zlong)((zulong)a.u.l - (zulong)b.u.l);
+		else if (op_code == MBC_MUL)
+		    stk[top].u.l = (zlong)((zulong)a.u.l * (zulong)b.u.l);
+		else if (op_code == MBC_DIV) {
+		    if (b.u.l == 0) goto fallback;
+		    stk[top].u.l = (b.u.l == -1) ? (zlong)(-(zulong)a.u.l) : (a.u.l / b.u.l);
+		} else {
+		    if (b.u.l == 0) goto fallback;
+		    stk[top].u.l = (b.u.l == -1) ? 0 : (a.u.l % b.u.l);
+		}
+	    } else {
+		double da = (a.type == MN_FLOAT) ? a.u.d : (double)a.u.l;
+		double db = (b.type == MN_FLOAT) ? b.u.d : (double)b.u.l;
+		stk[top].type = MN_FLOAT;
+		if (op_code == MBC_ADD)      stk[top].u.d = da + db;
+		else if (op_code == MBC_SUB) stk[top].u.d = da - db;
+		else if (op_code == MBC_MUL) stk[top].u.d = da * db;
+		else if (op_code == MBC_DIV) stk[top].u.d = da / db;
+		else                         stk[top].u.d = fmod(da, db);
+	    }
+	    break;
+	}
+	case MBC_AND:
+	case MBC_XOR:
+	case MBC_OR:
+	case MBC_SHL:
+	case MBC_SHR:
+	case MBC_DXOR: {
+	    zlong ia, ib;
+	    if (!mbc_to_zlong_safe(stk[top - 1], &ia) ||
+		!mbc_to_zlong_safe(stk[top], &ib))
+		goto fallback;
+	    top--;
+	    stk[top].type = MN_INTEGER;
+	    if (op_code == MBC_AND)      stk[top].u.l = ia & ib;
+	    else if (op_code == MBC_XOR) stk[top].u.l = ia ^ ib;
+	    else if (op_code == MBC_OR)  stk[top].u.l = ia | ib;
+	    else if (op_code == MBC_SHL) stk[top].u.l = ia << ib;
+	    else if (op_code == MBC_SHR) stk[top].u.l = ia >> ib;
+	    else                         stk[top].u.l = (zlong)((ia && !ib) || (!ia && ib));
+	    break;
+	}
+	case MBC_LES:
+	case MBC_LEQ:
+	case MBC_GRE:
+	case MBC_GEQ:
+	case MBC_DEQ:
+	case MBC_NEQ: {
+	    mnumber b = stk[top--];
+	    mnumber a = stk[top];
+	    zlong r;
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		if (op_code == MBC_LES)      r = (zlong)(a.u.l < b.u.l);
+		else if (op_code == MBC_LEQ) r = (zlong)(a.u.l <= b.u.l);
+		else if (op_code == MBC_GRE) r = (zlong)(a.u.l > b.u.l);
+		else if (op_code == MBC_GEQ) r = (zlong)(a.u.l >= b.u.l);
+		else if (op_code == MBC_DEQ) r = (zlong)(a.u.l == b.u.l);
+		else                         r = (zlong)(a.u.l != b.u.l);
+	    } else {
+		double da = (a.type == MN_FLOAT) ? a.u.d : (double)a.u.l;
+		double db = (b.type == MN_FLOAT) ? b.u.d : (double)b.u.l;
+		if (op_code == MBC_LES)      r = (zlong)(da < db);
+		else if (op_code == MBC_LEQ) r = (zlong)(da <= db);
+		else if (op_code == MBC_GRE) r = (zlong)(da > db);
+		else if (op_code == MBC_GEQ) r = (zlong)(da >= db);
+		else if (op_code == MBC_DEQ) r = (zlong)(da == db);
+		else                         r = (zlong)(da != db);
+	    }
+	    stk[top].type = MN_INTEGER;
+	    stk[top].u.l = r;
+	    break;
+	}
+	case MBC_POWER: {
+	    mnumber b = stk[top--];
+	    mnumber a = stk[top];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER &&
+		b.u.l >= 0 && b.u.l <= 62) {
+		zlong exp = b.u.l;
+		zulong res = 1, base = (zulong)a.u.l;
+		while (exp > 0) {
+		    if (exp & 1)
+			res *= base;
+		    exp >>= 1;
+		    if (exp)
+			base *= base;
+		}
+		stk[top].type = MN_INTEGER;
+		stk[top].u.l = (zlong)res;
+		break;
+	    }
+	    goto fallback;
+	}
+	case MBC_JZ_KEEP: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[top], &tr))
+		goto fallback;
+	    if (!tr) {
+		stk[top].type = MN_INTEGER;
+		stk[top].u.l = 0;
+		pc = arg;
+	    } else {
+		top--;
+	    }
+	    break;
+	}
+	case MBC_JNZ_ONE: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[top], &tr))
+		goto fallback;
+	    if (tr) {
+		stk[top].type = MN_INTEGER;
+		stk[top].u.l = 1;
+		pc = arg;
+	    } else {
+		top--;
+	    }
+	    break;
+	}
+	case MBC_JZ_POP: {
+	    mnumber cond = stk[top--];
+	    int tr = (cond.type == MN_FLOAT) ? (cond.u.d != 0.0) : (cond.u.l != 0);
+	    if (!tr)
+		pc = arg;
+	    break;
+	}
+	case MBC_JMP:
+	    pc = arg;
+	    break;
+	default:
+	    goto fallback;
+	}
+    }
+
+    unqueue_signals();
+    if (!mlevel)
+	lastbase = -1;
+    *out = stk[0];
+    return 1;
+
+fallback:
+    if (demote) {
+	bc->valid = 2;
+	if (se)
+	    se->tier = MBC_TIER_NEG;
+    }
+    unqueue_signals();
+    return 0;
+}
+
 static int
 mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 {
@@ -1345,7 +2022,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
     zlong stk[MBC_STACK_SZ];
     int top = -1;
     unsigned pc = 0, nops, vi;
-    int demote = 0;
+    int demote = 0, wrote = 0;
 
     for (vi = 0; vi < bc->nvars; vi++)
 	pms[vi] = NULL;
@@ -1379,7 +2056,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 
 	switch (op_code) {
 	case MBC_PUSH_CONST:
-	    stk[++top] = vw->consts[arg];
+	    stk[++top] = vw->consts[arg].l;
 	    break;
 	case MBC_LOAD_VAR: {
 	    Param pm = pms[arg];
@@ -1402,6 +2079,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 		goto fallback;
 	    }
 	    pm->u.val = stk[top];
+	    wrote = 1;
 	    break;
 	}
 	case MBC_PREINC: {
@@ -1413,6 +2091,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    }
 	    v = (zlong)((zulong)pm->u.val + 1U);
 	    pm->u.val = v;
+	    wrote = 1;
 	    stk[++top] = v;
 	    break;
 	}
@@ -1425,6 +2104,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    }
 	    v = (zlong)((zulong)pm->u.val - 1U);
 	    pm->u.val = v;
+	    wrote = 1;
 	    stk[++top] = v;
 	    break;
 	}
@@ -1437,6 +2117,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    }
 	    v = pm->u.val;
 	    pm->u.val = (zlong)((zulong)v + 1U);
+	    wrote = 1;
 	    stk[++top] = v;
 	    break;
 	}
@@ -1449,6 +2130,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    }
 	    v = pm->u.val;
 	    pm->u.val = (zlong)((zulong)v - 1U);
+	    wrote = 1;
 	    stk[++top] = v;
 	    break;
 	}
@@ -1458,6 +2140,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = (zlong)((zulong)pm->u.val + (zulong)stk[top]);
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1467,6 +2150,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = (zlong)((zulong)pm->u.val - (zulong)stk[top]);
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1476,6 +2160,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = (zlong)((zulong)pm->u.val * (zulong)stk[top]);
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1488,6 +2173,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = (b == -1) ? (zlong)(-(zulong)pm->u.val) : (pm->u.val / b);
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1500,6 +2186,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = (b == -1) ? 0 : (pm->u.val % b);
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1509,6 +2196,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = pm->u.val & stk[top];
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1518,6 +2206,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = pm->u.val ^ stk[top];
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1527,6 +2216,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = pm->u.val | stk[top];
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1536,6 +2226,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = pm->u.val << stk[top];
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1545,6 +2236,7 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 	    if (!pm) { demote = 1; goto fallback; }
 	    res = pm->u.val >> stk[top];
 	    pm->u.val = res;
+	    wrote = 1;
 	    stk[top] = res;
 	    break;
 	}
@@ -1687,6 +2379,12 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
     return 1;
 
 fallback:
+    if (demote && !wrote) {
+	/* Upgrade cleanly to mixed int/float VM before demoting. */
+	bc->flags |= MBC_F_MIXED;
+	unqueue_signals();
+	return mbc_exec_vm_mixed(vw, se, out);
+    }
     if (demote) {
 	bc->valid = 2;
 	if (se)
@@ -1694,6 +2392,15 @@ fallback:
     }
     unqueue_signals();
     return 0;
+}
+
+static inline int
+mbc_dispatch_vm(const struct mbc_view *vw, struct mbc_site_entry *se,
+		mnumber *out)
+{
+    if (vw->h->flags & MBC_F_MIXED)
+	return mbc_exec_vm_mixed(vw, se, out);
+    return mbc_exec_vm(vw, se, out);
 }
 
 static int
@@ -1727,11 +2434,10 @@ mbc_eval_with_site(const char *s, int no_comma, Wordcode site,
 		mbc_view_large(&vw, se->slot);
 	    else
 		goto slow_hash;
-	    if (vw.h->valid == 1 && vw.h->site == site &&
-		vw.h->site_gen == psh_eprog_gen) {
+	    if (vw.h->valid == 1 && vw.h->epoch == se->bc_epoch) {
 		if (no_comma && (vw.h->flags & MBC_F_HAS_COMMA))
 		    return 0;
-		if (mbc_exec_vm(&vw, se, out)) {
+		if (mbc_dispatch_vm(&vw, se, out)) {
 		    if (out_len)
 			*out_len = vw.h->src_len;
 		    return 1;
@@ -1755,6 +2461,7 @@ slow_hash:
 		if (se) {
 		    se->site = site;
 		    se->gen = psh_eprog_gen;
+		    se->bc_epoch = 0;
 		    se->cprec = (unsigned char)cprec;
 		    se->tier = MBC_TIER_NEG;
 		}
@@ -1767,6 +2474,7 @@ slow_hash:
 	    if (se) {
 		se->site = site;
 		se->gen = psh_eprog_gen;
+		se->bc_epoch = 0;
 		se->cprec = (unsigned char)cprec;
 		se->tier = MBC_TIER_NEG;
 	    }
@@ -1790,12 +2498,11 @@ slow_hash:
 
     if (!(bc->valid && bc->src_len == (unsigned short)len && bc->hash == h &&
 	  bc->cprec == (unsigned char)cprec && memcmp(vw.src, s, len) == 0)) {
-	bc->site = NULL;
-	bc->site_gen = 0;
 	if (!mbc_compile(&vw, s, len, h, cprec)) {
 	    if (se) {
 		se->site = site;
 		se->gen = psh_eprog_gen;
+		se->bc_epoch = 0;
 		se->cprec = (unsigned char)cprec;
 		se->tier = MBC_TIER_NEG;
 	    }
@@ -1805,6 +2512,7 @@ slow_hash:
 	if (se) {
 	    se->site = site;
 	    se->gen = psh_eprog_gen;
+	    se->bc_epoch = 0;
 	    se->cprec = (unsigned char)cprec;
 	    se->tier = MBC_TIER_NEG;
 	}
@@ -1812,10 +2520,9 @@ slow_hash:
     }
 
     if (se) {
-	bc->site = site;
-	bc->site_gen = psh_eprog_gen;
 	se->site = site;
 	se->gen = psh_eprog_gen;
+	se->bc_epoch = bc->epoch;
 	se->cprec = (unsigned char)cprec;
 	se->tier = tier;
 	se->slot = (unsigned char)slot;
@@ -1824,7 +2531,7 @@ slow_hash:
     if (no_comma && (bc->flags & MBC_F_HAS_COMMA))
 	return 0;
 
-    if (mbc_exec_vm(&vw, se, out)) {
+    if (mbc_dispatch_vm(&vw, se, out)) {
 	if (out_len)
 	    *out_len = len;
 	return 1;
@@ -1864,12 +2571,11 @@ matheval_site(Wordcode site, mnumber *out)
 	mbc_view_large(&vw, se->slot);
     else
 	return 0;
-    if (vw.h->valid != 1 || vw.h->site != site ||
-	vw.h->site_gen != psh_eprog_gen)
+    if (vw.h->valid != 1 || vw.h->epoch != se->bc_epoch)
 	return 0;
     if (!mlevel)
 	outputradix = outputunderscore = 0;
-    if (mbc_exec_vm(&vw, se, out)) {
+    if (mbc_dispatch_vm(&vw, se, out)) {
 	lastmathval = *out;
 	return 1;
     }
