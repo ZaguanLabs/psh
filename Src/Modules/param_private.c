@@ -126,7 +126,7 @@ makeprivate(HashNode hn, UNUSED(int flags))
 	}
 	/* PM_HIDE so new parameters in deeper scopes do not shadow */
 	pm->node.flags |= (PM_HIDE|PM_SPECIAL|PM_REMOVABLE|PM_RO_BY_DESIGN);
-	pm->level -= 1;
+	psh_scope_setlevel(pm, pm->level - 1);
     }
 }
 

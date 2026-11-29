@@ -72,12 +72,22 @@ struct scanstatus {
 
 /* Only the real parameter table is indexed. No public layout is changed. */
 #define SCOPE_WORD_BITS (sizeof(unsigned long) * CHAR_BIT)
+#define SCOPE_LEVEL_MAX 64
+#define SCOPE_INLINE_BUCKETS 16
+
+struct scope_level_track {
+    unsigned short count; /* 0..SCOPE_INLINE_BUCKETS, or 0xffff = overflow */
+    unsigned short buckets[SCOPE_INLINE_BUCKETS];
+};
+
 static HashTable scope_owner;
 static HashNode *scope_nodes;
 static HashFunc scope_hash;
 static unsigned long *scope_bits;
 static int scope_size, scope_valid, scope_opaque;
 static unsigned scope_loading;
+static struct scope_level_track scope_levels[SCOPE_LEVEL_MAX];
+static int scope_max_level, scope_high_overflow;
 
 /**/
 mod_export int
@@ -105,13 +115,55 @@ psh_scope_native_end(int aware)
 }
 
 static inline void
-scope_mark_bucket(HashTable ht, unsigned bucket)
+scope_mark_level(unsigned bucket, int level)
 {
-    if (ht == scope_owner && scope_valid && ht->nodes == scope_nodes &&
-	ht->hsize == scope_size && ht->hash == scope_hash)
+    if (level <= 0)
+	return;
+    if (level > SCOPE_LEVEL_MAX || bucket >= 0xffffU) {
+	scope_high_overflow = 1;
+	return;
+    }
+    if (level > scope_max_level)
+	scope_max_level = level;
+    {
+	struct scope_level_track *sl = &scope_levels[level - 1];
+	unsigned short cnt = sl->count;
+	unsigned short b = (unsigned short)bucket;
+	unsigned short k;
+	if (cnt == 0xffffU)
+	    return;
+	for (k = 0; k < cnt; k++) {
+	    if (sl->buckets[k] == b)
+		return;
+	    if (sl->buckets[k] > b)
+		break;
+	}
+	if (cnt >= SCOPE_INLINE_BUCKETS) {
+	    sl->count = 0xffffU;
+	    return;
+	}
+	if (k < cnt)
+	    memmove(&sl->buckets[k + 1], &sl->buckets[k],
+		    (size_t)(cnt - k) * sizeof(sl->buckets[0]));
+	sl->buckets[k] = b;
+	sl->count = (unsigned short)(cnt + 1);
+    }
+}
+
+static inline void
+scope_mark_bucket_level(HashTable ht, unsigned bucket, int level)
+{
+    if (level > 0 && ht == scope_owner && scope_valid &&
+	ht->nodes == scope_nodes && ht->hsize == scope_size &&
+	ht->hash == scope_hash) {
 	scope_bits[bucket / SCOPE_WORD_BITS] |=
 	    1UL << (bucket % SCOPE_WORD_BITS);
+	scope_mark_level(bucket, level);
+    }
 }
+
+static inline unsigned psh_hasher_inline(const char *str);
+static inline unsigned psh_bucket(unsigned hashval, unsigned hsize);
 
 /* An aware native module must notify after promoting a visible parameter.
  * Detached snapshots and associative elements are deliberately not indexed. */
@@ -119,13 +171,14 @@ static void
 scope_mark_parameter(Param pm)
 {
     if (scope_valid && paramtab == scope_owner && paramtab->hash == hasher &&
-	paramtab->cmpnodes == strcmp && pm) {
-	unsigned bucket = hasher(pm->node.nam) % paramtab->hsize;
+	paramtab->cmpnodes == strcmp && pm && pm->level > 0) {
+	unsigned bucket = psh_bucket(psh_hasher_inline(pm->node.nam),
+				     (unsigned)paramtab->hsize);
 	HashNode hn;
 	for (hn = paramtab->nodes[bucket]; hn && hn != (HashNode)pm; hn = hn->next)
 	    ;
 	if (hn)
-	    scope_mark_bucket(paramtab, bucket);
+	    scope_mark_bucket_level(paramtab, bucket, pm->level);
     }
 }
 
@@ -173,13 +226,21 @@ scope_rebuild(HashTable ht)
     scope_nodes = ht->nodes;
     scope_hash = ht->hash;
     scope_size = ht->hsize;
+    memset(scope_levels, 0, sizeof(scope_levels));
+    scope_max_level = 0;
+    scope_high_overflow = 0;
     for (i = 0; i < ht->hsize; i++) {
 	HashNode hn;
-	for (hn = ht->nodes[i]; hn; hn = hn->next)
-	    if (((Param)hn)->level > 0) {
-		scope_bits[i / SCOPE_WORD_BITS] |= 1UL << (i % SCOPE_WORD_BITS);
-		break;
+	for (hn = ht->nodes[i]; hn; hn = hn->next) {
+	    Param opm;
+	    for (opm = (Param)hn; opm; opm = opm->old) {
+		if (opm->level > 0) {
+		    scope_bits[i / SCOPE_WORD_BITS] |=
+			1UL << (i % SCOPE_WORD_BITS);
+		    scope_mark_level((unsigned)i, opm->level);
+		}
 	    }
+	}
     }
     scope_valid = 1;
     return 1;
@@ -307,7 +368,8 @@ addhashnode2(HashTable ht, char *nam, void *nodeptr)
 	hashval = psh_bucket(psh_hasher_inline(hn->nam), (unsigned)ht->hsize);
     else
 	hashval = ht->hash(hn->nam) % ht->hsize;
-    scope_mark_bucket(ht, hashval);
+    if (ht == scope_owner)
+	scope_mark_bucket_level(ht, hashval, ((Param)hn)->level);
     hp = ht->nodes[hashval];
 
     /* check if this is the first node for this hash value */
@@ -677,8 +739,55 @@ psh_scanparamscope(HashTable ht, ScanFunc scanfunc)
 	scanhashtable(ht, 0, 0, 0, scanfunc, 0);
 	return;
     }
+    if (!scope_high_overflow && scope_max_level <= locallevel)
+	return;
+    if (!scope_high_overflow && locallevel < SCOPE_LEVEL_MAX &&
+	scope_max_level == locallevel + 1 &&
+	scope_levels[locallevel].count != 0xffffU) {
+	unsigned short local_b[SCOPE_INLINE_BUCKETS];
+	unsigned short cnt = scope_levels[locallevel].count;
+	unsigned short k;
+
+	if (cnt)
+	    memcpy(local_b, scope_levels[locallevel].buckets,
+		   (size_t)cnt * sizeof(local_b[0]));
+	scope_levels[locallevel].count = 0;
+	while (scope_max_level > 0 &&
+	       scope_levels[scope_max_level - 1].count == 0)
+	    scope_max_level--;
+	if (!cnt)
+	    return;
+
+	st.sorted = 0;
+	impl(ht)->scan = &st;
+	for (k = 0; k < cnt; k++) {
+	    int b = (int)local_b[k];
+	    for (st.u.u = nodes[b]; st.u.u; ) {
+		HashNode hn = st.u.u;
+		st.u.u = hn->next;
+		scanfunc(hn, 0);
+	    }
+	    if (scope_valid && psh_scope_tracking()) {
+		HashNode hn;
+		for (hn = nodes[b]; hn; hn = hn->next)
+		    if (((Param)hn)->level > 0)
+			break;
+		if (!hn)
+		    scope_bits[b / SCOPE_WORD_BITS] &=
+			~(1UL << (b % SCOPE_WORD_BITS));
+	    }
+	    if (!scope_valid || !psh_scope_tracking() ||
+		scope_high_overflow || scope_max_level > locallevel) {
+		i = b + 1;
+		goto fallback_loop;
+	    }
+	}
+	impl(ht)->scan = NULL;
+	return;
+    }
     st.sorted = 0;
     impl(ht)->scan = &st;
+  fallback_loop:
     while (i < hsize) {
 	if (scope_valid && psh_scope_tracking()) {
 	    unsigned long bits = scope_bits[i / SCOPE_WORD_BITS] &
@@ -713,6 +822,22 @@ psh_scanparamscope(HashTable ht, ScanFunc scanfunc)
 	i++;
     }
     impl(ht)->scan = NULL;
+    if (scope_valid && psh_scope_tracking()) {
+	if (locallevel == 0) {
+	    memset(scope_levels, 0, sizeof(scope_levels));
+	    scope_max_level = 0;
+	    scope_high_overflow = 0;
+	} else if (!scope_high_overflow && locallevel < SCOPE_LEVEL_MAX) {
+	    int lv;
+	    for (lv = locallevel; lv < SCOPE_LEVEL_MAX; lv++)
+		scope_levels[lv].count = 0;
+	    if (scope_max_level > locallevel)
+		scope_max_level = locallevel;
+	    while (scope_max_level > 0 &&
+		   scope_levels[scope_max_level - 1].count == 0)
+		scope_max_level--;
+	}
+    }
 }
 
 /* Expand hash tables when they get too many entries. *

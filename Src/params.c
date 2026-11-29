@@ -3872,10 +3872,13 @@ assignstrvalue(Value v, char *val, int flags)
 
             /* Does new size differ? */
             if (newsize != zlen || v->pm->gsu.s->setfn != strsetfn) {
+		size_t tail = (size_t)(zlen - v->end);
                 x = (char *) zalloc(newsize + 1);
-                strncpy(x, z, v->start);
-                strcpy(x + v->start, val);
-                strcat(x + v->start, z + v->end);
+                if (v->start)
+                    memcpy(x, z, (size_t)v->start);
+                if (vlen)
+                    memcpy(x + v->start, val, (size_t)vlen);
+                memcpy(x + v->start + vlen, z + v->end, tail + 1);
                 v->pm->gsu.s->setfn(v->pm, x);
             } else {
 		Param pm = v->pm;
@@ -4430,6 +4433,123 @@ assignsparam(char *s, char *val, int flags)
     size_t lvar;
     mnumber lhs, rhs;
     int sstart, created = 0;
+
+    /* Fast path for plain ASCII identifier assignments to existing ordinary
+     * PM_SCALAR (set or += append) or PM_INTEGER (plain base-10 literal). */
+    if (val && isset(EXECOPT) &&
+	paramtab == realparamtab &&
+	paramtab->getnode == getparamnode &&
+	paramtab->hash == hasher &&
+	paramtab->cmpnodes == strcmp &&
+	!isset(ALLEXPORT) && !isset(AUTONAMEDIRS) &&
+	(!(flags & ASSPM_WARN) ||
+	 (!isset(WARNCREATEGLOBAL) && !isset(WARNNESTEDVAR))) &&
+	(unsigned char)s[0] <= 0x7f &&
+	(typtab[(unsigned char)s[0]] & IIDENT) && !idigit(s[0])) {
+	const char *p = s;
+	unsigned hv = 0;
+	do {
+	    hv += (hv << 5) + (unsigned char)*p;
+	    p++;
+	} while ((unsigned char)*p <= 0x7f &&
+		 (typtab[(unsigned char)*p] & IIDENT));
+	if (*p == '\0') {
+	    size_t slen = (size_t)(p - s);
+	    unsigned hsize = (unsigned)paramtab->hsize;
+	    unsigned bucket = ((hsize & (hsize - 1)) == 0)
+		? (hv & (hsize - 1)) : (hv % hsize);
+	    unsigned char c0 = (unsigned char)s[0];
+	    HashNode hp;
+
+	    queue_signals();
+	    for (hp = paramtab->nodes[bucket]; hp; hp = hp->next) {
+		if ((unsigned char)hp->nam[0] == c0 &&
+		    (slen == 1 || memcmp(hp->nam + 1, s + 1, slen - 1) == 0) &&
+		    hp->nam[slen] == '\0')
+		    break;
+	    }
+	    if (hp) {
+		Param pm = (Param)hp;
+		if (!pm->env &&
+		    !(pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_READONLY|
+					PM_RESTRICTED|PM_EXPORTED|PM_NAMEDDIR|
+					PM_TIED|PM_SPECIAL|PM_LEFT|PM_RIGHT_B|
+					PM_RIGHT_Z|PM_LOWER|PM_UPPER))) {
+		    int ptype = PM_TYPE(pm->node.flags);
+		    if (ptype == PM_SCALAR && pm->gsu.s == &stdscalar_gsu) {
+			pm->node.flags &= ~PM_DEFAULTED;
+			if (!(flags & ASSPM_AUGMENT)) {
+			    invalidate_scalar_cursor(pm);
+			    zsfree(pm->u.str);
+			    pm->u.str = val;
+			    unqueue_signals();
+			    return pm;
+			} else if (!*val) {
+			    zsfree(val);
+			    unqueue_signals();
+			    return pm;
+			} else if (!pm->u.str || !*pm->u.str) {
+			    invalidate_scalar_cursor(pm);
+			    zsfree(pm->u.str);
+			    pm->u.str = val;
+			    unqueue_signals();
+			    return pm;
+			} else {
+			    char *z = pm->u.str;
+			    size_t zlen = strlen(z);
+			    size_t vlen = val[1] ? strlen(val) : 1;
+			    char *x;
+			    if (zlen >= 4096 && zlen <= INT_MAX) {
+				invalidate_scalar_cursor(pm);
+				x = (char *)zrealloc(z, zlen + vlen + 1);
+				memcpy(x + zlen, val, vlen + 1);
+				pm->u.str = x;
+			    } else {
+				x = (char *)zalloc(zlen + vlen + 1);
+				memcpy(x, z, zlen);
+				memcpy(x + zlen, val, vlen + 1);
+				invalidate_scalar_cursor(pm);
+				zsfree(z);
+				pm->u.str = x;
+			    }
+			    zsfree(val);
+			    unqueue_signals();
+			    return pm;
+			}
+		    } else if (ptype == PM_INTEGER &&
+			       pm->gsu.i == &stdinteger_gsu &&
+			       !(flags & (ASSPM_AUGMENT|ASSPM_ENV_IMPORT))) {
+			const char *vp = val;
+			int neg = 0;
+			if (*vp == '-') {
+			    neg = 1;
+			    vp++;
+			}
+			if ((vp[0] == '0' && vp[1] == '\0') ||
+			    ((unsigned char)(vp[0] - '1') <= 8U)) {
+			    zlong ival = 0;
+			    int digits = 0;
+			    while ((unsigned char)(*vp - '0') <= 9U &&
+				   digits < 18) {
+				ival = ival * 10 + (*vp - '0');
+				vp++;
+				digits++;
+			    }
+			    if (*vp == '\0') {
+				pm->node.flags &= ~PM_DEFAULTED;
+				lastbase = -1;
+				pm->u.val = neg ? -ival : ival;
+				zsfree(val);
+				unqueue_signals();
+				return pm;
+			    }
+			}
+		    }
+		}
+	    }
+	    unqueue_signals();
+	}
+    }
 
     if (!isident(s)) {
 	zerr("not an identifier: %s", s);
@@ -7102,6 +7222,8 @@ scanendscope(HashNode hn, UNUSED(int flags))
 	    pm->old = tpm->old;
 	    pm->node.flags = (tpm->node.flags & ~PM_NORESTORE);
 	    pm->level = tpm->level;
+	    if (pm->level > 0)
+		psh_scope_mark(pm);
 	    pm->base = tpm->base;
 	    pm->width = tpm->width;
 	    if (pm->env)
