@@ -1467,6 +1467,141 @@ invalidate_all_scalar_cursors(void)
     }
 }
 
+/* Fast length lookup for ${#var} in try_simple_paramsubst(). */
+/**/
+int
+psh_fast_param_len(Param pm, zlong *out)
+{
+    switch (PM_TYPE(pm->node.flags)) {
+    case PM_SCALAR:
+	if (pm->gsu.s != &stdscalar_gsu)
+	    return 0;
+	{
+	    char *sv = pm->u.str ? pm->u.str : "";
+	    *out = isset(MULTIBYTE) ? (zlong)MB_METASTRLEN(sv)
+				    : (zlong)ztrlen(sv);
+	    return 1;
+	}
+    case PM_ARRAY:
+	if (isset(KSHARRAYS) || pm->gsu.a != &stdarray_gsu)
+	    return 0;
+	*out = pm->u.arr ? (zlong)array_length_full(pm, pm->u.arr) : 0;
+	return 1;
+    case PM_INTEGER:
+	if (pm->gsu.i != &stdinteger_gsu ||
+	    (pm->base != 0 && pm->base != 10 && pm->base != -10))
+	    return 0;
+	{
+	    zlong iv = pm->u.val;
+	    zulong uv = (iv < 0) ? (zulong)0 - (zulong)iv : (zulong)iv;
+	    zlong digits = (iv < 0) ? 1 : 0;
+	    do {
+		digits++;
+		uv /= 10;
+	    } while (uv);
+	    *out = digits;
+	    return 1;
+	}
+    default:
+	return 0;
+    }
+}
+
+/* Fast 1-based single-element lookup for $var[idx] / ${var[idx]} in
+ * try_simple_paramsubst().  Reuses array_lengths[] and scalar_index_cache[]. */
+/**/
+int
+psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
+{
+    if (idx < 1 || idx > (zlong)0x7fffffff || isset(KSHARRAYS))
+	return 0;
+
+    switch (PM_TYPE(pm->node.flags)) {
+    case PM_ARRAY: {
+	char **arr;
+	if (pm->gsu.a != &stdarray_gsu)
+	    return 0;
+	arr = pm->u.arr;
+	if (!arr || !array_length_ge(pm, arr, (unsigned)idx)) {
+	    if (unset(UNSET))
+		return 0;
+	    *val_out = "";
+	    *len_out = 0;
+	    return 1;
+	}
+	*val_out = arr[idx - 1];
+	*len_out = strlen(*val_out);
+	return 1;
+    }
+    case PM_SCALAR: {
+	const char *s, *t;
+	zlong nchars = idx;
+	int lastcharlen = 1;
+	unsigned char mb = isset(MULTIBYTE) ? 1 : 0;
+	struct scalar_index_cursor *ce;
+
+	if (pm->gsu.s != &stdscalar_gsu)
+	    return 0;
+	if (mb && !psh_ctype_is_utf8())
+	    return 0;
+	s = pm->u.str;
+	if (!s || !*s) {
+	    if (unset(UNSET))
+		return 0;
+	    *val_out = "";
+	    *len_out = 0;
+	    return 1;
+	}
+	queue_signals();
+	ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+				 (SCALAR_INDEX_CACHE_SIZE - 1)];
+	t = s;
+	if (ce->gen == scalar_index_gen && ce->pm == pm &&
+	    ce->str == s && ce->mb == mb && idx >= ce->char_pos) {
+	    t = s + ce->byte_off;
+	    nchars = idx - ce->char_pos;
+	    lastcharlen = ce->lastcharlen;
+	}
+	if (mb)
+	    MB_METACHARINIT();
+	for (; nchars && *t;) {
+	    if (nchars >= 8 && ASCII_INDEX8(t)) {
+		t += 8;
+		nchars -= 8;
+		lastcharlen = 1;
+	    } else {
+		t += (lastcharlen = (unsigned char)*t <= 0x7f ?
+		      1 : !mb ? 1 + (*t == Meta) :
+		      MB_METACHARLEN((char *)t));
+		nchars--;
+	    }
+	}
+	if (nchars) {
+	    unqueue_signals();
+	    if (unset(UNSET))
+		return 0;
+	    *val_out = "";
+	    *len_out = 0;
+	    return 1;
+	}
+	ce->pm = pm;
+	ce->str = s;
+	ce->char_pos = idx;
+	ce->byte_off = (zlong)(t - s);
+	ce->lastcharlen = lastcharlen;
+	ce->mb = mb;
+	ce->gen = scalar_index_gen;
+	unqueue_signals();
+
+	*val_out = t - lastcharlen;
+	*len_out = (size_t)lastcharlen;
+	return 1;
+    }
+    default:
+	return 0;
+    }
+}
+
 /**/
 static zlong
 getarg(char **str, int *inv, Value v, int a2, zlong *w,

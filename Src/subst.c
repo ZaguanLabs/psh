@@ -242,6 +242,40 @@ stringsubstquote(char *strstart, char **pstrdpos)
  * Returns 1 if handled (updating node data and *str), 0 to fall back to
  * paramsubst() without mutating *str or node.
  */
+static inline Param
+subst_lookup_param(const char *idbeg, size_t idlen, unsigned hv)
+{
+    unsigned hsize = (unsigned)paramtab->hsize;
+    unsigned bucket = ((hsize & (hsize - 1)) == 0) ? (hv & (hsize - 1))
+						   : (hv % hsize);
+    unsigned char c0 = (unsigned char)idbeg[0];
+    HashNode hp;
+
+    for (hp = paramtab->nodes[bucket]; hp; hp = hp->next) {
+	if ((unsigned char)hp->nam[0] == c0 &&
+	    (idlen == 1 || memcmp(hp->nam + 1, idbeg + 1, idlen - 1) == 0) &&
+	    hp->nam[idlen] == '\0')
+	    return (Param)hp;
+    }
+    return NULL;
+}
+
+static inline char *
+subst_format_zlong(zlong iv, char *endp, size_t *len_out)
+{
+    zulong uv = (iv < 0) ? (zulong)0 - (zulong)iv : (zulong)iv;
+    char *np = endp;
+    *np = '\0';
+    do {
+	*--np = (char)('0' + (uv % 10));
+	uv /= 10;
+    } while (uv);
+    if (iv < 0)
+	*--np = '-';
+    *len_out = (size_t)(endp - np);
+    return np;
+}
+
 static int
 try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 {
@@ -262,7 +296,36 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	s++;
     }
 
-    if ((unsigned char)(*s - '1') <= 8U) {
+    if (inbrace && (*s == Pound || *s == '#')) {
+	const char *idbeg;
+	unsigned hv = 0;
+	Param pm;
+	zlong cnt;
+
+	s++;
+	if (!((unsigned char)*s <= 0x7f &&
+	      (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
+	    return 0;
+	if (!psh_paramtab_is_standard())
+	    return 0;
+	idbeg = s;
+	do {
+	    hv += (hv << 5) + (unsigned char)*s;
+	    s++;
+	} while ((unsigned char)*s <= 0x7f &&
+		 (typtab[(unsigned char)*s] & IIDENT));
+	if (*s != Outbrace)
+	    return 0;
+	fstr = s + 1;
+	pm = subst_lookup_param(idbeg, (size_t)(s - idbeg), hv);
+	if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
+				      PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+				      PM_LOWER|PM_UPPER)))
+	    return 0;
+	if (!psh_fast_param_len(pm, &cnt))
+	    return 0;
+	val = subst_format_zlong(cnt, numbuf + sizeof(numbuf) - 1, &vlen);
+    } else if ((unsigned char)(*s - '1') <= 8U) {
 	int ppar = *s - '0';
 	int i;
 	char next = s[1];
@@ -297,10 +360,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	const char *idbeg = s;
 	unsigned hv = 0;
 	size_t idlen;
-	unsigned hsize, bucket;
-	unsigned char c0;
-	HashNode hp;
-	Param pm = NULL;
+	Param pm;
 
 	if (!psh_paramtab_is_standard())
 	    return 0;
@@ -309,69 +369,99 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	    s++;
 	} while ((unsigned char)*s <= 0x7f &&
 		 (typtab[(unsigned char)*s] & IIDENT));
-
-	if (inbrace) {
-	    if (*s != Outbrace)
-		return 0;
-	    fstr = s + 1;
-	} else {
-	    unsigned char next = (unsigned char)*s;
-	    if (!(next == 0 ||
-		  (next <= 0x7f && next != '[' && next != ':') ||
-		  (next != (unsigned char)Inbrack && itok((char)next))))
-		return 0;
-	    fstr = s;
-	}
-
 	idlen = (size_t)(s - idbeg);
-	hsize = (unsigned)paramtab->hsize;
-	bucket = ((hsize & (hsize - 1)) == 0) ? (hv & (hsize - 1))
-					      : (hv % hsize);
-	c0 = (unsigned char)idbeg[0];
-	for (hp = paramtab->nodes[bucket]; hp; hp = hp->next) {
-	    if ((unsigned char)hp->nam[0] == c0) {
-		size_t k = 1;
-		while (k < idlen && hp->nam[k] == idbeg[k])
-		    k++;
-		if (k == idlen && hp->nam[k] == '\0') {
-		    pm = (Param)hp;
-		    break;
-		}
-	    }
-	}
-	if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
-				      PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
-				      PM_LOWER|PM_UPPER)))
-	    return 0;
 
-	switch (PM_TYPE(pm->node.flags)) {
-	case PM_SCALAR:
-	    if (pm->gsu.s != &stdscalar_gsu)
-		return 0;
-	    val = pm->u.str ? pm->u.str : "";
-	    vlen = strlen(val);
-	    break;
-	case PM_INTEGER:
-	    if (pm->gsu.i != &stdinteger_gsu ||
-		(pm->base != 0 && pm->base != 10 && pm->base != -10))
-		return 0;
-	    {
-		zlong iv = pm->u.val;
-		zulong uv = (iv < 0) ? (zulong)0 - (zulong)iv : (zulong)iv;
-		char *np = numbuf + sizeof(numbuf) - 1;
-		*np = '\0';
+	if ((*s == '[' || *s == Inbrack) && !isset(KSHARRAYS)) {
+	    char close_br = (*s == Inbrack) ? Outbrack : ']';
+	    char *sub = s + 1;
+	    zlong idx = 0;
+
+	    if ((unsigned char)(*sub - '1') <= 8U) {
+		int digits = 0;
+		while ((unsigned char)(*sub - '0') <= 9U && digits < 9) {
+		    idx = idx * 10 + (*sub - '0');
+		    sub++;
+		    digits++;
+		}
+		if (*sub != close_br)
+		    return 0;
+	    } else if ((unsigned char)*sub <= 0x7f &&
+		       (typtab[(unsigned char)*sub] & IIDENT) && !idigit(*sub)) {
+		const char *ib = sub;
+		unsigned ihv = 0;
+		Param ipm;
 		do {
-		    *--np = (char)('0' + (uv % 10));
-		    uv /= 10;
-		} while (uv);
-		if (iv < 0)
-		    *--np = '-';
-		val = np;
-		vlen = (size_t)((numbuf + sizeof(numbuf) - 1) - np);
+		    ihv += (ihv << 5) + (unsigned char)*sub;
+		    sub++;
+		} while ((unsigned char)*sub <= 0x7f &&
+			 (typtab[(unsigned char)*sub] & IIDENT));
+		if (*sub != close_br)
+		    return 0;
+		ipm = subst_lookup_param(ib, (size_t)(sub - ib), ihv);
+		if (!ipm || (ipm->node.flags & (PM_UNSET|PM_AUTOLOAD)) ||
+		    PM_TYPE(ipm->node.flags) != PM_INTEGER ||
+		    ipm->gsu.i != &stdinteger_gsu || ipm->u.val < 1)
+		    return 0;
+		idx = ipm->u.val;
+	    } else {
+		return 0;
 	    }
-	    break;
-	default:
-	    return 0;
+	    s = sub + 1;
+	    if (inbrace) {
+		if (*s != Outbrace)
+		    return 0;
+		fstr = s + 1;
+	    } else {
+		unsigned char next = (unsigned char)*s;
+		if (!(next == 0 ||
+		      (next <= 0x7f && next != '[' && next != ':') ||
+		      (next != (unsigned char)Inbrack && itok((char)next))))
+		    return 0;
+		fstr = s;
+	    }
+	    pm = subst_lookup_param(idbeg, idlen, hv);
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
+					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					  PM_LOWER|PM_UPPER)))
+		return 0;
+	    if (!psh_fast_param_elem(pm, idx, &val, &vlen))
+		return 0;
+	} else {
+	    if (inbrace) {
+		if (*s != Outbrace)
+		    return 0;
+		fstr = s + 1;
+	    } else {
+		unsigned char next = (unsigned char)*s;
+		if (!(next == 0 ||
+		      (next <= 0x7f && next != '[' && next != ':') ||
+		      (next != (unsigned char)Inbrack && itok((char)next))))
+		    return 0;
+		fstr = s;
+	    }
+	    pm = subst_lookup_param(idbeg, idlen, hv);
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
+					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					  PM_LOWER|PM_UPPER)))
+		return 0;
+
+	    switch (PM_TYPE(pm->node.flags)) {
+	    case PM_SCALAR:
+		if (pm->gsu.s != &stdscalar_gsu)
+		    return 0;
+		val = pm->u.str ? pm->u.str : "";
+		vlen = strlen(val);
+		break;
+	    case PM_INTEGER:
+		if (pm->gsu.i != &stdinteger_gsu ||
+		    (pm->base != 0 && pm->base != 10 && pm->base != -10))
+		    return 0;
+		val = subst_format_zlong(pm->u.val,
+					 numbuf + sizeof(numbuf) - 1, &vlen);
+		break;
+	    default:
+		return 0;
+	    }
 	}
     } else {
 	return 0;
@@ -380,7 +470,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
     l->list.flags &= ~LF_ARRAY;
     ostr = (char *)getdata(n);
     pl = (size_t)(aptr - ostr);
-    sl = strlen(fstr);
+    sl = !fstr[0] ? 0 : (!fstr[1] ? 1 : strlen(fstr));
 
     if (!pl && !sl) {
 	if (qt && !vlen) {
@@ -421,13 +511,35 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
     char *str  = str3, *first_hi = str3, c;
 
     if (!errflag && !asssub) {
-	while ((signed char)*first_hi > 0)
-	    first_hi++;
-	if (!*first_hi)
-	    return node;
-	str = first_hi;
+	char *p = str3, *first_subst = NULL;
+	for (;;) {
+	    while ((signed char)p[0] > 0 && (signed char)p[1] > 0 &&
+		   (signed char)p[2] > 0 && (signed char)p[3] > 0)
+		p += 4;
+	    while ((signed char)*p > 0)
+		p++;
+	    c = *p;
+	    if (!c) {
+		if (!first_subst)
+		    return node;
+		str = first_subst;
+		goto subst_loop;
+	    }
+	    if (c == Inpar && p > str3 &&
+		(p[-1] == Inang || p[-1] == OutangProc ||
+		 (p == str3 + 1 && p[-1] == Equals))) {
+		str = p - 1;
+		first_hi = first_subst ? first_subst : str3;
+		goto proc_subst;
+	    }
+	    if (!first_subst &&
+		(c == String || c == Qstring || c == Tick || c == Qtick))
+		first_subst = p;
+	    p++;
+	}
     }
 
+proc_subst:
     while (!errflag && *str) {
 	/* Every process substitution starts with a marker and Inpar. */
 	char *paren = strchr(str + 1, Inpar);
@@ -472,6 +584,7 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
     }
     str = first_hi;
 
+subst_loop:
     while (!errflag && (c = *str)) {
 	if ((qt = c == Qstring) || c == String) {
 	    if ((c = str[1]) == Inpar || c == Inparmath) {
