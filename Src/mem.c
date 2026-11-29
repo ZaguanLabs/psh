@@ -344,6 +344,12 @@ switch_heaps(Heap new)
     return h;
 }
 
+/* Bounded freelist of recycled Heapstack nodes to avoid zalloc/zfree churn
+ * on hot loop pushheap()/popheap() calls (already called under queue_signals). */
+#define HEAPSTACK_POOL_MAX 64
+static Heapstack heapstack_pool;
+static int heapstack_pool_count;
+
 /* save states of zsh heaps */
 
 /**/
@@ -361,7 +367,13 @@ pushheap(void)
 
     for (h = heaps; h; h = h->next) {
 	DPUTS(!h->used && h->next, "BUG: empty heap");
-	hs = (Heapstack) zalloc(sizeof(*hs));
+	if (heapstack_pool) {
+	    hs = heapstack_pool;
+	    heapstack_pool = hs->next;
+	    heapstack_pool_count--;
+	} else {
+	    hs = (Heapstack) zalloc(sizeof(*hs));
+	}
 	hs->next = h->sp;
 	h->sp = hs;
 	hs->used = h->used;
@@ -551,7 +563,13 @@ popheap(void)
 	    } else if (ARENA_SIZEOF(h) - h->used >
 		       ARENA_SIZEOF(fheap) - fheap->used)
 		fheap = h;
-	    zfree(hs, sizeof(*hs));
+	    if (heapstack_pool_count < HEAPSTACK_POOL_MAX) {
+		hs->next = heapstack_pool;
+		heapstack_pool = hs;
+		heapstack_pool_count++;
+	    } else {
+		zfree(hs, sizeof(*hs));
+	    }
 
 	    hl = h;
 	} else {

@@ -1143,6 +1143,13 @@ assigngetset(Param pm)
  * provided it is unset and not special.  If the parameter can't be        *
  * created because it already exists, the PM_UNSET flag is cleared.        */
 
+/* Bounded freelist of recycled struct param heap blocks to avoid malloc/free
+ * churn on local variable creation and function scope teardown.  Every block
+ * remains a genuine zalloc(sizeof(struct param)) allocation. */
+#define PARAM_POOL_MAX 64
+static Param param_pool;
+static int param_pool_count;
+
 /**/
 mod_export Param
 createparam(char *name, int flags)
@@ -1192,7 +1199,17 @@ createparam(char *name, int flags)
 	    pm->base = pm->width = 0;
 	    oldpm = pm->old;
 	} else {
-	    pm = (Param) zshcalloc(sizeof *pm);
+	    queue_signals();
+	    if (param_pool) {
+		pm = param_pool;
+		param_pool = (Param)pm->node.next;
+		param_pool_count--;
+		unqueue_signals();
+		memset(pm, 0, sizeof *pm);
+	    } else {
+		unqueue_signals();
+		pm = (Param) zshcalloc(sizeof *pm);
+	    }
 	    if ((pm->old = oldpm)) {
 		/*
 		 * needed to avoid freeing oldpm, but we do take it
@@ -6221,7 +6238,16 @@ freeparamnode(HashNode hn)
     /* If this variable was tied by the user, ename was ztrdup'd */
     if (!(pm->node.flags & PM_SPECIAL))
 	zsfree(pm->ename);
-    zfree(pm, sizeof(struct param));
+    queue_signals();
+    if (param_pool_count < PARAM_POOL_MAX) {
+	pm->node.next = (HashNode)param_pool;
+	param_pool = pm;
+	param_pool_count++;
+	unqueue_signals();
+    } else {
+	unqueue_signals();
+	zfree(pm, sizeof(struct param));
+    }
 }
 
 /* Print a parameter */

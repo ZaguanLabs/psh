@@ -4409,18 +4409,25 @@ savepatterndisables(void)
 /*
  * Function scope saving pattern enables.
  */
+#define ZPC_DISABLES_POOL_MAX 64
+static unsigned int zpc_disables_buf[ZPC_DISABLES_POOL_MAX];
+static int zpc_disables_depth;
 
 /**/
 void
 startpatternscope(void)
 {
-    Zpc_disables_save newdis;
+    if (zpc_disables_depth < ZPC_DISABLES_POOL_MAX) {
+	zpc_disables_buf[zpc_disables_depth++] = savepatterndisables();
+    } else {
+	Zpc_disables_save newdis;
 
-    newdis = (Zpc_disables_save)zalloc(sizeof(*newdis));
-    newdis->next = zpc_disables_stack;
-    newdis->disables = savepatterndisables();
-
-    zpc_disables_stack = newdis;
+	newdis = (Zpc_disables_save)zalloc(sizeof(*newdis));
+	newdis->next = zpc_disables_stack;
+	newdis->disables = savepatterndisables();
+	zpc_disables_stack = newdis;
+	zpc_disables_depth++;
+    }
 }
 
 /*
@@ -4452,15 +4459,21 @@ restorepatterndisables(unsigned int disables)
 void
 endpatternscope(void)
 {
-    Zpc_disables_save olddis;
+    unsigned int disables;
 
-    olddis = zpc_disables_stack;
-    zpc_disables_stack = olddis->next;
+    if (zpc_disables_depth > ZPC_DISABLES_POOL_MAX) {
+	Zpc_disables_save olddis = zpc_disables_stack;
+
+	zpc_disables_stack = olddis->next;
+	disables = olddis->disables;
+	zfree(olddis, sizeof(*olddis));
+	zpc_disables_depth--;
+    } else {
+	disables = zpc_disables_buf[--zpc_disables_depth];
+    }
 
     if (isset(LOCALPATTERNS))
-	restorepatterndisables(olddis->disables);
-
-    zfree(olddis, sizeof(*olddis));
+	restorepatterndisables(disables);
 }
 
 /* Reinitialise pattern disables */
