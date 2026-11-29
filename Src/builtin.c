@@ -3483,6 +3483,7 @@ bin_functions(char *name, char **argv, Options ops, int func)
 
 	    p->next = mathfuncs;
 	    mathfuncs = p;
+	    invalidate_mathfuncs_cache();
 	    unqueue_signals();
 	}
 

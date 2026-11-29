@@ -1348,6 +1348,22 @@ del_autoparam(UNUSED(const char *modnam), const char *pnam, int flags)
 /**/
 MathFunc mathfuncs;
 
+#define MATHFUNC_CACHE_SIZE 32
+static MathFunc mathfunc_cache[MATHFUNC_CACHE_SIZE];
+static MathFunc mathfunc_cache_head;
+
+/**/
+unsigned long mathfuncs_gen = 1;
+
+/**/
+void
+invalidate_mathfuncs_cache(void)
+{
+    mathfuncs_gen++;
+    memset(mathfunc_cache, 0, sizeof(mathfunc_cache));
+    mathfunc_cache_head = mathfuncs;
+}
+
 /*
  * Remove a single math function form the list (utility function).
  * This does not delete a module math function, that's deletemathfunc().
@@ -1362,6 +1378,8 @@ removemathfunc(MathFunc previous, MathFunc current)
     else
 	mathfuncs = current->next;
 
+    invalidate_mathfuncs_cache();
+
     zsfree(current->name);
     zsfree(current->module);
     zfree(current, sizeof(*current));
@@ -1374,9 +1392,25 @@ MathFunc
 getmathfunc(const char *name, int autol)
 {
     MathFunc p, q = NULL;
+    unsigned h = 2166136261U, slot;
+    const unsigned char *s = (const unsigned char *)name;
+    unsigned char c0 = *s;
+
+    if (mathfunc_cache_head != mathfuncs)
+	invalidate_mathfuncs_cache();
+
+    while (*s)
+	h = (h ^ *s++) * 16777619U;
+    slot = (h ^ (h >> 5)) & (MATHFUNC_CACHE_SIZE - 1);
+    p = mathfunc_cache[slot];
+    if (p && (unsigned char)p->name[0] == c0 &&
+	!strcmp(p->name + 1, name + 1)) {
+	if (!autol || !p->module || (p->flags & MFF_USERFUNC))
+	    return p;
+    }
 
     for (p = mathfuncs; p; q = p, p = p->next)
-	if (!strcmp(name, p->name)) {
+	if ((unsigned char)p->name[0] == c0 && !strcmp(name + 1, p->name + 1)) {
 	    if (autol && p->module && !(p->flags & MFF_USERFUNC)) {
 		char *n = dupstring(p->module);
 		int flags = p->flags;
@@ -1390,6 +1424,8 @@ getmathfunc(const char *name, int autol)
 	       if (!p) {
 		   zerr("autoloading module %s failed to define math function: %s", n, name);
 	       }
+	    } else if (!p->module || (p->flags & MFF_USERFUNC)) {
+		mathfunc_cache[slot] = p;
 	    }
 	    return p;
 	}
@@ -1422,6 +1458,7 @@ addmathfunc(MathFunc f)
 
     f->next = mathfuncs;
     mathfuncs = f;
+    invalidate_mathfuncs_cache();
 
     return 0;
 }
@@ -1441,6 +1478,8 @@ deletemathfunc(MathFunc f)
 	    q->next = f->next;
 	else
 	    mathfuncs = f->next;
+
+	invalidate_mathfuncs_cache();
 
 	/* the following applies to both unloaded and user-defined functions */
 	if (f->module) {

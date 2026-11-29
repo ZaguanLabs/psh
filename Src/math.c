@@ -3634,28 +3634,96 @@ callmathfunc(char *o)
 {
     MathFunc f;
     char *a, *n;
+    char sbuf[128];
+    size_t olen = strlen(o);
     static mnumber dummy;
 
-    n = a = dupstring(o);
+    if (olen < sizeof(sbuf)) {
+	memcpy(sbuf, o, olen + 1);
+	n = a = sbuf;
+    } else {
+	n = a = dupstring(o);
+    }
 
     while (*a != '(')
 	a++;
     *a++ = '\0';
-    a[strlen(a) - 1] = '\0';
+    if (n == sbuf)
+	sbuf[olen - 1] = '\0';
+    else
+	a[strlen(a) - 1] = '\0';
 
     if ((f = getmathfunc(n, 1))) {
 	if ((f->flags & (MFF_STR|MFF_USERFUNC)) == MFF_STR) {
+	    if (n == sbuf) {
+		n = dupstring(n);
+		a = dupstring(a);
+	    }
 	    return f->sfunc(n, a, f->funcid);
+	} else if (!(f->flags & MFF_USERFUNC)) {
+	    int argc = 0;
+	    mnumber sargv[4];
+	    LinkList l = NULL;
+	    unsigned used = 0;
+
+	    while (iblank(*a))
+		a++;
+	    if (*a && mbc_eval(a, 1, &sargv[0], &used) && a[used] == '\0') {
+		argc = 1;
+		a += used;
+	    } else {
+		while (*a) {
+		    mnumber marg = mathevall(a, MPREC_ARG, &a);
+		    if (argc < 4) {
+			sargv[argc] = marg;
+		    } else {
+			mnumber *q;
+			if (!l) {
+			    int j;
+			    l = newlinklist();
+			    for (j = 0; j < 4; j++) {
+				q = (mnumber *) zhalloc(sizeof(mnumber));
+				*q = sargv[j];
+				addlinknode(l, q);
+			    }
+			}
+			q = (mnumber *) zhalloc(sizeof(mnumber));
+			*q = marg;
+			addlinknode(l, q);
+		    }
+		    argc++;
+		    if (errflag || mtok != COMMA)
+			break;
+		}
+	    }
+	    if (*a && !errflag)
+		zerr("bad math expression: illegal character: %c", *a);
+	    if (!errflag) {
+		if (argc >= f->minargs && (f->maxargs < 0 ||
+					   argc <= f->maxargs)) {
+		    mnumber *argv = NULL;
+		    if (l) {
+			LinkNode node;
+			mnumber *q = argv =
+			    (mnumber *)zhalloc(argc * sizeof(mnumber));
+			for (node = firstnode(l); node; incnode(node))
+			    *q++ = *(mnumber *)getdata(node);
+		    } else if (argc) {
+			argv = sargv;
+		    }
+		    return f->nfunc(n, argc, argv, f->funcid);
+		} else
+		    zerr("wrong number of arguments: %s", o);
+	    }
 	} else {
 	    int argc = 0;
-	    mnumber *argv = NULL, *q, marg;
+	    mnumber marg;
 	    LinkList l = newlinklist();
-	    LinkNode node;
 
-	    if (f->flags & MFF_USERFUNC) {
-		/* first argument is function name: always use mathfunc */
-		addlinknode(l, n);
-	    }
+	    if (n == sbuf)
+		n = dupstring(n);
+	    /* first argument is function name: always use mathfunc */
+	    addlinknode(l, n);
 
 	    if (f->flags & MFF_STR) {
 		if (!*a) {
@@ -3668,30 +3736,23 @@ callmathfunc(char *o)
 	    }
 	    while (*a) {
 		if (*a) {
+		    char *str;
 		    argc++;
-		    if (f->flags & MFF_USERFUNC) {
-			/* need to pass strings */
-			char *str;
-			if (f->flags & MFF_STR) {
-			    str = dupstring(a);
-			    a = "";
-			} else {
-			    marg = mathevall(a, MPREC_ARG, &a);
-			    if (marg.type & MN_FLOAT) {
-				/* convfloat is off the heap */
-				str = convfloat(marg.u.d, 0, 0, NULL);
-			    } else {
-				char buf[BDIGBUFSIZE];
-				convbase(buf, marg.u.l, 10);
-				str = dupstring(buf);
-			    }
-			}
-			addlinknode(l, str);
+		    if (f->flags & MFF_STR) {
+			str = dupstring(a);
+			a = "";
 		    } else {
-			q = (mnumber *) zhalloc(sizeof(mnumber));
-			*q = mathevall(a, MPREC_ARG, &a);
-			addlinknode(l, q);
+			marg = mathevall(a, MPREC_ARG, &a);
+			if (marg.type & MN_FLOAT) {
+			    /* convfloat is off the heap */
+			    str = convfloat(marg.u.d, 0, 0, NULL);
+			} else {
+			    char buf[BDIGBUFSIZE];
+			    convbase(buf, marg.u.l, 10);
+			    str = dupstring(buf);
+			}
 		    }
+		    addlinknode(l, str);
 		    if (errflag || mtok != COMMA)
 			break;
 		}
@@ -3701,23 +3762,13 @@ callmathfunc(char *o)
 	    if (!errflag) {
 		if (argc >= f->minargs && (f->maxargs < 0 ||
 					   argc <= f->maxargs)) {
-		    if (f->flags & MFF_USERFUNC) {
-			char *shfnam = f->module ? f->module : n;
-			Shfunc shfunc = getshfunc(shfnam);
-			if (!shfunc)
-			    zerr("no such function: %s", shfnam);
-			else {
-			    doshfunc(shfunc, l, 1);
-			    return lastmathval;
-			}
-		    } else {
-			if (argc) {
-			    q = argv =
-				(mnumber *)zhalloc(argc * sizeof(mnumber));
-			    for (node = firstnode(l); node; incnode(node))
-				*q++ = *(mnumber *)getdata(node);
-			}
-			return f->nfunc(n, argc, argv, f->funcid);
+		    char *shfnam = f->module ? f->module : n;
+		    Shfunc shfunc = getshfunc(shfnam);
+		    if (!shfunc)
+			zerr("no such function: %s", shfnam);
+		    else {
+			doshfunc(shfunc, l, 1);
+			return lastmathval;
 		    }
 		} else
 		    zerr("wrong number of arguments: %s", o);
