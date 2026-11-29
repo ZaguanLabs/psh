@@ -1,0 +1,16 @@
+--- a/src/zmdown.c
++++ b/src/zmdown.c
+@@ -268,7 +268,12 @@
+ };
+ /**/
+ int
+-setup_(UNUSED(Module m)) { return 0; }
++setup_(UNUSED(Module m)) {
++#ifdef PSH_SCOPE_INDEX_VERSION
++    psh_scope_module_ack(m);
++#endif
++    return 0;
++}
+ /**/
+ int
+ features_(Module m, char ***features) {

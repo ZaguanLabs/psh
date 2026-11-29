@@ -36,6 +36,23 @@ def copy(source, target):
         shutil.copy2(source, target)
 
 
+def apply_vendor_patches(entry, target_map):
+    for spec in entry.get("psh_patches", []):
+        patch_rel = spec.get("patch")
+        if not patch_rel:
+            continue
+        patch_path = ROOT / patch_rel
+        if sha(patch_path) != spec["patch_sha256"]:
+            raise RuntimeError(f"vendor patch changed: {patch_rel}")
+        target = target_map[spec["file"]]
+        if sha(target) != spec["upstream_sha256"]:
+            raise RuntimeError(f"unexpected pre-patch bytes for {spec['file']}")
+        with patch_path.open("rb") as data:
+            subprocess.run(["patch", "--batch", "--silent", str(target)], stdin=data, check=True)
+        if sha(target) != spec["patched_sha256"]:
+            raise RuntimeError(f"unexpected post-patch bytes for {spec['file']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=8)
@@ -48,14 +65,22 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     sources = json.loads((ROOT / "Vendor/sources.json").read_text())
+    patch_fingerprints = {}
     for name, entry in sources.items():
         for path, digest in entry["files"].items():
             if sha(ROOT / "Vendor" / name / path) != digest:
                 raise RuntimeError(f"vendored source changed: {name}/{path}")
+        for spec in entry.get("psh_patches", []):
+            patch_rel = spec.get("patch")
+            if patch_rel:
+                if sha(ROOT / patch_rel) != spec["patch_sha256"]:
+                    raise RuntimeError(f"vendor patch changed: {patch_rel}")
+                patch_fingerprints[patch_rel] = spec["patch_sha256"]
     names = list(json.loads((ROOT / "Perf/upstream-sha256.json").read_text()))
     fingerprints = {name: sha(ROOT / name) for name in names}
     fingerprints["Packaging/build.py"] = sha(Path(__file__))
     fingerprints["Vendor/sources.json"] = sha(ROOT / "Vendor/sources.json")
+    fingerprints.update(patch_fingerprints)
     fingerprints["LICENSE"] = sha(ROOT / "LICENSE")
     for name in ["Packaging/verify.py", "Packaging/install.py",
                  "Packaging/startup.py", "Packaging/check-startup.py", "Packaging/check-ohmyzsh.py",
@@ -93,8 +118,9 @@ def main():
     copy(ROOT / "Src/psh_version.h", core / "Src/psh_version.h")
     draw = ROOT / "Vendor/zdraw"
     for name in ("zdraw.c", "zdraw.mdd", "zdraw_keys.awk", "zdraw_grapheme.h",
-                 "zdraw_grapheme_data.h", "zdraw_raster.h"):
+                 "zdraw_grapheme_data.h", "zdraw_word_data.h", "zdraw_raster.h"):
         copy(draw / "Src/Modules" / name, core / "Src/Modules" / name)
+    apply_vendor_patches(sources["zdraw"], {"Src/Modules/zdraw.c": core / "Src/Modules/zdraw.c"})
     copy(draw / "Doc/Zsh/mod_zdraw.yo", core / "Doc/Zsh/mod_zdraw.yo")
     patch = draw / "patches/zdraw-build.patch"
     with patch.open("rb") as data:
@@ -106,9 +132,10 @@ def main():
                "grapheme_data.h": "src/grapheme_data.h", "zmd_render.c": "src/render.c",
                "zmd_grapheme.c": "src/grapheme.c", "zmd_md4c.c": "vendor/md4c/md4c.c",
                "zmd_entity.c": "vendor/md4c/entity.c", "md4c.h": "vendor/md4c/md4c.h",
-               "entity.h": "vendor/md4c/entity.h"}
+               "entity.h": "vendor/md4c/entity.h", "md4c-source.inc": "vendor/md4c/md4c-source.inc"}
     for name, source in mapping.items():
         copy(md / source, core / "Src/Modules" / name)
+    apply_vendor_patches(sources["zmdown"], {"src/zmdown.c": core / "Src/Modules/zmdown.c"})
     run(["autoconf"], core, logs / "autoconf.log")
     run(["autoheader"], core, logs / "autoheader.log")
     configure = ["./configure", f"--prefix={prefix}", "--program-transform-name=s/zsh/psh/",
@@ -141,6 +168,7 @@ def main():
     for name in sources["zcurl"]["files"]:
         if name == "Makefile" or name.startswith("src/"):
             copy(ROOT / "Vendor/zcurl" / name, curl_source / name)
+    apply_vendor_patches(sources["zcurl"], {"src/zcurl.c": curl_source / "src/zcurl.c"})
     run(["make", "all", f"ZSH_SRC={core}", "CFLAGS=-O2 -g"],
         curl_source, logs / "zcurl-build.log")
     copy(curl_source / "build/zcurl.so", modules / "zcurl.so")

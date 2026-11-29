@@ -19,6 +19,19 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
+def submodules(commit):
+    entries = {}
+    raw = git("ls-tree", "-r", "-z", commit).decode()
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        meta, path = record.split("\t", 1)
+        mode, kind, sha = meta.split(" ", 2)
+        if mode == "160000" and kind == "commit":
+            entries[path] = sha
+    return dict(sorted(entries.items()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="HEAD")
@@ -40,6 +53,7 @@ def main():
     baseline = git("archive", "--format=tar", baseline_ref)
     # Validate the exact same pristine file set/content used by the build tool.
     manifest = json.loads(git("show", commit + ":Perf/upstream-sha256.json"))
+    pinned_submodules = submodules(commit)
     with tempfile.TemporaryDirectory(prefix="psh-source-release-") as temporary:
         scratch = Path(temporary)
         pristine = scratch / "pristine"
@@ -52,14 +66,32 @@ def main():
             raise RuntimeError("upstream archive differs from the pristine manifest")
         archive_path = scratch / "source.tar"
         archive_path.write_bytes(git("archive", "--format=tar", "--prefix=" + source_name + "/", commit))
+        with tarfile.open(archive_path, "r") as existing:
+            seen_names = {m.name.rstrip("/") for m in existing.getmembers()}
         metadata = {"project_version": project, "zsh_version": upstream,
                     "source_commit": commit, "source_tree": git("rev-parse", commit + "^{tree}").decode().strip(),
                     "source_date_epoch": epoch, "upstream_commit": git("rev-parse", baseline_ref + "^{commit}").decode().strip(),
-                    "baseline_files_verified": len(manifest)}
+                    "baseline_files_verified": len(manifest),
+                    "submodules": pinned_submodules}
         additions = {
             "Perf/upstream/zsh-" + upstream + ".tar.xz": lzma.compress(baseline),
             "SOURCE-INFO.json": (json.dumps(metadata, indent=2) + "\n").encode()}
         with tarfile.open(archive_path, "a", format=tarfile.PAX_FORMAT) as archive:
+            for subpath, subcommit in pinned_submodules.items():
+                subroot = ROOT / subpath
+                subprocess.run(["git", "-C", str(subroot), "cat-file", "-e", subcommit + "^{commit}"],
+                               check=True)
+                sub_bytes = subprocess.check_output(
+                    ["git", "-C", str(subroot), "archive", "--format=tar",
+                     "--prefix=" + source_name + "/" + subpath + "/", subcommit])
+                with tarfile.open(fileobj=io.BytesIO(sub_bytes), mode="r") as sub_tar:
+                    for member in sub_tar.getmembers():
+                        key = member.name.rstrip("/")
+                        if key in seen_names:
+                            continue
+                        seen_names.add(key)
+                        payload = sub_tar.extractfile(member) if member.isfile() else None
+                        archive.addfile(member, payload)
             for name, data in sorted(additions.items()):
                 member = tarfile.TarInfo(source_name + "/" + name)
                 member.mode, member.mtime, member.size = 0o644, epoch, len(data)

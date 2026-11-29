@@ -351,18 +351,23 @@ explicit paths; edit or override those application settings when testing psh.
 Read the private manual with `man -M "$(psh-config --mandir)" psh`.
 
 The source imports and full file hashes are recorded in
-[`Vendor/sources.json`](../Vendor/sources.json). Imports use committed project
-snapshots, preserving their licences and tests; local uncommitted changes in the
-original repositories are not included or modified. Native rendering and network
-code still link the system ncurses/libcurl libraries normally.
+[`Vendor/sources.json`](../Vendor/sources.json). The five ZaguanLabs modules
+(`zdraw`, `zjson`, `zmdown`, `zcurl`, and `zoup`) are pinned as Git submodules
+under `Vendor/` (configured in [`.gitmodules`](../.gitmodules)); `zhtml2md`
+remains a pinned snapshot under `Vendor/zhtml2md`. Source archives created by
+`Packaging/source-release.py` inline the pinned submodule trees so extracted
+tarballs still build and test without Git. Native rendering and network code
+still link the system ncurses/libcurl libraries normally.
 
-Recorded local patches are listed in each import's `psh_patches` metadata,
-alongside the original and patched file hashes. The scope-index iteration adds
-conditional SDK acknowledgment to zdraw, zcurl and zmdown; imported revisions,
-licences and every unpatched file stay pinned. Package construction still
-rejects any source whose bytes differ from the current manifest. Modules built
-with the psh cooperation API require that matching psh core; ordinary Zsh-header
-source builds skip the conditional calls.
+Recorded local patches live under `Vendor/patches/` and are listed in each
+import's `psh_patches` metadata alongside the patch, upstream, and patched file
+hashes. Both `Packaging/build.py` and `Packaging/test.py` apply the conditional
+scope-index acknowledgment patches to disposable build/test copies of `zdraw`,
+`zcurl`, and `zmdown`, keeping the submodule working trees clean upstream
+checkouts. Package construction and verification reject any source or patch
+whose bytes differ from the manifest. Modules built with the psh cooperation
+API require that matching psh core; ordinary Zsh-header source builds skip the
+conditional calls.
 
 ## Returning to Zsh
 

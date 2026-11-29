@@ -161,9 +161,11 @@ def main():
             raise RuntimeError(f"suite did not pass with this psh: {name}")
         if report.get("shell_sha256", sha(shell)) != sha(shell):
             raise RuntimeError(f"suite tested a different psh: {name}")
-    tested = {"zdraw": ROOT / "Vendor/zdraw/.build/modules/zdraw.so",
-              "zmdown": ROOT / "Vendor/zmdown/.build/modules/zmdown.so",
-              "zcurl": ROOT / "Vendor/zcurl/build/zcurl.so"}
+    default_tested = {"zdraw": ROOT / "Vendor/zdraw/.build/modules/zdraw.so",
+                      "zmdown": ROOT / "Vendor/zmdown/.build/modules/zmdown.so",
+                      "zcurl": ROOT / "Vendor/zcurl/build/zcurl.so"}
+    tested = {name: Path(reports[name]["tested_module"]) if "tested_module" in reports[name] else path
+              for name, path in default_tested.items()}
     modules = Path("lib/psh/5.9.2")
     if args.action == "stage-modules":
         for name, path in tested.items():
@@ -179,6 +181,9 @@ def main():
     for name, entry in json.loads((ROOT / "Vendor/sources.json").read_text()).items():
         for file, digest in entry["files"].items():
             assert sha(ROOT / "Vendor" / name / file) == digest, f"vendor source changed: {name}/{file}"
+        for spec in entry.get("psh_patches", []):
+            if spec.get("patch"):
+                assert sha(ROOT / spec["patch"]) == spec["patch_sha256"], f"vendor patch changed: {spec['patch']}"
     for file, digest in b["core_source_sha256"].items():
         assert sha(ROOT / file) == digest, f"build input changed: {file}"
     raw_shell = Path(b["core"]) / "Src/zsh"

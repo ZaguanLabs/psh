@@ -286,9 +286,10 @@ cannot be made; the legacy scanner preserves support for direct native writes.
 index; individual ineligible walks can still fall back. This API is conditional
 on the psh SDK feature macro. Modules using it must run against a matching psh
 core. The conditional setup acknowledgment preserves source builds against
-ordinary Zsh headers. The three bundled native projects carry recorded local
-patches for this acknowledgment; their imported revisions and original hashes
-remain in `Vendor/sources.json`.
+ordinary Zsh headers. The three bundled native projects apply recorded patches from `Vendor/patches/`
+at build and test time for this acknowledgment so their `Vendor/` submodule
+checkouts stay clean upstream; their pinned revisions, patch digests, and
+upstream/patched file hashes remain in `Vendor/sources.json`.
 
 This change introduces no intended Zsh language divergence. Coverage, limits
 and the unchanged-framework evidence are recorded in [round 35](Perf/round35.md).

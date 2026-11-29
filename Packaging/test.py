@@ -6,10 +6,44 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def stage_native_project(name, entry, work):
+    source_root = ROOT / "Vendor" / name
+    target_root = work / "test-native" / name
+    if target_root.exists():
+        shutil.rmtree(target_root)
+    for rel, digest in entry["files"].items():
+        src = source_root / rel
+        if sha(src) != digest:
+            raise RuntimeError(f"vendored source changed: {name}/{rel}")
+        dst = target_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    for spec in entry.get("psh_patches", []):
+        patch_rel = spec.get("patch")
+        if not patch_rel:
+            continue
+        patch_path = ROOT / patch_rel
+        if sha(patch_path) != spec["patch_sha256"]:
+            raise RuntimeError(f"vendor patch changed: {patch_rel}")
+        target = target_root / spec["file"]
+        if sha(target) != spec["upstream_sha256"]:
+            raise RuntimeError(f"unexpected pre-patch bytes for {name}/{spec['file']}")
+        with patch_path.open("rb") as data:
+            subprocess.run(["patch", "--batch", "--silent", str(target)], stdin=data, check=True)
+        if sha(target) != spec["patched_sha256"]:
+            raise RuntimeError(f"unexpected post-patch bytes for {name}/{spec['file']}")
+    return target_root
 
 
 def main():
@@ -21,6 +55,7 @@ def main():
     b = json.loads(args.build.read_text())
     work, core = Path(b["work"]), Path(b["core"])
     shell = Path(b["prefix"]) / "bin/psh"
+    sources = json.loads((ROOT / "Vendor/sources.json").read_text())
     shim = work / "test-bin"
     shim.mkdir(exist_ok=True)
     if not (shim / "zsh").exists():
@@ -33,24 +68,32 @@ def main():
     # An interactive parent can export its own system Zsh function path.
     # Let this candidate initialize fpath from its compiled private defaults.
     env.pop("FPATH", None)
+    selected = args.suite or ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup"]
+    native_roots = {}
+    tested_modules = {}
+    native_outputs = {
+        "zdraw": ".build/modules/zdraw.so",
+        "zmdown": ".build/modules/zmdown.so",
+        "zcurl": "build/zcurl.so",
+    }
+    for name in ("zdraw", "zmdown", "zcurl"):
+        if name in selected:
+            native_roots[name] = stage_native_project(name, sources[name], work)
+            tested_modules[name] = native_roots[name] / native_outputs[name]
     suites = {
         "core": [(core, ["python3", str(ROOT / "Packaging/core-test.py"),
                          "--build", str(args.build.resolve())], {})],
-        "zdraw": [(ROOT / "Vendor/zdraw", ["make", "test", f"ZSH_BIN={shell}"], {})],
-        "zmdown": [(ROOT / "Vendor/zmdown", ["make", "test"], {})],
-        "zcurl": [(ROOT / "Vendor/zcurl", ["make", "test", f"ZSH_SRC={core}"], {})],
+        "zdraw": [(native_roots.get("zdraw", ROOT / "Vendor/zdraw"),
+                   ["make", "test", f"ZSH_BIN={shell}"], {})],
+        "zmdown": [(native_roots.get("zmdown", ROOT / "Vendor/zmdown"),
+                    ["make", "test"], {})],
+        "zcurl": [(native_roots.get("zcurl", ROOT / "Vendor/zcurl"),
+                   ["make", "test", f"ZSH_SRC={core}"], {})],
         "zjson": [(ROOT / "Vendor/zjson", [str(shell), "-df", "tests/run.zsh"], {"LC_ALL": locale})
                   for locale in ["C", "C.UTF-8"]],
         "zhtml2md": [(ROOT / "Vendor/zhtml2md", [str(shell), "-df", "tests/run.zsh"], {})],
         "zoup": [(ROOT / "Vendor/zoup", [str(shell), "-df", "scripts/test.zsh"], {})],
     }
-    # These upstream build scripts deliberately reject a cache from another
-    # source tree. Clear only their disposable default caches on a new release.
-    for name in ["zdraw", "zmdown"]:
-        project = ROOT / "Vendor" / name
-        marker = project / ".build/source-root"
-        if marker.exists() and marker.read_text().strip() != str(core):
-            suites[name].insert(0, (project, ["make", "clean"], {}))
 
     def run(name):
         host_digest = hashlib.sha256(shell.read_bytes()).hexdigest()
@@ -74,11 +117,13 @@ def main():
         report = {"release": b["release"], "shell": str(shell), "shell_sha256": host_digest, "FPATH_unset": True, "environment": {
             key: env[key] for key in ["PATH", "LC_ALL", "ZSH_TEST_SHELL", "ZSH_BIN", "ZSH_BUILD_ROOT", "ZHTML2MD_TEST_ZSH"]},
                   "runs": rows, "passed": all(row["status"] == 0 for row in rows)}
+        if name in tested_modules:
+            report["tested_module"] = str(tested_modules[name])
         (work / f"test-{name}.json").write_text(json.dumps(report, indent=2) + "\n")
         return report["passed"]
 
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        passed = list(pool.map(run, args.suite or suites))
+        passed = list(pool.map(run, selected))
     raise SystemExit(0 if all(passed) else 1)
 
 

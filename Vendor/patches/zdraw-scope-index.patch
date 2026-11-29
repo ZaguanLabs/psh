@@ -1,0 +1,12 @@
+--- a/Src/Modules/zdraw.c
++++ b/Src/Modules/zdraw.c
+@@ -6620,6 +6620,9 @@
+ int
+ setup_(UNUSED(Module m))
+ {
++#ifdef PSH_SCOPE_INDEX_VERSION
++    psh_scope_module_ack(m);
++#endif
+     return 0;
+ }
+ 
