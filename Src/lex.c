@@ -1662,6 +1662,227 @@ static const unsigned char dquote_plain_ascii[256] = {
     /* 0x70..0x7f */ 1,1,1,1,1,1,1,1, 1,1,1,1,1,0,1,0
 };
 
+static inline int
+dquote_decode_byte(unsigned char c)
+{
+    if (c < 0x80)
+	return (int)c;
+    if (itok(c) && c != (unsigned char)Nularg)
+	return (int)(unsigned char)ztokens[c - (unsigned char)Pound];
+    return -1;
+}
+
+/*
+ * Fast in-place tokenizer matching dquote_parse(endchar, sub) for plain ASCII
+ * and pre-tokenized strings with simple $var / ${...} / $$, balanced () and
+ * [], and simple backslash escapes (no command/math substitutions, backticks,
+ * quotes inside ${...}, Nularg, Meta, or raw non-ASCII bytes).
+ *
+ * Caller guarantees all bytes in [s, start) are dquote_plain_ascii and not
+ * endchar.  Returns a pointer to the terminating endchar (or '\0') on success,
+ * or NULL to fall back to dquote_parse() without modifying s.
+ */
+static char *
+dquote_fast_tokenize(char *start, int sub, char endchar)
+{
+    unsigned char *p = (unsigned char *)start;
+    unsigned char endc = (unsigned char)endchar;
+    int math = (endc == ')' || endc == ']' || infor);
+    int pct = 0, brct = 0, bct = 0;
+    int need_write = 0;
+
+    for (;;) {
+	unsigned char c = *p;
+	int r;
+	if (!c) {
+	    if (endc || bct || (math && (pct || brct)))
+		return NULL;
+	    break;
+	}
+	r = dquote_decode_byte(c);
+	if (r < 0)
+	    return NULL;
+	if (!bct && (!math || (!pct && !brct)) && r == (int)endc)
+	    break;
+	if (dquote_plain_ascii[r]) {
+	    if (c != (unsigned char)r)
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == '$') {
+	    int n;
+	    if (!p[1])
+		return NULL;
+	    n = dquote_decode_byte(p[1]);
+	    if (n < 0)
+		return NULL;
+	    if (c != (unsigned char)Qstring)
+		need_write = 1;
+	    if (n == '{') {
+		if (p[1] != (unsigned char)Inbrace)
+		    need_write = 1;
+		bct++;
+		p += 2;
+		continue;
+	    }
+	    if (n == '$') {
+		if (p[1] != '$')
+		    need_write = 1;
+		p += 2;
+		continue;
+	    }
+	    if (n == '(' || n == '[')
+		return NULL;
+	    if (!(!bct && (!math || (!pct && !brct)) && n == (int)endc) &&
+		(dquote_plain_ascii[n] || n == '}' || n == ')' || n == ']')) {
+		p++;
+		continue;
+	    }
+	    return NULL;
+	}
+	if (r == '}') {
+	    if (bct > 0) {
+		if (c != (unsigned char)Outbrace)
+		    need_write = 1;
+		bct--;
+	    } else if (c != '}') {
+		need_write = 1;
+	    }
+	    p++;
+	    continue;
+	}
+	if (r == '(') {
+	    if (!math || !bct)
+		pct++;
+	    if (c != '(')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == ')') {
+	    if (!math || !bct) {
+		if (!pct-- && math)
+		    return NULL;
+	    }
+	    if (c != ')')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == '[') {
+	    if (!math || !bct)
+		brct++;
+	    if (c != '[')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == ']') {
+	    if (!math || !bct) {
+		if (!brct-- && math)
+		    return NULL;
+	    }
+	    if (c != ']')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == '\'') {
+	    if (c != '\'')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == '"') {
+	    if (bct || endc == '"')
+		return NULL;
+	    if (c != '"')
+		need_write = 1;
+	    p++;
+	    continue;
+	}
+	if (r == '\\') {
+	    int n;
+	    if (!p[1])
+		return NULL;
+	    n = dquote_decode_byte(p[1]);
+	    if (n < 0 || n == '\n')
+		return NULL;
+	    if (n == '$' || n == '\\' || (n == '}' && bct) ||
+		n == (int)endc || n == '`' ||
+		(endc == ']' && (n == '[' || n == ']' ||
+				 n == '(' || n == ')' ||
+				 n == '{' || n == '}' ||
+				 (n == '"' && sub)))) {
+		if (c != (unsigned char)Bnull || p[1] != (unsigned char)n)
+		    need_write = 1;
+		p += 2;
+		continue;
+	    }
+	    if (n == '"' && !bct && endc != '"') {
+		if (c != '\\' || p[1] != '"')
+		    need_write = 1;
+		p += 2;
+		continue;
+	    }
+	    return NULL;
+	}
+	return NULL;
+    }
+
+    if (need_write) {
+	unsigned char *q = (unsigned char *)start;
+	bct = 0;
+	while (q < p) {
+	    unsigned char c = *q;
+	    int r = dquote_decode_byte(c);
+	    if (dquote_plain_ascii[r]) {
+		*q++ = (unsigned char)r;
+		continue;
+	    }
+	    if (r == '$') {
+		int n = dquote_decode_byte(q[1]);
+		*q++ = (unsigned char)Qstring;
+		if (n == '{') {
+		    *q++ = (unsigned char)Inbrace;
+		    bct++;
+		} else if (n == '$') {
+		    *q++ = '$';
+		}
+		continue;
+	    }
+	    if (r == '}') {
+		if (bct > 0) {
+		    *q++ = (unsigned char)Outbrace;
+		    bct--;
+		} else {
+		    *q++ = '}';
+		}
+		continue;
+	    }
+	    if (r == '\\') {
+		int n = dquote_decode_byte(q[1]);
+		if (n == '$' || n == '\\' || (n == '}' && bct) ||
+		    n == (int)endc || n == '`' ||
+		    (endc == ']' && (n == '[' || n == ']' ||
+				     n == '(' || n == ')' ||
+				     n == '{' || n == '}' ||
+				     (n == '"' && sub)))) {
+		    *q++ = (unsigned char)Bnull;
+		    *q++ = (unsigned char)n;
+		} else {
+		    *q++ = '\\';
+		    *q++ = (unsigned char)n;
+		}
+		continue;
+	    }
+	    *q++ = (unsigned char)r;
+	}
+    }
+    return (char *)p;
+}
+
 /**/
 mod_export int
 parsestrnoerr(char **s)
@@ -1669,10 +1890,10 @@ parsestrnoerr(char **s)
     int l, err;
 
     if (!zleactive) {
-	const char *p = *s;
+	char *p = *s;
 	while (dquote_plain_ascii[(unsigned char)*p])
 	    p++;
-	if (!*p)
+	if (!*p || dquote_fast_tokenize(p, 1, '\0'))
 	    return 0;
     }
 
@@ -1710,12 +1931,17 @@ parse_subscript(char *s, int sub, int endchar)
 
     if (!*s || *s == endchar)
 	return 0;
-    if (!zleactive && endchar != '\0') {
+    if (!zleactive) {
 	char *p = s;
 	while (dquote_plain_ascii[(unsigned char)*p] && *p != endchar)
 	    p++;
 	if (*p == endchar)
 	    return p;
+	{
+	    char *fast = dquote_fast_tokenize(p, sub, endchar);
+	    if (fast)
+		return fast;
+	}
     }
     l = strlen(s);
     zcontext_save();
