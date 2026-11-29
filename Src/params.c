@@ -776,12 +776,20 @@ array_length_full(Param pm, char **arr)
 {
     unsigned slot = ((size_t)pm >> 4) & 63;
     unsigned prefix = 0;
+    int total;
+    int can_cache = queue_signal_level() && arr == pm->u.arr;
 
-    if (queue_signal_level() && arr == pm->u.arr &&
+    if (can_cache &&
 	array_lengths[slot].pm == pm && array_lengths[slot].array == arr &&
 	array_lengths[slot].bound <= INT_MAX)
 	prefix = array_lengths[slot].bound;
-    return prefix + arrlen(arr + prefix);
+    total = (int)prefix + arrlen(arr + prefix);
+    if (can_cache && total >= 64) {
+	array_lengths[slot].pm = pm;
+	array_lengths[slot].array = arr;
+	array_lengths[slot].bound = (unsigned)total;
+    }
+    return total;
 }
 
 /* Called before matching, with signals queued and arr owned by pm. Reuse
@@ -1704,7 +1712,9 @@ psh_fast_param_len(Param pm, zlong *out)
     case PM_ARRAY:
 	if (isset(KSHARRAYS) || pm->gsu.a != &stdarray_gsu)
 	    return 0;
-	*out = pm->u.arr ? (zlong)array_length_full(pm, pm->u.arr) : 0;
+	*out = pm->u.arr ? (zlong)(array_length_owned(pm) ?
+				   array_length_full(pm, pm->u.arr) :
+				   arrlen(pm->u.arr)) : 0;
 	return 1;
     case PM_INTEGER:
 	if (pm->gsu.i != &stdinteger_gsu ||
@@ -1741,11 +1751,14 @@ psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
     case PM_ARRAY: {
 	char **arr;
 	zlong pos;
+	int owned;
 	if (pm->gsu.a != &stdarray_gsu)
 	    return 0;
+	owned = array_length_owned(pm);
 	arr = pm->u.arr;
 	if (idx > 0) {
-	    if (!arr || !array_length_ge(pm, arr, (unsigned)idx)) {
+	    if (!arr || !(owned ? array_length_ge(pm, arr, (unsigned)idx)
+				: arrlen_ge(arr, (unsigned)idx))) {
 		if (unset(UNSET))
 		    return 0;
 		*val_out = "";
@@ -1754,7 +1767,8 @@ psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
 	    }
 	    pos = idx - 1;
 	} else {
-	    zlong alen = arr ? (zlong)array_length_full(pm, arr) : 0;
+	    zlong alen = arr ? (zlong)(owned ? array_length_full(pm, arr)
+					     : arrlen(arr)) : 0;
 	    pos = alen + idx;
 	    if (pos < 0 || pos >= alen) {
 		if (unset(UNSET))
@@ -2098,6 +2112,208 @@ psh_fast_param_slice(Param pm, zlong idx1, zlong idx2,
 	*len_out = (size_t)(stopp - startp);
 	return 1;
     }
+}
+
+/* Fast reverse-index search for ${arr[(i)CLASS]} and ${arr[(ib:beg:)CLASS]}
+ * where CLASS is a single-character ASCII bracket class encoded in 128-bit
+ * mask[2].  Returns 1 with 1-based match index (or alen + 1 if not found) in
+ * *res_out, or 0 to fall back to paramsubst(). */
+/**/
+int
+psh_fast_arr_revsearch_class(Param pm, zlong beg, const uint64_t mask[2],
+			     int negated, int has_posix, zlong *res_out)
+{
+    char **arr, **p;
+    zlong r;
+
+    if (beg < 0 || isset(KSHARRAYS) ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu)
+	return 0;
+
+    arr = pm->u.arr;
+    if (!arr || !*arr) {
+	*res_out = 1;
+	return 1;
+    }
+    if (beg >= 64 && queue_signal_level() && array_length_owned(pm)) {
+	r = array_search_start(pm, arr, beg);
+	p = arr + r;
+    } else {
+	for (r = 0, p = arr; r < beg && *p; r++, p++)
+	    ;
+    }
+    for (; *p; r++, p++) {
+	const char *e = *p;
+	unsigned char c0 = (unsigned char)e[0];
+	if (c0 == 0)
+	    continue;
+	if (e[1] == 0 && c0 <= 0x7f) {
+	    if ((mask[c0 >> 6] >> (c0 & 63)) & 1ULL) {
+		*res_out = r + 1;
+		return 1;
+	    }
+	    continue;
+	}
+	if (!negated && !has_posix)
+	    continue;
+	return 0;
+    }
+    *res_out = r + 1;
+    return 1;
+}
+
+/* Fast reverse-index search for ${arr[(i)lit]} / ${arr[(ib:beg:)$var]} where
+ * needle is a plain literal string without glob metacharacters. */
+/**/
+int
+psh_fast_arr_revsearch_lit(Param pm, zlong beg, const char *needle,
+			   size_t nlen, zlong *res_out)
+{
+    char **arr, **p;
+    zlong r;
+
+    if (beg < 0 || isset(KSHARRAYS) ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu)
+	return 0;
+
+    arr = pm->u.arr;
+    if (!arr || !*arr) {
+	*res_out = 1;
+	return 1;
+    }
+    if (beg >= 64 && queue_signal_level() && array_length_owned(pm)) {
+	r = array_search_start(pm, arr, beg);
+	p = arr + r;
+    } else {
+	for (r = 0, p = arr; r < beg && *p; r++, p++)
+	    ;
+    }
+    if (nlen == 1) {
+	char c0 = needle[0];
+	for (; *p; r++, p++) {
+	    const char *e = *p;
+	    if (e[0] == c0 && e[1] == '\0') {
+		*res_out = r + 1;
+		return 1;
+	    }
+	}
+    } else if (nlen == 0) {
+	for (; *p; r++, p++) {
+	    if ((*p)[0] == '\0') {
+		*res_out = r + 1;
+		return 1;
+	    }
+	}
+    } else {
+	char c0 = needle[0];
+	for (; *p; r++, p++) {
+	    const char *e = *p;
+	    if (e[0] == c0 && strncmp(e + 1, needle + 1, nlen - 1) == 0 &&
+		e[nlen] == '\0') {
+		*res_out = r + 1;
+		return 1;
+	    }
+	}
+    }
+    *res_out = r + 1;
+    return 1;
+}
+
+/* Compute clamped 0-based [s0, e0] bounds and total joined byte length for
+ * ${(j::)arr} or ${(j::)arr[idx1,idx2]}.  Returns 1 on success (with
+ * *s0_out > *e0_out when empty), 0 to fall back. */
+/**/
+int
+psh_fast_arr_join_prep(Param pm, int has_slice, zlong idx1, zlong idx2,
+		       char ***arr_out, zlong *s0_out, zlong *e0_out,
+		       size_t *len_out)
+{
+    char **arr;
+    zlong alen, s0, e0, k;
+    size_t total = 0;
+
+    if (isset(KSHARRAYS) ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu)
+	return 0;
+
+    arr = pm->u.arr;
+    if (!arr || !*arr) {
+	*arr_out = arr;
+	*s0_out = 1;
+	*e0_out = 0;
+	*len_out = 0;
+	return 1;
+    }
+    if (has_slice && idx1 > 0 && idx2 > 0) {
+	zlong r;
+	if (idx1 > idx2) {
+	    *arr_out = arr;
+	    *s0_out = 1;
+	    *e0_out = 0;
+	    *len_out = 0;
+	    return 1;
+	}
+	s0 = idx1 - 1;
+	if (s0 >= 64 && queue_signal_level() && array_length_owned(pm)) {
+	    r = array_search_start(pm, arr, s0);
+	} else {
+	    for (r = 0; r < s0 && arr[r]; r++)
+		;
+	}
+	if (r < s0 || !arr[s0]) {
+	    *arr_out = arr;
+	    *s0_out = 1;
+	    *e0_out = 0;
+	    *len_out = 0;
+	    return 1;
+	}
+	e0 = s0 - 1;
+	for (k = s0; k < idx2 && arr[k]; k++) {
+	    const char *e = arr[k];
+	    e0 = k;
+	    if (e[0])
+		total += e[1] ? strlen(e) : 1;
+	}
+	*arr_out = arr;
+	*s0_out = s0;
+	*e0_out = e0;
+	*len_out = total;
+	return 1;
+    }
+
+    alen = (zlong)(array_length_owned(pm) ? array_length_full(pm, arr)
+					  : arrlen(arr));
+    if (!has_slice) {
+	s0 = 0;
+	e0 = alen - 1;
+    } else {
+	if (idx1 == 0 || idx2 == 0)
+	    return 0;
+	s0 = (idx1 < 0) ? (alen + idx1) : (idx1 - 1);
+	e0 = (idx2 < 0) ? (alen + idx2) : (idx2 - 1);
+	if (e0 >= alen)
+	    e0 = alen - 1;
+    }
+    if (alen == 0 || s0 < 0 || s0 >= alen || e0 < 0 || s0 > e0) {
+	*arr_out = arr;
+	*s0_out = 1;
+	*e0_out = 0;
+	*len_out = 0;
+	return 1;
+    }
+    for (k = s0; k <= e0; k++) {
+	const char *e = arr[k];
+	if (e[0])
+	    total += e[1] ? strlen(e) : 1;
+    }
+    *arr_out = arr;
+    *s0_out = s0;
+    *e0_out = e0;
+    *len_out = total;
+    return 1;
 }
 
 /**/
@@ -3188,9 +3404,17 @@ getstrvalue(Value v)
 	return hcalloc(1);
 
     if ((v->flags & VALFLAG_INV) && !(v->pm->node.flags & PM_HASHED)) {
-	sprintf(buf, "%d", v->start);
-	s = dupstring(buf);
-	return s;
+	char *np = buf + sizeof(buf) - 1;
+	unsigned int uv = (v->start < 0) ? (0U - (unsigned int)v->start)
+					 : (unsigned int)v->start;
+	*np = '\0';
+	do {
+	    *--np = (char)('0' + (uv % 10));
+	    uv /= 10;
+	} while (uv);
+	if (v->start < 0)
+	    *--np = '-';
+	return dupstring_wlen(np, (size_t)((buf + sizeof(buf) - 1) - np));
     }
 
     switch(PM_TYPE(v->pm->node.flags)) {
