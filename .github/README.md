@@ -5,22 +5,23 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current public candidate
-is **1.0.0-rc4**, with six bundled companion projects.
+is **1.0.0-rc5**, with six bundled companion projects.
 
-[Release notes](../Releases/1.0.0-rc4.md) ·
+[Release notes](../Releases/1.0.0-rc5.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Performance evidence](../Perf/README.md)
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc4.tar.xz` from
+Download the attached `psh-1.0.0-rc5.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
-upstream sources needed by the build tools, so no Git checkout is required.
+upstream sources and inlined submodules needed by the build tools, so no Git
+checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc4.tar.xz
-cd psh-1.0.0-rc4
+tar -xf psh-1.0.0-rc5.tar.xz
+cd psh-1.0.0-rc5
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -36,16 +37,18 @@ native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
 
-## New in rc4
+## New in rc5
 
-Ten deep interpreter optimization rounds (rounds 101–110) add a bounded
-compiled integer arithmetic bytecode cache with wordcode-site pointer caching,
-rounding-mode-exact float literal caching, direct RFC 3629 UTF-8 decoding and
-SWAR ASCII scanning, fast simple parameter expansion, power-of-2 hash tables,
-precomputed emulation masks, and pooled `cmdstack`/heap arena reuse — running
-1.10×–2.72× faster than rc3 and 1.63×–4.68× faster than pristine Zsh 5.9.2
-across all 15 customer workloads with 47%–86% less malloc churn.
-See the [rc4 release notes](../Releases/1.0.0-rc4.md) for measurements,
+Twelve interpreter optimization rounds (rounds 111–122) add fast in-place
+subscript tokenization, bounded scalar cursor and length caching, single-pass
+`stringsubst()`, fast array reverse-index search and `(j::)` slices, a
+float-capable math bytecode VM with math-function dispatch caching, a bounded
+compiled-pattern cache, pooled `struct param`/`Heapstack`/pattern-scope
+allocations, and per-level scope bucket tracking — plus `psh:` diagnostic
+prefixes and updated companion submodules (`zdraw` v0.1.5, `zjson` 0.2.2,
+`zmdown` 0.1.1). Across all 15 customer workloads, rc5 runs **1.02×–1.75×**
+faster than rc4 and **1.84×–8.42×** faster than pristine Zsh 5.9.2.
+See the [rc5 release notes](../Releases/1.0.0-rc5.md) for measurements,
 memory tradeoffs and installation details.
 
 ## What changes
@@ -84,7 +87,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc4
+## Help test rc5
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

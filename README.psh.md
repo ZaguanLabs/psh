@@ -1,13 +1,15 @@
 # psh — Performance SHell
 
-psh **1.0.0-rc4** adds ten deep interpreter optimization rounds (rounds
-101–110) covering arithmetic bytecode/site caching, UTF-8/SWAR scanning, fast
-simple parameter expansion, power-of-2 hash tables, option emulation masks, and
-heap/cmdstack reuse. See the [project overview](.github/README.md) and
-[rc4 release notes](Releases/1.0.0-rc4.md). This file retains the detailed
+psh **1.0.0-rc5** adds twelve interpreter optimization rounds (rounds 111–122)
+covering in-place subscript tokenization, scalar cursor/length caching,
+single-pass `stringsubst`, fast array reverse-index & `(j::)` slices, a
+float-capable math bytecode VM, compiled-pattern caching, bounded allocation
+pools, and per-level scope tracking, alongside `psh:` diagnostic prefixes and
+updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
+and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc4 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc5 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including
