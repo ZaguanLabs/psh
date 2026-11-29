@@ -242,7 +242,19 @@ stringsubstquote(char *strstart, char **pstrdpos)
  * Returns 1 if handled (updating node data and *str), 0 to fall back to
  * paramsubst() without mutating *str or node.
  */
-static inline Param
+#ifdef __GNUC__
+#define PSH_ALWAYS_INLINE static inline __attribute__((always_inline))
+#else
+#define PSH_ALWAYS_INLINE static inline
+#endif
+
+#define PSH_PARAMTAB_STD() \
+    (paramtab == realparamtab && \
+     paramtab->getnode == psh_std_getparamnode && \
+     paramtab->hash == hasher && \
+     paramtab->cmpnodes == strcmp)
+
+PSH_ALWAYS_INLINE Param
 subst_lookup_param(const char *idbeg, size_t idlen, unsigned hv)
 {
     unsigned hsize = (unsigned)paramtab->hsize;
@@ -260,7 +272,7 @@ subst_lookup_param(const char *idbeg, size_t idlen, unsigned hv)
     return NULL;
 }
 
-static inline char *
+PSH_ALWAYS_INLINE char *
 subst_format_zlong(zlong iv, char *endp, size_t *len_out)
 {
     zulong uv = (iv < 0) ? (zulong)0 - (zulong)iv : (zulong)iv;
@@ -274,6 +286,92 @@ subst_format_zlong(zlong iv, char *endp, size_t *len_out)
 	*--np = '-';
     *len_out = (size_t)(endp - np);
     return np;
+}
+
+/* Parse a non-zero signed integer literal or plain PM_INTEGER variable name
+ * inside a subscript.  Updates *sp past the parsed index and returns 1 on
+ * success, 0 to fall back to paramsubst(). */
+PSH_ALWAYS_INLINE int
+subst_parse_sub_idx(char **sp, zlong *idx_out)
+{
+    char *sub = *sp;
+    int neg = 0;
+
+    if (*sub == '-' || *sub == Dash) {
+	neg = 1;
+	sub++;
+    }
+    if ((unsigned char)(*sub - '1') <= 8U) {
+	zlong idx = 0;
+	int digits = 0;
+	while ((unsigned char)(*sub - '0') <= 9U && digits < 9) {
+	    idx = idx * 10 + (*sub - '0');
+	    sub++;
+	    digits++;
+	}
+	if ((unsigned char)(*sub - '0') <= 9U)
+	    return 0;
+	*idx_out = neg ? -idx : idx;
+	*sp = sub;
+	return 1;
+    }
+    if (!neg && (unsigned char)*sub <= 0x7f &&
+	(typtab[(unsigned char)*sub] & IIDENT) && !idigit(*sub)) {
+	const char *ib = sub;
+	unsigned ihv = 0;
+	Param ipm;
+	do {
+	    ihv += (ihv << 5) + (unsigned char)*sub;
+	    sub++;
+	} while ((unsigned char)*sub <= 0x7f &&
+		 (typtab[(unsigned char)*sub] & IIDENT));
+	ipm = subst_lookup_param(ib, (size_t)(sub - ib), ihv);
+	if (!ipm || (ipm->node.flags & (PM_UNSET|PM_AUTOLOAD)) ||
+	    PM_TYPE(ipm->node.flags) != PM_INTEGER ||
+	    ipm->gsu.i != &stdinteger_gsu ||
+	    ipm->u.val == 0 ||
+	    ipm->u.val > (zlong)0x7fffffff ||
+	    ipm->u.val < -(zlong)0x7fffffff)
+	    return 0;
+	*idx_out = ipm->u.val;
+	*sp = sub;
+	return 1;
+    }
+    return 0;
+}
+
+/* Parse simple braced default/alternate suffix: :-lit, -lit, :+lit, +lit
+ * where lit is empty or plain safe ASCII literal (no tokens/globs/expansions).
+ * Sets *is_plus = 0 for '-' / ':-', 1 for '+' / ':+'. */
+static inline int
+subst_parse_simple_default(char *s, int *is_plus, int *colon,
+			   const char **def_out, size_t *deflen_out,
+			   char **fstr_out)
+{
+    int col = (*s == ':');
+    char op;
+    const char *def;
+
+    if (col)
+	s++;
+    op = *s;
+    if (op != '-' && op != Dash && op != '+')
+	return 0;
+    def = ++s;
+    while (*s != Outbrace) {
+	unsigned char c = (unsigned char)*s;
+	if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	      (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+	      c == '/' || c == '-'))
+	    return 0;
+	s++;
+    }
+    *is_plus = (op == '+');
+    *colon = col;
+    *def_out = def;
+    *deflen_out = (size_t)(s - def);
+    *fstr_out = s + 1;
+    return 1;
 }
 
 static int
@@ -306,7 +404,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	if (!((unsigned char)*s <= 0x7f &&
 	      (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
 	    return 0;
-	if (!psh_paramtab_is_standard())
+	if (!PSH_PARAMTAB_STD())
 	    return 0;
 	idbeg = s;
 	do {
@@ -327,13 +425,20 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	val = subst_format_zlong(cnt, numbuf + sizeof(numbuf) - 1, &vlen);
     } else if ((unsigned char)(*s - '1') <= 8U) {
 	int ppar = *s - '0';
-	int i;
+	int i, has_def = 0, is_plus = 0, colon = 0;
+	const char *def = NULL;
+	size_t deflen = 0;
 	char next = s[1];
 
 	if (inbrace) {
-	    if (next != Outbrace)
+	    if (next == Outbrace) {
+		fstr = s + 2;
+	    } else if (subst_parse_simple_default(s + 1, &is_plus, &colon,
+						  &def, &deflen, &fstr)) {
+		has_def = 1;
+	    } else {
 		return 0;
-	    fstr = s + 2;
+	    }
 	} else {
 	    if (!(next == '\0' ||
 		  ((unsigned char)next <= 0x7f &&
@@ -349,6 +454,29 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	if (i == ppar) {
 	    val = pparams[ppar - 1];
 	    vlen = strlen(val);
+	    if (has_def) {
+		int is_empty = (colon && vlen == 0);
+		if (is_plus) {
+		    if (!is_empty) {
+			val = def;
+			vlen = deflen;
+		    } else {
+			val = "";
+			vlen = 0;
+		    }
+		} else if (is_empty) {
+		    val = def;
+		    vlen = deflen;
+		}
+	    }
+	} else if (has_def) {
+	    if (is_plus) {
+		val = "";
+		vlen = 0;
+	    } else {
+		val = def;
+		vlen = deflen;
+	    }
 	} else {
 	    if (unset(UNSET))
 		return 0;
@@ -362,7 +490,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	size_t idlen;
 	Param pm;
 
-	if (!psh_paramtab_is_standard())
+	if (!PSH_PARAMTAB_STD())
 	    return 0;
 	do {
 	    hv += (hv << 5) + (unsigned char)*s;
@@ -374,38 +502,19 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	if ((*s == '[' || *s == Inbrack) && !isset(KSHARRAYS)) {
 	    char close_br = (*s == Inbrack) ? Outbrack : ']';
 	    char *sub = s + 1;
-	    zlong idx = 0;
+	    zlong idx1 = 0, idx2 = 0;
+	    int is_slice = 0;
 
-	    if ((unsigned char)(*sub - '1') <= 8U) {
-		int digits = 0;
-		while ((unsigned char)(*sub - '0') <= 9U && digits < 9) {
-		    idx = idx * 10 + (*sub - '0');
-		    sub++;
-		    digits++;
-		}
-		if (*sub != close_br)
-		    return 0;
-	    } else if ((unsigned char)*sub <= 0x7f &&
-		       (typtab[(unsigned char)*sub] & IIDENT) && !idigit(*sub)) {
-		const char *ib = sub;
-		unsigned ihv = 0;
-		Param ipm;
-		do {
-		    ihv += (ihv << 5) + (unsigned char)*sub;
-		    sub++;
-		} while ((unsigned char)*sub <= 0x7f &&
-			 (typtab[(unsigned char)*sub] & IIDENT));
-		if (*sub != close_br)
-		    return 0;
-		ipm = subst_lookup_param(ib, (size_t)(sub - ib), ihv);
-		if (!ipm || (ipm->node.flags & (PM_UNSET|PM_AUTOLOAD)) ||
-		    PM_TYPE(ipm->node.flags) != PM_INTEGER ||
-		    ipm->gsu.i != &stdinteger_gsu || ipm->u.val < 1)
-		    return 0;
-		idx = ipm->u.val;
-	    } else {
+	    if (!subst_parse_sub_idx(&sub, &idx1))
 		return 0;
+	    if (*sub == ',') {
+		sub++;
+		if (!subst_parse_sub_idx(&sub, &idx2))
+		    return 0;
+		is_slice = 1;
 	    }
+	    if (*sub != close_br)
+		return 0;
 	    s = sub + 1;
 	    if (inbrace) {
 		if (*s != Outbrace)
@@ -424,13 +533,27 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
 					  PM_LOWER|PM_UPPER)))
 		return 0;
-	    if (!psh_fast_param_elem(pm, idx, &val, &vlen))
-		return 0;
-	} else {
-	    if (inbrace) {
-		if (*s != Outbrace)
+	    if (is_slice) {
+		if (!psh_fast_param_slice(pm, idx1, idx2, &val, &vlen))
 		    return 0;
-		fstr = s + 1;
+	    } else {
+		if (!psh_fast_param_elem(pm, idx1, &val, &vlen))
+		    return 0;
+	    }
+	} else {
+	    int has_def = 0, is_plus = 0, colon = 0;
+	    const char *def = NULL;
+	    size_t deflen = 0;
+
+	    if (inbrace) {
+		if (*s == Outbrace) {
+		    fstr = s + 1;
+		} else if (subst_parse_simple_default(s, &is_plus, &colon,
+						      &def, &deflen, &fstr)) {
+		    has_def = 1;
+		} else {
+		    return 0;
+		}
 	    } else {
 		unsigned char next = (unsigned char)*s;
 		if (!(next == 0 ||
@@ -440,27 +563,56 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 		fstr = s;
 	    }
 	    pm = subst_lookup_param(idbeg, idlen, hv);
-	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
-					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
-					  PM_LOWER|PM_UPPER)))
-		return 0;
+	    if (!pm || (pm->node.flags & PM_UNSET)) {
+		if (!has_def ||
+		    (pm && (pm->node.flags & (PM_AUTOLOAD|PM_SPECIAL))))
+		    return 0;
+		if (is_plus) {
+		    val = "";
+		    vlen = 0;
+		} else {
+		    val = def;
+		    vlen = deflen;
+		}
+	    } else {
+		if (pm->node.flags & (PM_AUTOLOAD|
+				      PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+				      PM_LOWER|PM_UPPER))
+		    return 0;
 
-	    switch (PM_TYPE(pm->node.flags)) {
-	    case PM_SCALAR:
-		if (pm->gsu.s != &stdscalar_gsu)
+		switch (PM_TYPE(pm->node.flags)) {
+		case PM_SCALAR:
+		    if (pm->gsu.s != &stdscalar_gsu)
+			return 0;
+		    val = pm->u.str ? pm->u.str : "";
+		    vlen = strlen(val);
+		    break;
+		case PM_INTEGER:
+		    if (pm->gsu.i != &stdinteger_gsu ||
+			(pm->base != 0 && pm->base != 10 && pm->base != -10))
+			return 0;
+		    val = subst_format_zlong(pm->u.val,
+					     numbuf + sizeof(numbuf) - 1,
+					     &vlen);
+		    break;
+		default:
 		    return 0;
-		val = pm->u.str ? pm->u.str : "";
-		vlen = strlen(val);
-		break;
-	    case PM_INTEGER:
-		if (pm->gsu.i != &stdinteger_gsu ||
-		    (pm->base != 0 && pm->base != 10 && pm->base != -10))
-		    return 0;
-		val = subst_format_zlong(pm->u.val,
-					 numbuf + sizeof(numbuf) - 1, &vlen);
-		break;
-	    default:
-		return 0;
+		}
+		if (has_def) {
+		    int is_empty = (colon && vlen == 0);
+		    if (is_plus) {
+			if (!is_empty) {
+			    val = def;
+			    vlen = deflen;
+			} else {
+			    val = "";
+			    vlen = 0;
+			}
+		    } else if (is_empty) {
+			val = def;
+			vlen = deflen;
+		    }
+		}
 	    }
 	}
     } else {

@@ -2417,7 +2417,10 @@ mbc_eval_with_site(const char *s, int no_comma, Wordcode site,
     if (errflag || noeval || mlevel >= MAX_MLEVEL ||
 	!isset(EXECOPT) || isset(FORCEFLOAT) ||
 	isset(OCTALZEROES) || isset(ALLEXPORT) ||
-	!psh_paramtab_is_standard())
+	!(paramtab == realparamtab &&
+	  paramtab->getnode == psh_std_getparamnode &&
+	  paramtab->hash == hasher &&
+	  paramtab->cmpnodes == strcmp))
 	return 0;
 
     cprec = isset(CPRECEDENCES) ? 1 : 0;
@@ -2557,7 +2560,10 @@ matheval_site(Wordcode site, mnumber *out)
     if (errflag || noeval || mlevel >= MAX_MLEVEL ||
 	!isset(EXECOPT) || isset(FORCEFLOAT) ||
 	isset(OCTALZEROES) || isset(ALLEXPORT) ||
-	!psh_paramtab_is_standard())
+	!(paramtab == realparamtab &&
+	  paramtab->getnode == psh_std_getparamnode &&
+	  paramtab->hash == hasher &&
+	  paramtab->cmpnodes == strcmp))
 	return 0;
 
     cprec = isset(CPRECEDENCES) ? 1 : 0;
@@ -4239,7 +4245,10 @@ mathevalarg(char *s, char **ss)
 	    }
 	} else if ((unsigned char)*p <= 0x7f &&
 		   (typtab[(unsigned char)*p] & IIDENT) &&
-		   psh_paramtab_is_standard()) {
+		   (paramtab == realparamtab &&
+		    paramtab->getnode == psh_std_getparamnode &&
+		    paramtab->hash == hasher &&
+		    paramtab->cmpnodes == strcmp)) {
 	    unsigned hv = 0;
 	    while ((unsigned char)*p <= 0x7f &&
 		   (typtab[(unsigned char)*p] & IIDENT)) {

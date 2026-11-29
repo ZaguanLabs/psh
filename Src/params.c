@@ -1441,8 +1441,11 @@ struct scalar_index_cursor {
     const char *str;
     zlong char_pos;
     zlong byte_off;
+    zlong char_len;
+    zlong byte_len;
     int lastcharlen;
     unsigned char mb;
+    unsigned char has_len;
     unsigned long gen;
 };
 
@@ -1467,6 +1470,202 @@ invalidate_all_scalar_cursors(void)
     }
 }
 
+/* Walk backwards k > 0 characters from endp = s + slen.
+ * In byte mode (!mb): exact for all bytes including Meta pairs (Meta 0x83
+ * never appears as the second byte of a Meta escape).
+ * In UTF-8 mode (mb): handles pure-ASCII non-Meta tails and returns 0 if any
+ * non-ASCII or Meta byte is reached so the caller falls back to forward scan.
+ * Returns:
+ *   1: stepped k chars cleanly; *pos_out = start of k-th char from end,
+ *      *charlen_out = byte length of char at *pos_out.
+ *  -1: fewer than k chars before endp; *pos_out = s.
+ *   0: mb mode encountered non-ASCII or Meta; caller must fall back. */
+static inline int
+scalar_step_back(const char *s, const char *endp, zlong k,
+		 unsigned char mb, const char **pos_out, int *charlen_out)
+{
+    const char *p = endp;
+    int clen = 1;
+
+    if (!mb) {
+	while (k > 0 && p > s) {
+	    if (k >= 8 && p - s >= 9 && p[-9] != Meta &&
+		ASCII_INDEX8(p - 8)) {
+		p -= 8;
+		k -= 8;
+		clen = 1;
+	    } else if (p - s >= 2 && p[-2] == Meta) {
+		p -= 2;
+		k--;
+		clen = 2;
+	    } else {
+		p--;
+		k--;
+		clen = 1;
+	    }
+	}
+	*pos_out = p;
+	if (charlen_out)
+	    *charlen_out = clen;
+	return k == 0 ? 1 : -1;
+    }
+
+    while (k > 0 && p > s) {
+	if (k >= 8 && p - s >= 9 && p[-9] != Meta &&
+	    ASCII_INDEX8(p - 8)) {
+	    p -= 8;
+	    k -= 8;
+	    clen = 1;
+	} else if ((unsigned char)p[-1] <= 0x7f &&
+		   (p - s < 2 || p[-2] != Meta)) {
+	    p--;
+	    k--;
+	    clen = 1;
+	} else {
+	    return 0;
+	}
+    }
+    *pos_out = p;
+    if (charlen_out)
+	*charlen_out = clen;
+    return k == 0 ? 1 : -1;
+}
+
+static void
+scalar_get_cached_len(Param pm, const char *s, unsigned char mb,
+		      zlong *char_len_out, zlong *byte_len_out)
+{
+    struct scalar_index_cursor *ce;
+    zlong clen, blen;
+
+    queue_signals();
+    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+			     (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (ce->gen == scalar_index_gen && ce->pm == pm &&
+	ce->str == s && ce->mb == mb && ce->has_len) {
+	clen = ce->char_len;
+	blen = ce->byte_len;
+	unqueue_signals();
+	if (char_len_out)
+	    *char_len_out = clen;
+	if (byte_len_out)
+	    *byte_len_out = blen;
+	return;
+    }
+    unqueue_signals();
+
+    if (!mb) {
+	const char *t = s;
+	clen = 0;
+	while (*t) {
+	    if (ASCII_INDEX8(t)) {
+		t += 8;
+		clen += 8;
+	    } else {
+		t += 1 + (*t == Meta);
+		clen++;
+	    }
+	}
+	blen = (zlong)(t - s);
+    } else {
+	clen = (zlong)MB_METASTRLEN((char *)s);
+	blen = (zlong)strlen(s);
+    }
+
+    queue_signals();
+    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+			     (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (ce->gen != scalar_index_gen || ce->pm != pm ||
+	ce->str != s || ce->mb != mb) {
+	ce->pm = pm;
+	ce->str = s;
+	ce->char_pos = 0;
+	ce->byte_off = 0;
+	ce->lastcharlen = 1;
+	ce->mb = mb;
+	ce->gen = scalar_index_gen;
+    }
+    ce->char_len = clen;
+    ce->byte_len = blen;
+    ce->has_len = 1;
+    unqueue_signals();
+
+    if (char_len_out)
+	*char_len_out = clen;
+    if (byte_len_out)
+	*byte_len_out = blen;
+}
+
+static inline void
+scalar_store_cursor(Param pm, const char *s, unsigned char mb,
+		    zlong char_pos, zlong byte_off, int lastcharlen)
+{
+    struct scalar_index_cursor *ce =
+	&scalar_index_cache[((uintptr_t)pm >> 4) &
+			    (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (ce->gen != scalar_index_gen || ce->pm != pm ||
+	ce->str != s || ce->mb != mb) {
+	ce->pm = pm;
+	ce->str = s;
+	ce->mb = mb;
+	ce->has_len = 0;
+	ce->gen = scalar_index_gen;
+    }
+    ce->char_pos = char_pos;
+    ce->byte_off = byte_off;
+    ce->lastcharlen = lastcharlen;
+}
+
+/* Advance forward by target_chars > 0 from start (using cursor cache if hit).
+ * Returns byte pointer after target_chars (or at '\0' if shorter), storing
+ * remaining unconsumed chars in *rem_out and last char byte length in *lastlen_out. */
+static const char *
+scalar_walk_forward(Param pm, const char *s, unsigned char mb,
+		    zlong target_chars, zlong *rem_out, int *lastlen_out)
+{
+    const char *t = s;
+    zlong nchars = target_chars;
+    int lastcharlen = 1;
+    struct scalar_index_cursor *ce;
+
+    queue_signals();
+    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+			     (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (ce->gen == scalar_index_gen && ce->pm == pm &&
+	ce->str == s && ce->mb == mb && target_chars >= ce->char_pos) {
+	t = s + ce->byte_off;
+	nchars = target_chars - ce->char_pos;
+	lastcharlen = ce->lastcharlen;
+    }
+    unqueue_signals();
+
+    if (mb)
+	MB_METACHARINIT();
+    for (; nchars && *t;) {
+	if (nchars >= 8 && ASCII_INDEX8(t)) {
+	    t += 8;
+	    nchars -= 8;
+	    lastcharlen = 1;
+	} else {
+	    t += (lastcharlen = (unsigned char)*t <= 0x7f ?
+		  1 : !mb ? 1 + (*t == Meta) :
+		  MB_METACHARLEN((char *)t));
+	    nchars--;
+	}
+    }
+    if (!nchars) {
+	queue_signals();
+	scalar_store_cursor(pm, s, mb, target_chars, (zlong)(t - s),
+			    lastcharlen);
+	unqueue_signals();
+    }
+    if (rem_out)
+	*rem_out = nchars;
+    if (lastlen_out)
+	*lastlen_out = lastcharlen;
+    return t;
+}
+
 /* Fast length lookup for ${#var} in try_simple_paramsubst(). */
 /**/
 int
@@ -1477,9 +1676,29 @@ psh_fast_param_len(Param pm, zlong *out)
 	if (pm->gsu.s != &stdscalar_gsu)
 	    return 0;
 	{
-	    char *sv = pm->u.str ? pm->u.str : "";
-	    *out = isset(MULTIBYTE) ? (zlong)MB_METASTRLEN(sv)
-				    : (zlong)ztrlen(sv);
+	    char *sv = pm->u.str;
+	    unsigned char mb;
+	    if (!sv || !*sv) {
+		*out = 0;
+		return 1;
+	    }
+	    mb = isset(MULTIBYTE) ? 1 : 0;
+	    if (!mb || psh_ctype_is_utf8()) {
+		struct scalar_index_cursor *ce;
+		queue_signals();
+		ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+					 (SCALAR_INDEX_CACHE_SIZE - 1)];
+		if (ce->gen == scalar_index_gen && ce->pm == pm &&
+		    ce->str == sv && ce->mb == mb && ce->has_len) {
+		    *out = ce->char_len;
+		    unqueue_signals();
+		    return 1;
+		}
+		unqueue_signals();
+		scalar_get_cached_len(pm, sv, mb, out, NULL);
+	    } else {
+		*out = (zlong)MB_METASTRLEN(sv);
+	    }
 	    return 1;
 	}
     case PM_ARRAY:
@@ -1507,38 +1726,52 @@ psh_fast_param_len(Param pm, zlong *out)
     }
 }
 
-/* Fast 1-based single-element lookup for $var[idx] / ${var[idx]} in
- * try_simple_paramsubst().  Reuses array_lengths[] and scalar_index_cache[]. */
+/* Fast 1-based (positive or negative) single-element lookup for $var[idx] /
+ * ${var[idx]} in try_simple_paramsubst(). Reuses array_lengths[] and
+ * scalar_index_cache[]. */
 /**/
 int
 psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
 {
-    if (idx < 1 || idx > (zlong)0x7fffffff || isset(KSHARRAYS))
+    if (idx == 0 || idx > (zlong)0x7fffffff || idx < -(zlong)0x7fffffff ||
+	isset(KSHARRAYS))
 	return 0;
 
     switch (PM_TYPE(pm->node.flags)) {
     case PM_ARRAY: {
 	char **arr;
+	zlong pos;
 	if (pm->gsu.a != &stdarray_gsu)
 	    return 0;
 	arr = pm->u.arr;
-	if (!arr || !array_length_ge(pm, arr, (unsigned)idx)) {
-	    if (unset(UNSET))
-		return 0;
-	    *val_out = "";
-	    *len_out = 0;
-	    return 1;
+	if (idx > 0) {
+	    if (!arr || !array_length_ge(pm, arr, (unsigned)idx)) {
+		if (unset(UNSET))
+		    return 0;
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    pos = idx - 1;
+	} else {
+	    zlong alen = arr ? (zlong)array_length_full(pm, arr) : 0;
+	    pos = alen + idx;
+	    if (pos < 0 || pos >= alen) {
+		if (unset(UNSET))
+		    return 0;
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
 	}
-	*val_out = arr[idx - 1];
+	*val_out = arr[pos];
 	*len_out = strlen(*val_out);
 	return 1;
     }
     case PM_SCALAR: {
 	const char *s, *t;
-	zlong nchars = idx;
 	int lastcharlen = 1;
 	unsigned char mb = isset(MULTIBYTE) ? 1 : 0;
-	struct scalar_index_cursor *ce;
 
 	if (pm->gsu.s != &stdscalar_gsu)
 	    return 0;
@@ -1546,59 +1779,324 @@ psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
 	    return 0;
 	s = pm->u.str;
 	if (!s || !*s) {
-	    if (unset(UNSET))
-		return 0;
 	    *val_out = "";
 	    *len_out = 0;
 	    return 1;
 	}
-	queue_signals();
-	ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
-				 (SCALAR_INDEX_CACHE_SIZE - 1)];
-	t = s;
-	if (ce->gen == scalar_index_gen && ce->pm == pm &&
-	    ce->str == s && ce->mb == mb && idx >= ce->char_pos) {
-	    t = s + ce->byte_off;
-	    nchars = idx - ce->char_pos;
-	    lastcharlen = ce->lastcharlen;
+	if (idx > 0) {
+	    zlong nchars = idx;
+	    struct scalar_index_cursor *ce;
+
+	    queue_signals();
+	    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+				     (SCALAR_INDEX_CACHE_SIZE - 1)];
+	    t = s;
+	    if (ce->gen == scalar_index_gen && ce->pm == pm &&
+		ce->str == s && ce->mb == mb && idx >= ce->char_pos) {
+		t = s + ce->byte_off;
+		nchars = idx - ce->char_pos;
+		lastcharlen = ce->lastcharlen;
+	    }
+	    if (mb)
+		MB_METACHARINIT();
+	    for (; nchars && *t;) {
+		if (nchars >= 8 && ASCII_INDEX8(t)) {
+		    t += 8;
+		    nchars -= 8;
+		    lastcharlen = 1;
+		} else {
+		    t += (lastcharlen = (unsigned char)*t <= 0x7f ?
+			  1 : !mb ? 1 + (*t == Meta) :
+			  MB_METACHARLEN((char *)t));
+		    nchars--;
+		}
+	    }
+	    if (nchars) {
+		unqueue_signals();
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    if (ce->gen != scalar_index_gen || ce->pm != pm ||
+		ce->str != s || ce->mb != mb) {
+		ce->pm = pm;
+		ce->str = s;
+		ce->mb = mb;
+		ce->has_len = 0;
+		ce->gen = scalar_index_gen;
+	    }
+	    ce->char_pos = idx;
+	    ce->byte_off = (zlong)(t - s);
+	    ce->lastcharlen = lastcharlen;
+	    unqueue_signals();
+
+	    *val_out = t - lastcharlen;
+	    *len_out = (size_t)lastcharlen;
+	    return 1;
+	} else {
+	    struct scalar_index_cursor *ce;
+	    zlong slen = -1, clen = -1, rem = 0;
+	    const char *pos;
+	    int rc;
+
+	    queue_signals();
+	    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+				     (SCALAR_INDEX_CACHE_SIZE - 1)];
+	    if (ce->gen == scalar_index_gen && ce->pm == pm &&
+		ce->str == s && ce->mb == mb && ce->has_len) {
+		clen = ce->char_len;
+		slen = ce->byte_len;
+	    }
+	    unqueue_signals();
+
+	    if (slen < 0)
+		slen = (zlong)strlen(s);
+	    rc = scalar_step_back(s, s + slen, -idx, mb, &pos, &lastcharlen);
+	    if (rc > 0) {
+		*val_out = pos;
+		*len_out = (size_t)lastcharlen;
+		return 1;
+	    }
+	    if (rc < 0) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    if (clen < 0)
+		scalar_get_cached_len(pm, s, mb, &clen, &slen);
+	    if (clen + idx + 1 < 1) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    t = scalar_walk_forward(pm, s, mb, clen + idx + 1, &rem,
+				    &lastcharlen);
+	    if (rem) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    *val_out = t - lastcharlen;
+	    *len_out = (size_t)lastcharlen;
+	    return 1;
 	}
+    }
+    default:
+	return 0;
+    }
+}
+
+/* Fast scalar slice lookup for $var[idx1,idx2] / ${var[idx1,idx2]} in
+ * try_simple_paramsubst(). Handles positive and negative indices in O(|idx|)
+ * for tail slices and single-pass with scalar_index_cache[] for forward slices. */
+/**/
+int
+psh_fast_param_slice(Param pm, zlong idx1, zlong idx2,
+		     const char **val_out, size_t *len_out)
+{
+    const char *s, *startp, *stopp;
+    unsigned char mb;
+    zlong slen = -1, clen = -1;
+    struct scalar_index_cursor *ce;
+
+    if (idx1 == 0 || idx2 == 0 ||
+	idx1 > (zlong)0x7fffffff || idx1 < -(zlong)0x7fffffff ||
+	idx2 > (zlong)0x7fffffff || idx2 < -(zlong)0x7fffffff ||
+	isset(KSHARRAYS) ||
+	PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	pm->gsu.s != &stdscalar_gsu)
+	return 0;
+
+    mb = isset(MULTIBYTE) ? 1 : 0;
+    if (mb && !psh_ctype_is_utf8())
+	return 0;
+
+    s = pm->u.str;
+    if (!s || !*s) {
+	*val_out = "";
+	*len_out = 0;
+	return 1;
+    }
+
+    if (idx1 > 0 && idx2 > 0) {
+	zlong rem = 0;
+	int lastcharlen = 1;
+	const char *t;
+	zlong span;
+
+	if (idx1 > idx2) {
+	    *val_out = "";
+	    *len_out = 0;
+	    return 1;
+	}
+	if (idx1 == 1) {
+	    startp = s;
+	    t = s;
+	} else {
+	    t = scalar_walk_forward(pm, s, mb, idx1 - 1, &rem, &lastcharlen);
+	    if (rem || !*t) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	    startp = t;
+	}
+	span = idx2 - idx1 + 1;
 	if (mb)
 	    MB_METACHARINIT();
-	for (; nchars && *t;) {
-	    if (nchars >= 8 && ASCII_INDEX8(t)) {
+	while (span && *t) {
+	    if (span >= 8 && ASCII_INDEX8(t)) {
 		t += 8;
-		nchars -= 8;
+		span -= 8;
 		lastcharlen = 1;
 	    } else {
 		t += (lastcharlen = (unsigned char)*t <= 0x7f ?
 		      1 : !mb ? 1 + (*t == Meta) :
 		      MB_METACHARLEN((char *)t));
-		nchars--;
+		span--;
 	    }
 	}
-	if (nchars) {
+	if (!span) {
+	    queue_signals();
+	    scalar_store_cursor(pm, s, mb, idx2, (zlong)(t - s), lastcharlen);
 	    unqueue_signals();
-	    if (unset(UNSET))
-		return 0;
+	}
+	*val_out = startp;
+	*len_out = (size_t)(t - startp);
+	return 1;
+    }
+
+    /* Check cached byte_len / char_len for negative-index paths. */
+    queue_signals();
+    ce = &scalar_index_cache[((uintptr_t)pm >> 4) &
+			     (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (ce->gen == scalar_index_gen && ce->pm == pm &&
+	ce->str == s && ce->mb == mb && ce->has_len) {
+	clen = ce->char_len;
+	slen = ce->byte_len;
+    }
+    unqueue_signals();
+
+    if (idx1 < 0 && idx2 < 0) {
+	const char *endp;
+	int rc2 = 1, rc1;
+
+	if (idx1 > idx2) {
 	    *val_out = "";
 	    *len_out = 0;
 	    return 1;
 	}
-	ce->pm = pm;
-	ce->str = s;
-	ce->char_pos = idx;
-	ce->byte_off = (zlong)(t - s);
-	ce->lastcharlen = lastcharlen;
-	ce->mb = mb;
-	ce->gen = scalar_index_gen;
-	unqueue_signals();
+	if (slen < 0)
+	    slen = (zlong)strlen(s);
+	endp = s + slen;
+	if (idx2 == -1) {
+	    stopp = endp;
+	} else {
+	    rc2 = scalar_step_back(s, endp, -idx2 - 1, mb, &stopp, NULL);
+	    if (rc2 < 0 || (rc2 > 0 && stopp == s)) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	}
+	if (rc2 > 0) {
+	    rc1 = scalar_step_back(s, stopp, idx2 - idx1 + 1, mb, &startp, NULL);
+	    if (rc1 != 0) {
+		*val_out = startp;
+		*len_out = (size_t)(stopp - startp);
+		return 1;
+	    }
+	}
+    } else if (idx1 > 0 && idx2 < 0) {
+	const char *endp;
+	int rc2 = 1;
 
-	*val_out = t - lastcharlen;
-	*len_out = (size_t)lastcharlen;
-	return 1;
+	if (slen < 0)
+	    slen = (zlong)strlen(s);
+	endp = s + slen;
+	if (idx2 == -1) {
+	    stopp = endp;
+	} else {
+	    rc2 = scalar_step_back(s, endp, -idx2 - 1, mb, &stopp, NULL);
+	    if (rc2 < 0 || (rc2 > 0 && stopp == s)) {
+		*val_out = "";
+		*len_out = 0;
+		return 1;
+	    }
+	}
+	if (rc2 > 0) {
+	    if (idx1 == 1) {
+		startp = s;
+	    } else {
+		zlong rem = 0;
+		startp = scalar_walk_forward(pm, s, mb, idx1 - 1, &rem, NULL);
+		if (rem || startp >= stopp) {
+		    *val_out = "";
+		    *len_out = 0;
+		    return 1;
+		}
+	    }
+	    *val_out = startp;
+	    *len_out = (size_t)(stopp - startp);
+	    return 1;
+	}
     }
-    default:
-	return 0;
+
+    /* General fallback (idx1 < 0 && idx2 > 0, or UTF-8 non-ASCII tail). */
+    {
+	zlong cs, ce_idx, rem = 0, span;
+	int lastcharlen = 1;
+	const char *t;
+
+	if (clen < 0)
+	    scalar_get_cached_len(pm, s, mb, &clen, &slen);
+	cs = (idx1 < 0) ? (clen + 1 + idx1) : idx1;
+	if (cs < 1)
+	    cs = 1;
+	ce_idx = (idx2 < 0) ? (clen + 1 + idx2) : idx2;
+	if (ce_idx > clen)
+	    ce_idx = clen;
+	if (cs > clen || ce_idx < 1 || cs > ce_idx) {
+	    *val_out = "";
+	    *len_out = 0;
+	    return 1;
+	}
+	if (cs == 1) {
+	    startp = s;
+	    t = s;
+	} else {
+	    t = scalar_walk_forward(pm, s, mb, cs - 1, &rem, &lastcharlen);
+	    startp = t;
+	}
+	if (ce_idx == clen) {
+	    stopp = s + slen;
+	} else {
+	    span = ce_idx - cs + 1;
+	    if (mb)
+		MB_METACHARINIT();
+	    while (span && *t) {
+		if (span >= 8 && ASCII_INDEX8(t)) {
+		    t += 8;
+		    span -= 8;
+		    lastcharlen = 1;
+		} else {
+		    t += (lastcharlen = (unsigned char)*t <= 0x7f ?
+			  1 : !mb ? 1 + (*t == Meta) :
+			  MB_METACHARLEN((char *)t));
+		    span--;
+		}
+	    }
+	    if (!span) {
+		queue_signals();
+		scalar_store_cursor(pm, s, mb, ce_idx, (zlong)(t - s),
+				    lastcharlen);
+		unqueue_signals();
+	    }
+	    stopp = t;
+	}
+	*val_out = startp;
+	*len_out = (size_t)(stopp - startp);
+	return 1;
     }
 }
 
@@ -1906,13 +2404,8 @@ getarg(char **str, int *inv, Value v, int a2, zlong *w,
 		}
 		if (can_cache && !nchars) {
 		    queue_signals();
-		    ce->pm = v->pm;
-		    ce->str = s;
-		    ce->char_pos = r;
-		    ce->byte_off = (zlong)(t - s);
-		    ce->lastcharlen = lastcharlen;
-		    ce->mb = mb;
-		    ce->gen = scalar_index_gen;
+		    scalar_store_cursor(v->pm, s, mb, r, (zlong)(t - s),
+					lastcharlen);
 		    unqueue_signals();
 		}
 		/* for consistency, keep any remainder off the end */
@@ -1929,31 +2422,97 @@ getarg(char **str, int *inv, Value v, int a2, zlong *w,
 		    *nextcharlen = MB_METACHARLEN(s);
 		}
 	    } else {
-		zlong nchars = (zlong)MB_METASTRLEN(s) + r;
+		unsigned char mb = isset(MULTIBYTE) ? 1 : 0;
+		int can_cache = (v->pm && v->start == 0 && v->end == -1 &&
+				 PM_TYPE(v->pm->node.flags) == PM_SCALAR &&
+				 v->pm->gsu.s == &stdscalar_gsu &&
+				 s == v->pm->u.str &&
+				 (!mb || psh_ctype_is_utf8()));
+		zlong slen = -1, clen = -1;
 
-		if (nchars < 0) {
-		    /* make sure this isn't valid as a raw pointer */
-		    r -= (zlong)strlen(s);
-		} else {
-		    MB_METACHARINIT();
-		    for (t = s; nchars && *t;) {
-			if (nchars >= 8 && ASCII_INDEX8(t)) {
-			    t += 8;
-			    nchars -= 8;
-			    lastcharlen = 1;
-			} else {
-			    t += (lastcharlen = (unsigned char)*t <= 0x7f ?
-				  1 : unset(MULTIBYTE) ? 1 + (*t == Meta) :
-				  MB_METACHARLEN(t));
-			    nchars--;
+		if (!mb || psh_ctype_is_utf8()) {
+		    const char *endp, *pos;
+		    int charlen = 1;
+		    int rc;
+
+		    if (can_cache) {
+			struct scalar_index_cursor *ce;
+			queue_signals();
+			ce = &scalar_index_cache[((uintptr_t)v->pm >> 4) &
+						 (SCALAR_INDEX_CACHE_SIZE - 1)];
+			if (ce->gen == scalar_index_gen && ce->pm == v->pm &&
+			    ce->str == s && ce->mb == mb && ce->has_len) {
+			    clen = ce->char_len;
+			    slen = ce->byte_len;
+			}
+			unqueue_signals();
+		    }
+		    if (slen < 0)
+			slen = (zlong)strlen(s);
+		    endp = s + slen;
+		    rc = scalar_step_back(s, endp, -r, mb, &pos, &charlen);
+		    if (rc < 0) {
+			r -= slen;
+			goto neg_scalar_done;
+		    }
+		    if (rc > 0) {
+			int prev_ok = 1;
+			int prev_len = 1;
+			if (prevcharlen && pos > s) {
+			    if (!mb)
+				prev_len = (pos - s >= 2 &&
+					    pos[-2] == Meta) ? 2 : 1;
+			    else if ((unsigned char)pos[-1] <= 0x7f &&
+				     (pos - s < 2 || pos[-2] != Meta))
+				prev_len = 1;
+			    else
+				prev_ok = 0;
+			}
+			if (prev_ok) {
+			    r = -(zlong)(endp - pos);
+			    if (prevcharlen)
+				*prevcharlen = prev_len;
+			    if (nextcharlen && *pos)
+				*nextcharlen = charlen;
+			    goto neg_scalar_done;
 			}
 		    }
-		    r = - (zlong)strlen(t); /* keep negative */
-		    if (prevcharlen)
-			*prevcharlen = lastcharlen;
-		    if (nextcharlen && *t)
-			*nextcharlen = MB_METACHARLEN(t);
 		}
+		{
+		    zlong nchars;
+		    if (clen < 0) {
+			if (can_cache)
+			    scalar_get_cached_len(v->pm, s, mb, &clen, &slen);
+			else
+			    clen = (zlong)MB_METASTRLEN(s);
+		    }
+		    nchars = clen + r;
+
+		    if (nchars < 0) {
+			/* make sure this isn't valid as a raw pointer */
+			r -= (slen >= 0 ? slen : (zlong)strlen(s));
+		    } else {
+			MB_METACHARINIT();
+			for (t = s; nchars && *t;) {
+			    if (nchars >= 8 && ASCII_INDEX8(t)) {
+				t += 8;
+				nchars -= 8;
+				lastcharlen = 1;
+			    } else {
+				t += (lastcharlen = (unsigned char)*t <= 0x7f ?
+				      1 : !mb ? 1 + (*t == Meta) :
+				      MB_METACHARLEN(t));
+				nchars--;
+			    }
+			}
+			r = - (zlong)(slen >= 0 ? (s + slen) - t : (zlong)strlen(t));
+			if (prevcharlen)
+			    *prevcharlen = lastcharlen;
+			if (nextcharlen && *t)
+			    *nextcharlen = MB_METACHARLEN(t);
+		    }
+		}
+	      neg_scalar_done: ;
 	    }
 	}
     } else {
@@ -3509,6 +4068,9 @@ getaparam(char *s)
 
 /* Shift one element from an ordinary, unexposed whole array.  The caller
  * queues signals.  Leave all getter, setter and diagnostic cases to shift. */
+
+/**/
+GetNodeFunc psh_std_getparamnode = getparamnode;
 
 /**/
 int
