@@ -177,8 +177,11 @@ prefork(LinkList list, int flags, int *ret_flags)
 	    }
 	    if (unset(SHFILEEXPANSION)) {
 		char *cptr = (char *)getdata(node);
-		filesub(&cptr, flags & (PREFORK_TYPESET|PREFORK_ASSIGN));
-		setdata(node, cptr);
+		int fs_assign = flags & (PREFORK_TYPESET|PREFORK_ASSIGN);
+		if (fs_assign || *cptr == Tilde || *cptr == Equals) {
+		    filesub(&cptr, fs_assign);
+		    setdata(node, cptr);
+		}
 	    }
 	} else if (!(flags & PREFORK_SINGLE) &&
 		   !(*ret_flags & PREFORK_KEY_VALUE) &&
@@ -875,7 +878,11 @@ filesub(char **namptr, int assign)
     char *eql = NULL, *sub = NULL, *str, *ptr;
     int len;
 
-    filesubstr(namptr, assign);
+    {
+	char c0 = **namptr;
+	if (c0 == Tilde || c0 == Equals)
+	    filesubstr(namptr, assign);
+    }
 
     if (!assign)
 	return;

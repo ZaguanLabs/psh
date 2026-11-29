@@ -2060,9 +2060,29 @@ hasbraces(char *str)
 	    }
 	return 0;
     }
+    /* Fast ASCII skip before any brace/comma token: Inbrace (0x8e),
+     * Outbrace (0x90), and Comma (0x9b) are all >= 0x80 (signed char < 0),
+     * and NUL is 0. Short-circuit in address order so we never read past '\0'. */
+    for (;;) {
+	const signed char *p = (const signed char *)str;
+	if (p[0] <= 0) { break; }
+	if (p[1] <= 0) { str += 1; break; }
+	if (p[2] <= 0) { str += 2; break; }
+	if (p[3] <= 0) { str += 3; break; }
+	if (p[4] <= 0) { str += 4; break; }
+	if (p[5] <= 0) { str += 5; break; }
+	if (p[6] <= 0) { str += 6; break; }
+	if (p[7] <= 0) { str += 7; break; }
+	str += 8;
+    }
+    if (!*str)
+	return 0;
+
     /* Otherwise we need to look for... */
     lbr = mbr = comma = NULL;
     for (;;) {
+	while ((signed char)*str > 0)
+	    str++;
 	switch (*str++) {
 	case Inbrace:
 	    if (!lbr) {
@@ -3666,13 +3686,17 @@ remnulargs(char *s)
 	    int groups = 16;
 
 	    while (groups--) {
-		if (!(c = *s) || (c != Bnullkeep && inull(c))) goto scan_nulls;
+		if (!(c = *s)) return;
+		if (inull(c) && c != Bnullkeep) goto found_null;
 		s++;
-		if (!(c = *s) || (c != Bnullkeep && inull(c))) goto scan_nulls;
+		if (!(c = *s)) return;
+		if (inull(c) && c != Bnullkeep) goto found_null;
 		s++;
-		if (!(c = *s) || (c != Bnullkeep && inull(c))) goto scan_nulls;
+		if (!(c = *s)) return;
+		if (inull(c) && c != Bnullkeep) goto found_null;
 		s++;
-		if (!(c = *s) || (c != Bnullkeep && inull(c))) goto scan_nulls;
+		if (!(c = *s)) return;
+		if (inull(c) && c != Bnullkeep) goto found_null;
 		s++;
 	    }
 	}
@@ -3687,48 +3711,78 @@ remnulargs(char *s)
 	    s += strcspn(s, nulls);
 	}
 
-    scan_nulls:
-	while ((c = *s++))
-	    if (c == Bnullkeep) {
-		/*
-		 * An active backslash that needs to be turned back into
-		 * a real backslash for output.  However, we don't
-		 * do that yet since we need to ignore it during
-		 * pattern matching.
-		 */
-		continue;
-	    } else if (inull(c)) {
-		char *t = s - 1;
+	while ((c = *s)) {
+	    if (inull(c) && c != Bnullkeep)
+		goto found_null;
+	    s++;
+	}
+	return;
 
-		/* Quoted expansions often have a long literal between two
-		 * markers. After the first removal Bnullkeep also needs work. */
-		if (strlen(s) >= 512) {
-		    char markers[256], *p = markers;
-		    int byte;
-		    size_t n;
+    found_null:
+	{
+	    char *t = s++;
+	    int bk_is_inull = !!inull(Bnullkeep);
+	    int probe = 64;
 
-		    for (byte = 1; byte < 256; byte++)
-			if (byte == (unsigned char)Bnullkeep || inull(byte))
-			    *p++ = (char)byte;
-		    *p = '\0';
-		    n = strcspn(s, markers);
-		    memmove(t, s, n);
-		    t += n;
-		    s += n;
+	    /* Handle short quoted words inline before paying a strlen() scan. */
+	    if (bk_is_inull) {
+		while (probe--) {
+		    if (!(c = *s++))
+			goto finish_copy;
+		    if (!inull(c))
+			*t++ = c;
+		    else if (c == Bnullkeep)
+			*t++ = '\\';
 		}
+	    } else {
+		while (probe--) {
+		    if (!(c = *s++))
+			goto finish_copy;
+		    if (c == Bnullkeep)
+			*t++ = '\\';
+		    else if (!inull(c))
+			*t++ = c;
+		}
+	    }
+
+	    /* Quoted expansions often have a long literal between two
+	     * markers. After the first removal Bnullkeep also needs work. */
+	    if (strlen(s) >= 512) {
+		char markers[256], *p = markers;
+		int byte;
+		size_t n;
+
+		for (byte = 1; byte < 256; byte++)
+		    if (byte == (unsigned char)Bnullkeep || inull(byte))
+			*p++ = (char)byte;
+		*p = '\0';
+		n = strcspn(s, markers);
+		memmove(t, s, n);
+		t += n;
+		s += n;
+	    }
+	    if (bk_is_inull) {
+		while ((c = *s++)) {
+		    if (!inull(c))
+			*t++ = c;
+		    else if (c == Bnullkeep)
+			*t++ = '\\';
+		}
+	    } else {
 		while ((c = *s++)) {
 		    if (c == Bnullkeep)
 			*t++ = '\\';
 		    else if (!inull(c))
 			*t++ = c;
 		}
-		*t = '\0';
-		if (!*o) {
-		    o[0] = Nularg;
-		    o[1] = '\0';
-		}
-		break;
 	    }
+	finish_copy:
+	    *t = '\0';
+	    if (!*o) {
+		o[0] = Nularg;
+		o[1] = '\0';
+	    }
+	}
     }
 }
 

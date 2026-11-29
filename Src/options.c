@@ -571,8 +571,17 @@ installemulation(int new_emulation, char *new_opts)
     if (mode_idx >= 0) {
 	const unsigned char *keep = emul_keep[fully];
 	const unsigned char *set = emul_set[fully][mode_idx];
-	int i;
-	for (i = 0; i < OPT_SIZE; i++)
+	size_t i = 0;
+	for (; i + sizeof(unsigned long) <= OPT_SIZE;
+	     i += sizeof(unsigned long)) {
+	    unsigned long v, k, s;
+	    memcpy(&v, new_opts + i, sizeof(v));
+	    memcpy(&k, keep + i, sizeof(k));
+	    memcpy(&s, set + i, sizeof(s));
+	    v = (v & k) | s;
+	    memcpy(new_opts + i, &v, sizeof(v));
+	}
+	for (; i < OPT_SIZE; i++)
 	    new_opts[i] = (char)(((unsigned char)new_opts[i] & keep[i]) | set[i]);
 	return;
     }
