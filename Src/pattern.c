@@ -554,6 +554,36 @@ patcompilecond(char *exp, char **literal)
     return patcompile_impl(exp, PAT_STATIC, NULL, literal);
 }
 
+/*
+ * Bounded direct-mapped cache for compiled non-file glob patterns.
+ * Compiled Patprog blobs are flat and position-independent (relative offsets
+ * only). Caching skips patcompcharsset(), patcompswitch(), and patout emission
+ * when pattern bytes, compile-relevant flags/options, and zpc_disables match.
+ */
+#define PAT_CACHE_SETS     32
+#define PAT_CACHE_WAYS     2
+#define PAT_CACHE_MAX_EXP  64
+#define PAT_CACHE_MAX_PROG 256
+
+struct pat_cache_entry {
+    unsigned hash;
+    unsigned short key_flags;
+    unsigned short copy_size;
+    unsigned char opt_bits;
+    unsigned char exp_len;
+    unsigned char valid;
+    char exp[PAT_CACHE_MAX_EXP];
+    union {
+	struct patprog hdr;
+	union upat align;
+	char bytes[PAT_CACHE_MAX_PROG];
+    } prog;
+};
+
+static struct pat_cache_entry pat_cache[PAT_CACHE_SETS][PAT_CACHE_WAYS];
+static unsigned char pat_cache_victim[PAT_CACHE_SETS];
+static const char zpc_disables_zero[ZPC_COUNT];
+
 /**/
 static Patprog
 patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
@@ -564,8 +594,80 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
     Upat pscan;
     char *lng, *strp = NULL;
     Patprog p;
+    struct pat_cache_entry *ce = NULL;
+    unsigned cache_hash = 0;
+    unsigned short cache_key_flags = 0;
+    unsigned char cache_opt_bits = 0;
+    unsigned char cache_exp_len = 0;
+    int did_remnulargs = 0;
 
     queue_signals();
+
+    patflags = inflags & ~(PAT_PURES|PAT_HAS_EXCLUDP);
+
+    if (!(patflags & (PAT_FILE|PAT_ANY)) && !endexp && exp &&
+	memcmp(zpc_disables, zpc_disables_zero, ZPC_COUNT) == 0) {
+	const unsigned char *ep;
+	unsigned h = 2166136261U;
+	size_t elen = 0;
+
+	remnulargs(exp);
+	did_remnulargs = 1;
+	ep = (const unsigned char *)exp;
+	while (elen <= PAT_CACHE_MAX_EXP && ep[elen]) {
+	    h = (h ^ ep[elen]) * 16777619U;
+	    elen++;
+	}
+	if (elen <= PAT_CACHE_MAX_EXP) {
+	    unsigned short kf = (unsigned short)(patflags & ~(PAT_STATIC|PAT_ZDUP));
+	    unsigned char ob = (unsigned char)((isset(EXTENDEDGLOB) ? 1 : 0) |
+					       (isset(KSHGLOB)      ? 2 : 0) |
+					       (isset(SHGLOB)       ? 4 : 0) |
+					       (isset(MULTIBYTE)    ? 8 : 0));
+	    unsigned set_idx;
+	    int w;
+
+	    h ^= ((unsigned)kf << 4) ^ ob;
+	    h *= 16777619U;
+	    set_idx = (h ^ (h >> 5)) & (PAT_CACHE_SETS - 1);
+	    for (w = 0; w < PAT_CACHE_WAYS; w++) {
+		struct pat_cache_entry *e = &pat_cache[set_idx][w];
+		if (e->valid && e->hash == h && e->exp_len == (unsigned char)elen &&
+		    e->key_flags == kf && e->opt_bits == ob &&
+		    (elen == 0 || memcmp(e->exp, exp, elen) == 0)) {
+		    Patprog hit;
+		    pat_cache_victim[set_idx] = (unsigned char)(w ^ 1);
+		    if (patflags & PAT_ZDUP) {
+			hit = (Patprog)zalloc(e->copy_size);
+			memcpy((char *)hit, e->prog.bytes, e->copy_size);
+			hit->flags = (hit->flags & ~(PAT_STATIC|PAT_ZDUP)) |
+				     (patflags & (PAT_STATIC|PAT_ZDUP));
+		    } else if (!(patflags & PAT_STATIC)) {
+			hit = (Patprog)zhalloc(e->copy_size);
+			memcpy((char *)hit, e->prog.bytes, e->copy_size);
+			hit->flags &= ~(PAT_STATIC|PAT_ZDUP);
+		    } else {
+			hit = (Patprog)e->prog.bytes;
+		    }
+		    unqueue_signals();
+		    return hit;
+		}
+	    }
+	    {
+		unsigned char vw = pat_cache_victim[set_idx];
+		if (!pat_cache[set_idx][0].valid)
+		    vw = 0;
+		else if (!pat_cache[set_idx][1].valid)
+		    vw = 1;
+		pat_cache_victim[set_idx] = (unsigned char)(vw ^ 1);
+		ce = &pat_cache[set_idx][vw];
+	    }
+	    cache_hash = h;
+	    cache_key_flags = kf;
+	    cache_opt_bits = ob;
+	    cache_exp_len = (unsigned char)elen;
+	}
+    }
 
     startoff = sizeof(struct patprog);
     /* Ensure alignment of start of program string */
@@ -577,12 +679,12 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
      * in struct is actual count of parentheses.
      */
     patnpar = 1;
-    patflags = inflags & ~(PAT_PURES|PAT_HAS_EXCLUDP);
 
     if (!(patflags & PAT_FILE)) {
 	patcompcharsset();
 	zpc_special[ZPC_SLASH] = Marker;
-	remnulargs(patparse);
+	if (!did_remnulargs)
+	    remnulargs(patparse);
 	if (isset(MULTIBYTE))
 	    patglobflags = GF_MULTIBYTE;
 	else
@@ -751,6 +853,21 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
 		}
 	    }
 	}
+    }
+
+    if (ce && patsize > 0 && patsize <= PAT_CACHE_MAX_PROG &&
+	(!literal || !*literal)) {
+	ce->valid = 0;
+	ce->hash = cache_hash;
+	ce->key_flags = cache_key_flags;
+	ce->copy_size = (unsigned short)patsize;
+	ce->opt_bits = cache_opt_bits;
+	ce->exp_len = cache_exp_len;
+	if (cache_exp_len)
+	    memcpy(ce->exp, patstart, cache_exp_len);
+	memcpy(ce->prog.bytes, (char *)p, (size_t)patsize);
+	ce->prog.hdr.flags = (p->flags & ~PAT_ZDUP) | PAT_STATIC;
+	ce->valid = 1;
     }
 
     /*
