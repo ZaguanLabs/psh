@@ -1413,6 +1413,43 @@ isident(char *s)
      (unsigned char)(p)[6] - 1U < 127U && \
      (unsigned char)(p)[7] - 1U < 127U)
 
+/* Bounded sequential cursor cache for scalar character indexing in getarg().
+ * Active only for standard PM_SCALAR values in stateless modes (NO_MULTIBYTE
+ * or UTF-8 MULTIBYTE) and invalidated on scalar mutation, unsetting, freeing,
+ * or getsparam() external pointer exposure. */
+#define SCALAR_INDEX_CACHE_SIZE 8
+
+struct scalar_index_cursor {
+    Param pm;
+    const char *str;
+    zlong char_pos;
+    zlong byte_off;
+    int lastcharlen;
+    unsigned char mb;
+    unsigned long gen;
+};
+
+static struct scalar_index_cursor scalar_index_cache[SCALAR_INDEX_CACHE_SIZE];
+static unsigned long scalar_index_gen = 1;
+
+static inline void
+invalidate_scalar_cursor(Param pm)
+{
+    struct scalar_index_cursor *e =
+	&scalar_index_cache[((uintptr_t)pm >> 4) & (SCALAR_INDEX_CACHE_SIZE - 1)];
+    if (e->pm == pm)
+	e->pm = NULL;
+}
+
+static inline void
+invalidate_all_scalar_cursors(void)
+{
+    if (!++scalar_index_gen) {
+	memset(scalar_index_cache, 0, sizeof(scalar_index_cache));
+	scalar_index_gen = 1;
+    }
+}
+
 /**/
 static zlong
 getarg(char **str, int *inv, Value v, int a2, zlong *w,
@@ -1676,29 +1713,62 @@ getarg(char **str, int *inv, Value v, int a2, zlong *w,
 	     */
 	    if (r > 0) {
 		zlong nchars = r;
+		unsigned char mb = isset(MULTIBYTE) ? 1 : 0;
+		int can_cache = (v->pm && v->start == 0 && v->end == -1 &&
+				 PM_TYPE(v->pm->node.flags) == PM_SCALAR &&
+				 v->pm->gsu.s == &stdscalar_gsu &&
+				 s == v->pm->u.str &&
+				 (!mb || psh_ctype_is_utf8()));
+		struct scalar_index_cursor *ce = NULL;
 
-		MB_METACHARINIT();
+		t = s;
+		if (can_cache) {
+		    queue_signals();
+		    ce = &scalar_index_cache[((uintptr_t)v->pm >> 4) &
+					     (SCALAR_INDEX_CACHE_SIZE - 1)];
+		    if (ce->gen == scalar_index_gen && ce->pm == v->pm &&
+			ce->str == s && ce->mb == mb && r >= ce->char_pos) {
+			t = s + ce->byte_off;
+			nchars = r - ce->char_pos;
+			lastcharlen = ce->lastcharlen;
+		    }
+		    unqueue_signals();
+		}
+
+		if (mb)
+		    MB_METACHARINIT();
 		/* Match mb_metacharlenconv()'s ASCII and byte-mode widths,
 		 * which do not change conversion state.  Keep other characters
 		 * on its existing multibyte path. */
-		for (t = s; nchars && *t;) {
+		for (; nchars && *t;) {
 		    if (nchars >= 8 && ASCII_INDEX8(t)) {
 			t += 8;
 			nchars -= 8;
 			lastcharlen = 1;
 		    } else {
 			t += (lastcharlen = (unsigned char)*t <= 0x7f ?
-			      1 : unset(MULTIBYTE) ? 1 + (*t == Meta) :
+			      1 : !mb ? 1 + (*t == Meta) :
 			      MB_METACHARLEN(t));
 			nchars--;
 		    }
+		}
+		if (can_cache && !nchars) {
+		    queue_signals();
+		    ce->pm = v->pm;
+		    ce->str = s;
+		    ce->char_pos = r;
+		    ce->byte_off = (zlong)(t - s);
+		    ce->lastcharlen = lastcharlen;
+		    ce->mb = mb;
+		    ce->gen = scalar_index_gen;
+		    unqueue_signals();
 		}
 		/* for consistency, keep any remainder off the end */
 		r = (zlong)(t - s) + nchars;
 		if (prevcharlen && !nchars /* ignore if off the end */)
 		    *prevcharlen = lastcharlen;
 		if (nextcharlen && *t)
-		    *nextcharlen = MB_METACHARLEN(t);
+		    *nextcharlen = !mb ? (1 + (*t == Meta)) : MB_METACHARLEN(t);
 	    } else if (r == 0) {
 		if (prevcharlen)
 		    *prevcharlen = 0;
@@ -2876,6 +2946,7 @@ assignstrvalue(Value v, char *val, int flags)
 		Param pm = v->pm;
                 /* Size doesn't change, can limit actions to only
                  * overwriting bytes in already allocated string */
+		invalidate_scalar_cursor(pm);
 		memcpy(z + v->start, val, vlen);
 		/* Implement remainder of strsetfn */
 		if (!(pm->node.flags & PM_HASHELEM) &&
@@ -3253,6 +3324,7 @@ getsparam(char *s)
 
     if (!(v = getvalue(&vbuf, &s, 0)))
 	return NULL;
+    invalidate_all_scalar_cursors();
     return getstrvalue(v);
 }
 
@@ -4205,6 +4277,7 @@ strgetfn(Param pm)
 mod_export void
 strsetfn(Param pm, char *x)
 {
+    invalidate_scalar_cursor(pm);
     zsfree(pm->u.str);
     pm->u.str = x;
     if (!(pm->node.flags & PM_HASHELEM) &&
@@ -6135,6 +6208,7 @@ freeparamnode(HashNode hn)
 {
     Param pm = (Param) hn;
     invalidate_array_length(pm);
+    invalidate_scalar_cursor(pm);
  
     /* The second argument of unsetfn() is used by modules to
      * differentiate "exp"licit unset from implicit unset, as when
