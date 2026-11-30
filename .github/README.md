@@ -4,24 +4,24 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
-while preserving existing Zsh behavior by default. The current public candidate
-is **1.0.0-rc5**, with six bundled companion projects.
+while preserving existing Zsh behavior by default. The current release candidate
+is **1.0.0-rc6**, with six bundled companion projects.
 
-[Release notes](../Releases/1.0.0-rc5.md) ·
+[Release notes](../Releases/1.0.0-rc6.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Performance evidence](../Perf/README.md)
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc5.tar.xz` from
+Download the attached `psh-1.0.0-rc6.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc5.tar.xz
-cd psh-1.0.0-rc5
+tar -xf psh-1.0.0-rc6.tar.xz
+cd psh-1.0.0-rc6
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -36,6 +36,13 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc6
+
+Reading `${mapfile[$file]}` could terminate psh with SIGBUS if another process
+truncated the file during the lookup. rc6 copies the bytes before using them
+in a shell value. This fixes a crash seen while pcoder polled a live editor
+draft. [rc6 release notes](../Releases/1.0.0-rc6.md)
 
 ## New in rc5
 
@@ -87,7 +94,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc5
+## Help test rc6
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

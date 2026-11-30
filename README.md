@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc5**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc6**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -15,6 +15,9 @@ The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
 
+rc6 fixes a shell crash when another process truncates a file
+during a `mapfile` lookup. [rc6 release notes](Releases/1.0.0-rc6.md)
+
 [rc5](Releases/1.0.0-rc5.md) delivers rounds 111–122 (in-place subscript
 tokenization, scalar cursor/length caching, single-pass `stringsubst`, fast
 array reverse-index & `(j::)` slices, float-capable math bytecode VM, math
@@ -28,7 +31,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc5 (zsh 5.9.2)
+# psh 1.0.0-rc6 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```
