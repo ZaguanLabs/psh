@@ -162,48 +162,70 @@ setpmmapfiles(Param pm, HashTable ht)
 	deleteparamtable(ht);
 }
 
+#ifdef USE_MMAP
+/* Read into private memory: a concurrent truncate can invalidate a mapping
+ * even after a successful fstat() and mmap(). */
+static char *
+read_contents(int fd)
+{
+    struct stat sbuf;
+    char small[256], *buf = small, *val = NULL;
+    size_t len = 0, size;
+
+    /* Empty files historically produce an unset element. */
+    if (fstat(fd, &sbuf) || !S_ISREG(sbuf.st_mode) ||
+	sbuf.st_size <= 0 || sbuf.st_size >= INT_MAX)
+	return NULL;
+
+    size = sbuf.st_size;
+    if (size > sizeof(small) && !(buf = malloc(size)))
+	return NULL;
+    while (len < size) {
+	ssize_t n = read(fd, buf + len, size - len);
+	if (n < 0) {
+	    if (errno == EINTR)
+		continue;
+	    goto done;
+	}
+	if (!n)
+	    break;
+	len += n;
+    }
+
+    /* metafy() uses int for the encoded length including the terminator. */
+    if (len > (INT_MAX - 1) / 2) {
+	size_t i, encoded = len;
+	for (i = 0; i < len; i++)
+	    if (imeta(buf[i]) && ++encoded >= INT_MAX)
+		goto done;
+    }
+    if (len)
+	val = metafy(buf, (int)len, META_HEAPDUP);
+done:
+    if (buf != small)
+	free(buf);
+    return val;
+}
+#endif
+
 /**/
 static char *
 get_contents(char *fname)
 {
-    int fd;
-#ifdef USE_MMAP
-    caddr_t mmptr;
-    struct stat sbuf;
-#endif
+    int fd = open(unmeta(fname), O_RDONLY | O_NOCTTY);
     char *val;
-    unmetafy(fname = ztrdup(fname), &fd);
 
-#ifdef USE_MMAP
-    if ((fd = open(fname, O_RDONLY | O_NOCTTY)) < 0 ||
-	fstat(fd, &sbuf) ||
-	(mmptr = (caddr_t)mmap((caddr_t)0, sbuf.st_size, PROT_READ,
-			       MMAP_ARGS, fd, (off_t)0)) == (caddr_t)-1) {
-	if (fd >= 0)
-	    close(fd);
-	free(fname);
+    if (fd < 0)
 	return NULL;
-    }
-
-    /*
-     * Sadly, we need to copy the thing even if metafying doesn't
-     * change it.  We just don't know when we might get a chance to
-     * munmap it, otherwise.
-     */
-    val = metafy((char *)mmptr, sbuf.st_size, META_HEAPDUP);
-
-    munmap(mmptr, sbuf.st_size);
+#ifdef USE_MMAP
+    val = read_contents(fd);
     close(fd);
 #else /* don't USE_MMAP */
-    val = NULL;
-    if ((fd = open(fname, O_RDONLY | O_NOCTTY)) >= 0) {
-	LinkList ll;
-
-	if ((ll = readoutput(fd, 1, 0)))
-	    val = peekfirst(ll);
+    {
+	LinkList ll = readoutput(fd, 1, 0);
+	val = ll ? peekfirst(ll) : NULL;
     }
 #endif /* USE_MMAP */
-    free(fname);
     return val;
 }
 

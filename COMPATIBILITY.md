@@ -21,6 +21,22 @@ future update or platform. Undocumented or accidental behavioral differences
 remain bugs, including those found outside the author's projects. Memory
 corruption and unsafe ownership are never accepted as compatibility tradeoffs.
 
+## Concurrent mapfile reads in rc5 development
+
+On builds with mmap support, a `mapfile` lookup reads at most the regular
+file's size at the time of lookup. A concurrent truncate can shorten the
+result. A concurrent rewrite can yield bytes from different writes. An early
+EOF with no bytes, a read error, or a value too large for the shell's encoded
+string length leaves the element unset. Empty files keep their existing unset
+behavior. Callers that need a complete revision can have the writer finish a
+temporary file and rename it into place.
+
+Readable virtual files that report a positive size can now yield their
+contents even on filesystems that reject memory mapping. For example, after
+`zmodload zsh/mapfile`, `print ${+mapfile[/sys/devices/system/cpu/online]}`
+printed `0` on the reporting Linux host and now prints `1`. Scripts that
+need to exclude sysfs should select their input paths explicitly.
+
 ## System and terminal corrections in rc3
 
 The research branch includes corrections which are **not present in installed

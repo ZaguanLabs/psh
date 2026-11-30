@@ -394,6 +394,37 @@
 0:unloading a module doesn't implicitly unset autoloadable parameters
 *>(on|off) *
 
+ if zmodload -s zsh/mapfile; then
+   (
+     file=$'mapfile \x83'
+     data=${(l:8193::x:)}$'\n\0\x83end'
+     print -rn -- "$data" > "$file"
+     saved=${mapfile[$file]}
+     print -rn -- x > "$file"
+     [[ $saved = "$data" && ${mapfile[$file]} = x &&
+        ${+mapfile[missing]} = 0 ]]
+   )
+ else
+   ZTST_skip='zsh/mapfile is not available'
+ fi
+0:mapfile preserves binary data and reads the current contents after a rewrite
+
+ print -rn -- draft > draft
+ if ! zmodload -e zsh/mapfile; then
+   ZTST_skip='zsh/mapfile is not available'
+ elif ! strace -qq -P "$PWD/draft" -o trace cat draft >/dev/null 2>&1 ||
+      [[ ! -s trace ]]; then
+   ZTST_skip='file-specific syscall tracing is not available'
+ else
+   # A static file suffices to catch a return to the SIGBUS-prone read path.
+   strace -qq -P "$PWD/draft" -o trace $ZTST_testdir/../Src/zsh -dfc '
+     MODULE_PATH=$1
+     zmodload zsh/mapfile && [[ ${mapfile[draft]} = draft ]]
+   ' zsh "$MODULE_PATH" &&
+     [[ -s trace ]] && ! grep -Eq '^(old_mmap|mmap2?)\(' trace
+ fi
+0:mapfile reads without mapping a file that another process can truncate
+
  $ZTST_testdir/../Src/zsh -fc "
   MODULE_PATH=${(q)MODULE_PATH}
   #
