@@ -35,10 +35,17 @@ function check_keys {
 }
 check_keys
 
-if ztoml_parse $'k = 1\r\nk = 2' fixture; then
+if ztoml_parse $'k="first"\r\nk \t= "second" # comment\r\n' fixture; then
   fail 'duplicate key accepted'
 else
-  [[ $? == 1 && $ZTOML_ERROR == fixture:2:* ]] || fail 'missing positioned error'
+  [[ $? == 1 && $ZTOML_ERROR == 'fixture:2:6: key is already defined' ]] ||
+    fail "wrong duplicate key position: $ZTOML_ERROR"
+fi
+if ztoml_parse $'x = "value" # comment\x1b' fixture; then
+  fail 'control character in a trailing comment accepted'
+else
+  [[ $? == 1 && $ZTOML_ERROR == 'fixture:1:22: control character in comment' ]] ||
+    fail "wrong comment error position: $ZTOML_ERROR"
 fi
 expect_value string fixture-model model
 ztoml_get project_root_markers '1+1' && fail 'interpreted array index as arithmetic'
@@ -69,6 +76,9 @@ for n in {2042..2052}; do
   suffix='é\U0001F680'
   ztoml_parse "x=\"$prefix$suffix\"" || fail "$ZTOML_ERROR"
   expect_value string "${prefix}é🚀" x
+  ztoml_parse "#$prefix"$'\n[projects."repo.with.dots"]\ntrust_level="trusted"\n' ||
+    fail "$ZTOML_ERROR"
+  expect_value string trusted projects repo.with.dots trust_level
 done
 if ztoml_parse $'x="\xc0\x80"' invalid; then
   fail 'overlong UTF-8 accepted'

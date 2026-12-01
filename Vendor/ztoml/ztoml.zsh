@@ -1,7 +1,7 @@
 # Public entry points are ztoml_parse, ztoml_load, ztoml_read, ztoml_get
 # and ztoml_keys. See README.md for their output parameters.
 
-typeset -g ZTOML_VERSION=0.1.0
+typeset -g ZTOML_VERSION=0.1.1
 
 function ztoml_parse {
   emulate -LR zsh
@@ -75,9 +75,21 @@ function _ztoml_parse {
   local LC_ALL=C
   local source_text=$1 input source_name=$2 token node_type scanned
   local -i pos=1 offset=0 total current=1 node node_count=1 depth=0 window=2048
-  local -a segments
+  local -a segments match mbegin mend
   local -A types=(1 table) definitions=(1 header)
   local -A values names edges first_child last_child next_sibling counts
+
+  # Patterns for complete, unescaped tokens within the current buffer.
+  local key_chars='a-zA-Z0-9_-' gap=$'[ \t]#'
+  local string_controls=$'\x01-\x08\x0b-\x1f\x7f'
+  local single_line_controls=$string_controls$'\n'
+  local bare_key="[$key_chars]##"
+  local basic_body="[^$single_line_controls\"\\\\]#"
+  local literal_body="[^$single_line_controls']#"
+  local plain_string="\"$basic_body\"|'$literal_body'"
+  local plain_segment="$gap($bare_key|$plain_string)$gap"
+  local plain_path="(#b)($plain_segment(|.$plain_segment))"'[=\]]*'
+  local plain_assignment="(#b)(($bare_key)$gap=$gap($plain_string)$gap)"$'[\n#]*'
 
   if (( ${#source_text} > 4194304 )); then
     ZTOML_ERROR="${(V)source_name}: input exceeds 4 MiB"
@@ -91,7 +103,12 @@ function _ztoml_parse {
   while (( offset + pos <= total )); do
     _ztoml_hspace
     case ${input[pos]} in
-      ''|$'\n'|'#') ;;
+      '') break ;;
+      $'\n')
+        (( ++pos <= window )) || _ztoml_refill
+        continue
+        ;;
+      '#') ;;
       '[') _ztoml_header || return 1 ;;
       *) _ztoml_assign "$current" || return 1 ;;
     esac
@@ -101,7 +118,7 @@ function _ztoml_parse {
     fi
     if (( offset + pos <= total )); then
       [[ ${input[pos]} == $'\n' ]] || { _ztoml_error 'expected end of line'; return 1; }
-      _ztoml_advance 1
+      (( ++pos <= window )) || _ztoml_refill
     fi
   done
 
@@ -154,13 +171,17 @@ function _ztoml_validate_encoding {
 }
 
 function _ztoml_advance {
-  (( pos += $1 ))
-  if (( pos > window && offset + pos <= total )); then
+  (( (pos += $1) <= window )) || _ztoml_refill
+  return 0
+}
+
+# Called after the cursor passes the window's refill threshold.
+function _ztoml_refill {
+  if (( offset + pos <= total )); then
     (( offset += pos - 1 ))
     input=${source_text[offset+1,offset+window+8]}
     pos=1
   fi
-  return 0
 }
 
 # Keep scalar slicing within a small window. Its extra eight bytes cover
@@ -205,12 +226,23 @@ function _ztoml_array_space {
 
 function _ztoml_key {
   segments=()
+  # Capture the whole path and its segments for the common one- and
+  # two-segment forms. A terminator proves the entire path is buffered.
+  if [[ ${input[pos,-1]} == ${~plain_path} ]]; then
+    for token in "$match[2]" "$match[4]"; do
+      [[ -n $token ]] || break
+      [[ $token == [\"\']* ]] && token=${token[2,-2]}
+      segments+=("$token")
+    done
+    (( (pos += mend[1]) <= window )) || _ztoml_refill
+    return 0
+  fi
   while true; do
     _ztoml_hspace
     case ${input[pos]} in
       \"|\') _ztoml_string key || return 1 ;;
       *)
-        _ztoml_scan '[^a-zA-Z0-9_-]' keep
+        _ztoml_scan "[^$key_chars]" keep
         [[ -n $scanned ]] || { _ztoml_error 'expected a key'; return 1; }
         token=$scanned
         ;;
@@ -299,12 +331,21 @@ function _ztoml_header {
 }
 
 function _ztoml_assign {
-  local -i container=$1 i last
+  local -i container=$1 i last value_start=0
   local key edge
-  _ztoml_key || return 1
-  [[ ${input[pos]} == '=' ]] || { _ztoml_error 'expected equals sign'; return 1; }
-  _ztoml_advance 1
-  _ztoml_hspace
+  # Match a bare key and plain string together when the line terminator
+  # is in the buffer. Leave any comment for the document parser to check.
+  if [[ ${input[pos,-1]} == ${~plain_assignment} ]]; then
+    segments=("$match[2]")
+    token=${match[3][2,-2]}
+    value_start=$(( offset + pos + mbegin[3] - 1 ))
+    (( (pos += mend[1]) <= window )) || _ztoml_refill
+  else
+    _ztoml_key || return 1
+    [[ ${input[pos]} == '=' ]] || { _ztoml_error 'expected equals sign'; return 1; }
+    _ztoml_advance 1
+    _ztoml_hspace
+  fi
 
   last=$#segments
   for (( i = 1; i < last; ++i )); do
@@ -325,10 +366,15 @@ function _ztoml_assign {
   key=${segments[last]}
   edge=$container:$key
   if [[ -n ${edges[$edge]} ]]; then
-    _ztoml_error 'key is already defined'
+    _ztoml_error 'key is already defined' "$(( value_start ? value_start : offset + pos ))"
     return 1
   fi
-  _ztoml_value "$container" "$key"
+  if (( value_start )); then
+    _ztoml_add "$container" "$key" string value
+    values[$node]=$token
+  else
+    _ztoml_value "$container" "$key"
+  fi
 }
 
 function _ztoml_value {
@@ -391,7 +437,7 @@ function _ztoml_inline {
 }
 
 function _ztoml_string {
-  local quote=${input[pos]} char stop=$'\x01-\x08\x0b-\x1f\x7f'
+  local quote=${input[pos]} char stop=$string_controls
   local -i multiline=0 run
   token=''
   if [[ $1 == value && ${input[pos,pos+2]} == "$quote$quote$quote" ]]; then
@@ -399,11 +445,18 @@ function _ztoml_string {
     _ztoml_advance 3
     [[ ${input[pos]} == $'\n' ]] && _ztoml_advance 1
   else
-    _ztoml_advance 1
     stop+=$'\n'
   fi
   stop+=$quote
   [[ $quote == '"' ]] && stop+='\\'
+  if (( ! multiline )); then
+    if [[ ${input[pos+1,-1]} == (#b)([^${~stop}]#)"$quote"* ]]; then
+      token=$match[1]
+      _ztoml_advance "$(( ${#token} + 2 ))"
+      return 0
+    fi
+    _ztoml_advance 1
+  fi
   while true; do
     _ztoml_scan "[$stop]" keep
     token+=$scanned
