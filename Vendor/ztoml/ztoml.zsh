@@ -1,7 +1,7 @@
 # Public entry points are ztoml_parse, ztoml_load, ztoml_read, ztoml_get
 # and ztoml_keys. See README.md for their output parameters.
 
-typeset -g ZTOML_VERSION=0.1.1
+typeset -g ZTOML_VERSION=0.1.2
 
 function ztoml_parse {
   emulate -LR zsh
@@ -73,13 +73,12 @@ function _ztoml_parse {
   setopt extendedglob
   unsetopt multibyte
   local LC_ALL=C
-  local source_text=$1 input source_name=$2 token node_type scanned
-  local -i pos=1 offset=0 total current=1 node node_count=1 depth=0 window=2048
+  local source_text=$1 input source_name=$2 token node_type scanned leaf child_key
+  local -i pos=1 offset=0 total current=1 node node_count=1 depth=0 window=2048 owner
   local -a segments match mbegin mend
-  local -A types=(1 table) definitions=(1 header)
-  local -A values names edges first_child last_child next_sibling counts
+  local -A nodes=(1 header) names edges last_child previous_sibling counts
 
-  # Patterns for complete, unescaped tokens within the current buffer.
+  # Patterns for unescaped tokens and complete lines.
   local key_chars='a-zA-Z0-9_-' gap=$'[ \t]#'
   local string_controls=$'\x01-\x08\x0b-\x1f\x7f'
   local single_line_controls=$string_controls$'\n'
@@ -88,8 +87,11 @@ function _ztoml_parse {
   local literal_body="[^$single_line_controls']#"
   local plain_string="\"$basic_body\"|'$literal_body'"
   local plain_segment="$gap($bare_key|$plain_string)$gap"
-  local plain_path="(#b)($plain_segment(|.$plain_segment))"'[=\]]*'
-  local plain_assignment="(#b)(($bare_key)$gap=$gap($plain_string)$gap)"$'[\n#]*'
+  local plain_segments="$plain_segment(|.$plain_segment)"
+  local plain_path="(#b)($plain_segments)"'[=\]]*'
+  local line_end="$gap(|\#[^$single_line_controls]#)"
+  local plain_header="(#b)$gap\[$plain_segments\]$line_end"
+  local plain_assignment="(#b)$gap($bare_key)$gap=$gap($plain_string)$line_end"
 
   if (( ${#source_text} > 4194304 )); then
     ZTOML_ERROR="${(V)source_name}: input exceeds 4 MiB"
@@ -100,34 +102,91 @@ function _ztoml_parse {
   _ztoml_validate_encoding || return 1
   input=${source_text[1,window+8]}
 
-  while (( offset + pos <= total )); do
-    _ztoml_hspace
-    case ${input[pos]} in
-      '') break ;;
-      $'\n')
-        (( ++pos <= window )) || _ztoml_refill
+  # Only split complete physical lines, with a bound on the number buffered.
+  # The general scanner can consume additional lines, even beyond this batch.
+  local batch line
+  local -i line_offset next_line=0 resume_at=0 batch_size=16384
+  while (( next_line < total )); do
+    batch=${source_text[next_line+1,next_line+batch_size]}
+    if (( next_line + batch_size < total )); then
+      if [[ $batch != *$'\n'* ]]; then
+        _ztoml_statement "$next_line" || return 1
+        next_line=$(( offset + pos - 1 ))
         continue
-        ;;
-      '#') ;;
-      '[') _ztoml_header || return 1 ;;
-      *) _ztoml_assign "$current" || return 1 ;;
-    esac
+      fi
+      # Cut back to the last newline. The per-line offset includes it.
+      batch=${batch%$'\n'*}
+    fi
+    for line in "${(@ps:\n:)batch}"; do
+      line_offset=$next_line
+      (( next_line += ${#line} + 1 ))
+      (( line_offset >= resume_at )) || continue
+      # Only attach a new entry here when its parent is already known and
+      # the entire line has been validated. Use the scanner for conflicts.
+      case $line in
+        '') continue ;;
+        [\ $'\t']#'['*)
+          if [[ $line == ${~plain_header} ]]; then
+            leaf=$match[1]
+            [[ $leaf == [\"\']* ]] && leaf=${leaf[2,-2]}
+            owner=1
+            if [[ -n $match[3] ]]; then
+              owner=${edges[1:$leaf]:-0}
+              leaf=$match[3]
+              [[ $leaf == [\"\']* ]] && leaf=${leaf[2,-2]}
+            fi
+            if [[ ${nodes[$owner]} == (header|implicit|dotted) && -z ${edges[$owner:$leaf]} ]]; then
+              _ztoml_add "$owner" "$leaf" header
+              current=$node
+              continue
+            fi
+          fi
+          ;;
+        *)
+          if [[ $line == ${~plain_assignment} && -z ${edges[$current:${match[1]}]} ]]; then
+            token=${match[2][2,-2]}
+            _ztoml_add "$current" "$match[1]" string "$token"
+            continue
+          fi
+          ;;
+      esac
+      _ztoml_statement "$line_offset" || return 1
+      resume_at=$(( offset + pos - 1 ))
+    done
+    if (( resume_at > next_line )); then next_line=$resume_at; fi
+  done
+
+  # Publish only a complete document. All parser state above is local.
+  typeset -gA _ztoml_nodes=("${(@kv)nodes}") _ztoml_names=("${(@kv)names}")
+  typeset -gA _ztoml_last_child=("${(@kv)last_child}") _ztoml_previous_sibling=("${(@kv)previous_sibling}")
+  typeset -gA _ztoml_edges=("${(@kv)edges}")
+  ZTOML_ERROR=''
+}
+
+# Start at the given byte offset, reusing the cursor's window when possible.
+function _ztoml_statement {
+  if (( $1 >= offset && $1 < offset + window )); then
+    pos=$(( $1 - offset + 1 ))
+  else
+    offset=$1
+    pos=1
+    input=${source_text[offset+1,offset+window+8]}
+  fi
+  _ztoml_hspace
+  case ${input[pos]} in
+    ''|$'\n'|'#') ;;
+    '[') _ztoml_header || return 1 ;;
+    *) _ztoml_assign "$current" || return 1 ;;
+  esac
+  if [[ ${input[pos]} != $'\n' ]]; then
     _ztoml_hspace
     if [[ ${input[pos]} == '#' ]]; then
       _ztoml_comment || return 1
     fi
-    if (( offset + pos <= total )); then
-      [[ ${input[pos]} == $'\n' ]] || { _ztoml_error 'expected end of line'; return 1; }
-      (( ++pos <= window )) || _ztoml_refill
-    fi
-  done
-
-  # Publish only a complete document. All parser state above is local.
-  typeset -gA _ztoml_types=("${(@kv)types}") _ztoml_values=("${(@kv)values}")
-  typeset -gA _ztoml_names=("${(@kv)names}") _ztoml_first_child=("${(@kv)first_child}")
-  typeset -gA _ztoml_next_sibling=("${(@kv)next_sibling}")
-  typeset -gA _ztoml_edges=("${(@kv)edges}")
-  ZTOML_ERROR=''
+    (( offset + pos <= total )) || return 0
+    [[ ${input[pos]} == $'\n' ]] || { _ztoml_error 'expected end of line'; return 1; }
+  fi
+  (( ++pos <= window )) || _ztoml_refill
 }
 
 function _ztoml_error {
@@ -254,27 +313,25 @@ function _ztoml_key {
   done
 }
 
-# One slot per node ID in each map. Edges use a decimal parent ID and
-# a colon before the exact key bytes or array index. Siblings preserve order.
+# Nodes store a container kind or a scalar type, colon, and literal value.
+# Edges map literal keys or generated array indices to node IDs. The last
+# child and previous sibling links let ztoml_keys recover insertion order.
 function _ztoml_add {
-  local -i owner=$1
-  local key=$2 previous=${last_child[$1]}
   (( node = ++node_count ))
-  types[$node]=$3
-  definitions[$node]=$4
-  if [[ ${types[$owner]} == array ]]; then
-    key=$(( ${counts[$owner]:-0} + 1 ))
-    counts[$owner]=$key
-  else
-    names[$node]=$key
-  fi
-  edges[$owner:$key]=$node
-  if [[ -n $previous ]]; then
-    next_sibling[$previous]=$node
-  else
-    first_child[$owner]=$node
-  fi
-  last_child[$owner]=$node
+  nodes[$node]=$3${4+:$4}
+  case ${nodes[$1]} in
+    array|array-tables)
+      child_key=$(( ${counts[$1]:-0} + 1 ))
+      counts[$1]=$child_key
+      ;;
+    *)
+      child_key=$2
+      names[$node]=$child_key
+      ;;
+  esac
+  edges[$1:$child_key]=$node
+  previous_sibling[$node]=${last_child[$1]}
+  last_child[$1]=$node
 }
 
 function _ztoml_header {
@@ -299,12 +356,13 @@ function _ztoml_header {
     edge=$container:$key
     node=${edges[$edge]:-0}
     if (( ! node )); then
-      _ztoml_add "$container" "$key" table implicit
-    elif [[ ${definitions[$node]} == array-tables ]]; then
-      node=${last_child[$node]}
-    elif [[ ${types[$node]} != table || ${definitions[$node]} == inline ]]; then
-      _ztoml_error 'table path conflicts with an existing value'
-      return 1
+      _ztoml_add "$container" "$key" implicit
+    else
+      case ${nodes[$node]} in
+        array-tables) node=${last_child[$node]} ;;
+        header|implicit|dotted) ;;
+        *) _ztoml_error 'table path conflicts with an existing value'; return 1 ;;
+      esac
     fi
     container=$node
   done
@@ -313,16 +371,16 @@ function _ztoml_header {
   node=${edges[$edge]:-0}
   if (( is_array )); then
     if (( ! node )); then
-      _ztoml_add "$container" "$key" array array-tables
-    elif [[ ${definitions[$node]} != array-tables ]]; then
+      _ztoml_add "$container" "$key" array-tables
+    elif [[ ${nodes[$node]} != array-tables ]]; then
       _ztoml_error 'array of tables conflicts with an existing value'
       return 1
     fi
-    _ztoml_add "$node" '' table header
+    _ztoml_add "$node" '' header
   elif (( ! node )); then
-    _ztoml_add "$container" "$key" table header
-  elif [[ ${definitions[$node]} == implicit ]]; then
-    definitions[$node]=header
+    _ztoml_add "$container" "$key" header
+  elif [[ ${nodes[$node]} == implicit ]]; then
+    nodes[$node]=header
   else
     _ztoml_error 'table is already defined'
     return 1
@@ -331,32 +389,22 @@ function _ztoml_header {
 }
 
 function _ztoml_assign {
-  local -i container=$1 i last value_start=0
+  local -i container=$1 i last
   local key edge
-  # Match a bare key and plain string together when the line terminator
-  # is in the buffer. Leave any comment for the document parser to check.
-  if [[ ${input[pos,-1]} == ${~plain_assignment} ]]; then
-    segments=("$match[2]")
-    token=${match[3][2,-2]}
-    value_start=$(( offset + pos + mbegin[3] - 1 ))
-    (( (pos += mend[1]) <= window )) || _ztoml_refill
-  else
-    _ztoml_key || return 1
-    [[ ${input[pos]} == '=' ]] || { _ztoml_error 'expected equals sign'; return 1; }
-    _ztoml_advance 1
-    _ztoml_hspace
-  fi
-
+  _ztoml_key || return 1
+  [[ ${input[pos]} == '=' ]] || { _ztoml_error 'expected equals sign'; return 1; }
+  _ztoml_advance 1
+  _ztoml_hspace
   last=$#segments
   for (( i = 1; i < last; ++i )); do
     key=${segments[i]}
     edge=$container:$key
     node=${edges[$edge]:-0}
     if (( ! node )); then
-      _ztoml_add "$container" "$key" table dotted
+      _ztoml_add "$container" "$key" dotted
     else
-      case ${definitions[$node]} in
-        implicit) definitions[$node]=dotted ;;
+      case ${nodes[$node]} in
+        implicit) nodes[$node]=dotted ;;
         dotted) ;;
         *) _ztoml_error 'dotted key conflicts with an existing value'; return 1 ;;
       esac
@@ -366,15 +414,10 @@ function _ztoml_assign {
   key=${segments[last]}
   edge=$container:$key
   if [[ -n ${edges[$edge]} ]]; then
-    _ztoml_error 'key is already defined' "$(( value_start ? value_start : offset + pos ))"
+    _ztoml_error 'key is already defined'
     return 1
   fi
-  if (( value_start )); then
-    _ztoml_add "$container" "$key" string value
-    values[$node]=$token
-  else
-    _ztoml_value "$container" "$key"
-  fi
+  _ztoml_value "$container" "$key"
 }
 
 function _ztoml_value {
@@ -383,24 +426,22 @@ function _ztoml_value {
   case ${input[pos]} in
     \"|\')
       _ztoml_string value || return 1
-      _ztoml_add "$owner" "$key" string value
-      values[$node]=$token
+      _ztoml_add "$owner" "$key" string "$token"
       ;;
     '['|'{')
       local -i depth=$(( depth + 1 ))
       (( depth <= 128 )) || { _ztoml_error 'value nesting exceeds 128 levels'; return 1; }
       if [[ ${input[pos]} == '[' ]]; then
-        _ztoml_add "$owner" "$key" array value
+        _ztoml_add "$owner" "$key" array
         _ztoml_array "$node" || return 1
       else
-        _ztoml_add "$owner" "$key" table inline
+        _ztoml_add "$owner" "$key" inline
         _ztoml_inline "$node" || return 1
       fi
       ;;
     *)
       _ztoml_scalar || return 1
-      _ztoml_add "$owner" "$key" "$node_type" value
-      values[$node]=$token
+      _ztoml_add "$owner" "$key" "$node_type" "$token"
       ;;
   esac
 }
@@ -641,12 +682,9 @@ function _ztoml_datetime {
 
 function _ztoml_find {
   local part edge
-  (( ${#_ztoml_types} )) || return 1
+  (( ${#_ztoml_nodes} )) || return 1
   node=1
   for part in "$@"; do
-    if [[ ${_ztoml_types[$node]} == array && $part != [1-9][0-9]# ]]; then
-      return 1
-    fi
     edge=$node:$part
     node=${_ztoml_edges[$edge]:-0}
     (( node )) || return 1
@@ -656,29 +694,37 @@ function _ztoml_find {
 
 function ztoml_get {
   emulate -LR zsh
-  setopt extendedglob
   local -i node
   _ztoml_find "$@" || return 1
-  ZTOML_TYPE=${_ztoml_types[$node]}
-  REPLY=${_ztoml_values[$node]}
+  local entry=${_ztoml_nodes[$node]}
+  case $entry in
+    header|implicit|dotted|inline) ZTOML_TYPE=table REPLY='' ;;
+    array|array-tables) ZTOML_TYPE=array REPLY='' ;;
+    *) ZTOML_TYPE=${entry%%:*} REPLY=${entry#*:} ;;
+  esac
 }
 
 function ztoml_keys {
   emulate -LR zsh
-  setopt extendedglob
   local -i node id index=0
   local -a keys
   _ztoml_find "$@" || return 1
-  local kind=${_ztoml_types[$node]}
-  [[ $kind == array || $kind == table ]] || return 1
-  id=${_ztoml_first_child[$node]:-0}
-  while (( id )); do
-    if [[ $kind == array ]]; then
-      keys+=("$(( ++index ))")
-    else
-      keys+=("${_ztoml_names[$id]}")
-    fi
-    id=${_ztoml_next_sibling[$id]:-0}
-  done
-  reply=("${keys[@]}")
+  id=${_ztoml_last_child[$node]:-0}
+  case ${_ztoml_nodes[$node]} in
+    array|array-tables)
+      while (( id )); do
+        keys+=("$(( ++index ))")
+        id=${_ztoml_previous_sibling[$id]:-0}
+      done
+      reply=("${keys[@]}")
+      ;;
+    header|implicit|dotted|inline)
+      while (( id )); do
+        keys+=("${_ztoml_names[$id]}")
+        id=${_ztoml_previous_sibling[$id]:-0}
+      done
+      reply=("${(@Oa)keys}")
+      ;;
+    *) return 1 ;;
+  esac
 }

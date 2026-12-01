@@ -49,6 +49,7 @@ else
 fi
 expect_value string fixture-model model
 ztoml_get project_root_markers '1+1' && fail 'interpreted array index as arithmetic'
+ztoml_get project_root_markers 01 && fail 'accepted a noncanonical array index'
 
 ztoml_read 0 input <<'TOML' || fail "$ZTOML_ERROR"
 '$(false)[x]' = '\literal'
@@ -80,6 +81,21 @@ for n in {2042..2052}; do
     fail "$ZTOML_ERROR"
   expect_value string trusted projects repo.with.dots trust_level
 done
+
+# A multiline value can cross a batch and contain lines that look like TOML.
+prefix=${(l:16000::x:)''}
+suffix=${(l:1200::y:)''}
+local notes="$prefix"$'\n[projects."decoy"]\ntrust_level="untrusted"\n'"$suffix"$'\n'
+ztoml_parse $'notes = """\n'"$notes"$'"""\n[projects."real"]\ntrust_level="trusted"\n' ||
+  fail "$ZTOML_ERROR"
+expect_value string "$notes" notes
+expect_value string trusted projects real trust_level
+ztoml_get projects decoy && fail 'parsed a header inside a multiline string'
+
+# A batch with no newline must hand the long line to the byte scanner.
+ztoml_parse "#$prefix$suffix"$'\nmessage="a:b"\n' || fail "$ZTOML_ERROR"
+expect_value string 'a:b' message
+
 if ztoml_parse $'x="\xc0\x80"' invalid; then
   fail 'overlong UTF-8 accepted'
 else
