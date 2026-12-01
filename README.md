@@ -46,8 +46,8 @@ under `.work/`; `./psh` is the local executable. This development build does not
 install a system shell.
 
 For daily use, the separate [installation workflow](Packaging/README.md) builds
-an isolated `/usr/local/psh` distribution, bundles zdraw, zjson, zcurl, zmdown,
-zhtml2md, and zoup, and registers `/usr/local/bin/psh` in `/etc/shells` after
+an isolated `/usr/local/psh` distribution, bundles zdraw, zjson, ztoml, zcurl,
+zmdown, zhtml2md, and zoup, and registers `/usr/local/bin/psh` in `/etc/shells` after
 validation. The stable Zsh installation remains in place.
 
 For a shallow clone, fetch the baseline tag first:

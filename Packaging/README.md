@@ -1,6 +1,6 @@
 # Installing psh alongside Zsh
 
-This distribution installs psh and all six pinned customer packages together.
+The development branch installs psh and all seven pinned customer packages together.
 It retains `ZSH_VERSION=5.9.2`, `zsh/*` module identities, native package names,
 and the usual personal startup filenames. It does not replace the system Zsh,
 alter personal startup files, or change the account's login shell.
@@ -255,7 +255,7 @@ symlink named `zsh`. Hardcoded upstream child paths and configured module-file
 paths are routed to the installed executable/modules in a disposable harness.
 This preserves upstream diagnostic-name expectations; direct `psh` identity,
 option listings, startup and package loading are tested separately.
-All six project suites also use the installed shell, with a private `zsh`
+All seven project suites also use the installed shell, with a private `zsh`
 executable shim for tests that hardcode that name.
 The shim selects the installed candidate; it is never installed globally.
 Native project builds use disposable clones of the configured psh source tree.
@@ -317,6 +317,8 @@ autoload -Uz zjson zjson_quote zhtml2md zoup zdraw-ui
 zjson                         # source the complete JSON library
 zjson_quote 'hello'           # public zjson_* APIs can also load lazily
 print -r -- "$REPLY"
+autoload -Uz ztoml_parse ztoml_get
+ztoml_parse 'port = 8080' && ztoml_get port && print -r -- "$ZTOML_TYPE $REPLY"
 zhtml2md <<< '<p>Hello &amp; welcome</p>'
 zoup clean --stdout -- '<p>Hello<script>discard()</script></p>'
 zmdown --plain --text '**Hello**'
@@ -327,6 +329,7 @@ The original source entry points remain available when applications need them:
 
 ```zsh
 source "$(psh-config --script-dir)/zjson/zjson.zsh"
+source "$(psh-config --script-dir)/ztoml/ztoml.zsh"
 source "$(psh-config --script-dir)/zcurl/zcurl.zsh"
 ```
 
@@ -353,8 +356,10 @@ Read the private manual with `man -M "$(psh-config --mandir)" psh`.
 The source imports and full file hashes are recorded in
 [`Vendor/sources.json`](../Vendor/sources.json). The five ZaguanLabs modules
 (`zdraw`, `zjson`, `zmdown`, `zcurl`, and `zoup`) are pinned as Git submodules
-under `Vendor/` (configured in [`.gitmodules`](../.gitmodules)); `zhtml2md`
-remains a pinned snapshot under `Vendor/zhtml2md`. Source archives created by
+under `Vendor/` (configured in [`.gitmodules`](../.gitmodules)).
+`zhtml2md` and `ztoml` are pinned source snapshots. ztoml uses SHA-256 Git
+object IDs, so its manifest entry records the full upstream commit alongside
+the individual file hashes. Source archives created by
 `Packaging/source-release.py` inline the pinned submodule trees so extracted
 tarballs still build and test without Git. Native rendering and network code
 still link the system ncurses/libcurl libraries normally.

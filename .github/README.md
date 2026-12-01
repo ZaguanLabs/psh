@@ -30,7 +30,8 @@ python3 Perf/build.py --which candidate --profile release
 This core trial builds and runs in the extracted directory. It does not install
 a system shell, change your login shell or edit your startup files. Core builds
 retain debugger symbols; the full packaging workflow splits them into a separate
-file. The six bundled projects are installed through that full workflow.
+file. Building the development branch with the full packaging workflow also
+installs ztoml for reading TOML settings.
 
 The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
@@ -65,12 +66,13 @@ multibyte traversal, pattern matching, substitutions, arithmetic conversion,
 option emulation and local-parameter cleanup. Eligible paths avoid repeated
 work; uncertain cases retain the original implementation.
 
-The package also includes:
+The development branch bundles these companion projects:
 
 | Project | Purpose |
 | --- | --- |
 | **zdraw** | Terminal drawing, Unicode measurement, input and UI companions |
 | **zjson** | Pure Zsh JSON parsing and encoding |
+| **ztoml** | TOML 1.0 parsing and typed queries in Zsh |
 | **zcurl** | Native HTTP/HTTPS and WebSocket operations through libcurl |
 | **zmdown** | Native Markdown rendering for terminals |
 | **zhtml2md** | Pure Zsh HTML-to-Markdown conversion |

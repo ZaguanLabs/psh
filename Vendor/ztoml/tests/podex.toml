@@ -1,0 +1,28 @@
+model = "fixture-model"
+model_reasoning_effort = "high"
+model_auto_compact_token_limit = 32_768
+project_root_markers = [".git", "workspace.toml"]
+
+[projects."/work/repo.with.dots"]
+trust_level = "trusted"
+
+[projects."/work/[draft]*"]
+trust_level = "untrusted"
+
+[[skills.config]]
+path = "./skills/review"
+enabled = false
+
+[[skills.config]]
+name = "search"
+enabled = true
+
+[tui.presets."1"]
+input = """
+Review the changes.\
+    Include caf\u00e9."""
+label = 'Review #1'
+
+[mcp_servers."example.tool"]
+args = ["--mode", "read only"]
+tools.lookup = { approval_mode = "approve" }

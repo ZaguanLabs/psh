@@ -173,7 +173,7 @@ def main():
         curl_source, logs / "zcurl-build.log")
     copy(curl_source / "build/zcurl.so", modules / "zcurl.so")
     runtime = {"zjson": ["zjson.zsh", "lib"], "zhtml2md": ["zhtml2md.zsh", "lib", "data"],
-               "zoup": ["functions", "bin"],
+               "zoup": ["functions", "bin"], "ztoml": ["ztoml.zsh"],
                "zdraw": ["lib", "VERSION", "examples/components"],
                "zcurl": ["zcurl.zsh", "completions"], "zmdown": []}
     for name, parts in runtime.items():
@@ -215,6 +215,9 @@ def main():
         public.update(re.findall(r"(?m)^(zjson_[A-Za-z0-9_]+)\(\)\s*\{", file.read_text()))
     for name in sorted(public):
         loader(name, "zjson/zjson.zsh", True)
+    loader("ztoml", "ztoml/ztoml.zsh")
+    for name in ("ztoml_load", "ztoml_parse", "ztoml_read", "ztoml_get", "ztoml_keys"):
+        loader(name, "ztoml/ztoml.zsh", True)
     loader("zhtml2md", "zhtml2md/zhtml2md.zsh", True)
     draw_functions = set()
     for file in (ROOT / "Vendor/zdraw/lib").rglob("*.zsh"):

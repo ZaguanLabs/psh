@@ -49,7 +49,7 @@ def stage_native_project(name, entry, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT / ".work/package/latest.json")
-    parser.add_argument("--suite", action="append", choices=["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup"])
+    parser.add_argument("--suite", action="append", choices=["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"])
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     b = json.loads(args.build.read_text())
@@ -68,7 +68,7 @@ def main():
     # An interactive parent can export its own system Zsh function path.
     # Let this candidate initialize fpath from its compiled private defaults.
     env.pop("FPATH", None)
-    selected = args.suite or ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup"]
+    selected = args.suite or ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
     native_roots = {}
     tested_modules = {}
     native_outputs = {
@@ -93,6 +93,8 @@ def main():
                   for locale in ["C", "C.UTF-8"]],
         "zhtml2md": [(ROOT / "Vendor/zhtml2md", [str(shell), "-df", "tests/run.zsh"], {})],
         "zoup": [(ROOT / "Vendor/zoup", [str(shell), "-df", "scripts/test.zsh"], {})],
+        "ztoml": [(ROOT / "Vendor/ztoml", [str(shell), "-df", "tests/smoke.zsh"], {"LC_ALL": locale})
+                  for locale in ["C", "C.UTF-8"]],
     }
 
     def run(name):

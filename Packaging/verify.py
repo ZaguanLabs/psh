@@ -19,7 +19,7 @@ from install import manifest
 from elf import allocated_sections, dynamic_exports
 
 ROOT = Path(__file__).resolve().parent.parent
-SUITES = ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup"]
+SUITES = ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
 
 
 def sha(path):
@@ -252,6 +252,15 @@ zjson_get '{"app":"psh"}' /app; [[ $REPLY == psh ]]
 autoload -Uz zjson
 zjson
 zjson_validate '{"bundled":true}'
+autoload -Uz ztoml_parse
+ztoml_parse $'[app]\nports = [8080, 8081]'
+ztoml_get app ports 2
+[[ $ZTOML_TYPE == integer && $REPLY == 8081 ]]
+autoload -Uz ztoml
+ztoml
+ztoml_read 0 <<< 'enabled = true'
+ztoml_keys
+[[ ${#reply} == 1 && $reply[1] == enabled ]]
 [[ $(zhtml2md <<< '<p>&copy; psh</p>') == '© psh' ]]
 [[ $(zhtml2md <<< '<p>again</p>') == again ]]
 zoup clean -- '<p>hello<script>bad()</script></p>'; [[ $REPLY == '<p>hello</p>' ]]
@@ -310,7 +319,7 @@ done < /proc/$$/maps
             receipt.update(profile=b["settings"]["profile"],
                            debug_assertions=b["settings"]["debug_assertions"])
     (work / "validation.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"Verified {len(before)} protected entries unchanged; all seven suites passed")
+    print(f"Verified {len(before)} protected entries unchanged; all {len(reports)} suites passed")
     print(startup_result)
     print("Installed zdraw components: source loading and native change-gutter rendering passed")
     print(f"Oh My Zsh: {omz_result['sessions']} interactive sessions passed")
