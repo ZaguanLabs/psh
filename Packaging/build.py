@@ -86,7 +86,8 @@ def main():
                  "Packaging/startup.py", "Packaging/check-startup.py", "Packaging/check-ohmyzsh.py",
                  "Perf/check-convfloat-loaders.py", "Perf/convfloat-loader-library.c"]:
         fingerprints[name] = sha(ROOT / name)
-    for name in ["Src/psh_version.h", "Packaging/elf.py", "Packaging/version.py"]:
+    psh_sources = ["Src/psh_version.h", "Src/Modules/psh_json.c", "Src/Modules/psh_json.mdd"]
+    for name in [*psh_sources, "Packaging/elf.py", "Packaging/version.py"]:
         fingerprints[name] = sha(ROOT / name)
     for name in ["Packaging/compiler.py", "Packaging/train-compiler.py", "Perf/compiler-training.zsh",
                  "Perf/application-workload.zsh"]:
@@ -115,7 +116,8 @@ def main():
     logs.mkdir()
     for name in names:
         copy(ROOT / name, core / name)
-    copy(ROOT / "Src/psh_version.h", core / "Src/psh_version.h")
+    for name in psh_sources:
+        copy(ROOT / name, core / name)
     draw = ROOT / "Vendor/zdraw"
     for name in ("zdraw.c", "zdraw.mdd", "zdraw_keys.awk", "zdraw_grapheme.h",
                  "zdraw_grapheme_data.h", "zdraw_word_data.h", "zdraw_raster.h"):
@@ -185,6 +187,7 @@ def main():
                 shutil.copytree(src, dst)
             else:
                 copy(src, dst)
+    apply_vendor_patches(sources["zjson"], {"lib/document.zsh": scripts / "zjson/lib/document.zsh"})
     # Keep the zcurl source loader's documented relative module location.
     target = scripts / "zcurl/build/zcurl.so"
     target.parent.mkdir()

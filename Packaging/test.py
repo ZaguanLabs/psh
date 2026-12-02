@@ -80,6 +80,14 @@ def main():
         if name in selected:
             native_roots[name] = stage_native_project(name, sources[name], work)
             tested_modules[name] = native_roots[name] / native_outputs[name]
+    zjson_source = ROOT / "Vendor/zjson"
+    zjson_root = stage_native_project("zjson", sources["zjson"], work) if "zjson" in selected else zjson_source
+    zjson_installed = Path(b["prefix"]) / "share/psh" / b["zsh_version"] / "scripts/zjson"
+    zjson_tests = [
+        (zjson_root, ["tests/run.zsh"]),
+        (ROOT, [ROOT / "Packaging/test-zjson-index.zsh",
+                zjson_source / "zjson.zsh", zjson_installed / "zjson.zsh"]),
+    ]
     suites = {
         "core": [(core, ["python3", str(ROOT / "Packaging/core-test.py"),
                          "--build", str(args.build.resolve())], {})],
@@ -89,8 +97,9 @@ def main():
                     ["make", "test"], {})],
         "zcurl": [(native_roots.get("zcurl", ROOT / "Vendor/zcurl"),
                    ["make", "test", f"ZSH_SRC={core}"], {})],
-        "zjson": [(ROOT / "Vendor/zjson", [str(shell), "-df", "tests/run.zsh"], {"LC_ALL": locale})
-                  for locale in ["C", "C.UTF-8"]],
+        "zjson": [(cwd, [str(shell), "-df", *map(str, script)], {"LC_ALL": locale})
+                  for locale in ["C", "C.UTF-8"]
+                  for cwd, script in zjson_tests],
         "zhtml2md": [(ROOT / "Vendor/zhtml2md", [str(shell), "-df", "tests/run.zsh"], {})],
         "zoup": [(ROOT / "Vendor/zoup", [str(shell), "-df", "scripts/test.zsh"], {})],
         "ztoml": [(ROOT / "Vendor/ztoml", [str(shell), "-df", "tests/smoke.zsh"], {"LC_ALL": locale})

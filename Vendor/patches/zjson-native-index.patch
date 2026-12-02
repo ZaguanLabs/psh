@@ -1,0 +1,20 @@
+--- a/lib/document.zsh
++++ b/lib/document.zsh
+@@ -94,6 +94,17 @@
+   local -i _zjson_document_framed=0
+   {
+     if (( $# == 1 && ${#1} > 32768 )); then
++      local -i _zjson_native_root=0
++      if builtin zmodload -F psh/json b:_psh_zjson_index 2>/dev/null &&
++         builtin _psh_zjson_index -- "$1"; then
++        _zjson_reset_tokenizer
++        ZJSON_SOURCE=$1 ZJSON_LEN=${#1}
++        ZJSON_POS=$(( ZJSON_LEN + 1 )) ZJSON_TOKEN_START=$(( ZJSON_LEN + 1 ))
++        ZJSON_TOKEN_TYPE=eof
++        _zjson_document_source=$1
++        _zjson_document_root=$_zjson_native_root
++        return 0
++      fi
+       setopt extendedglob
+       _zjson_document_framed=1
+       local -i _zjson_window_size=32768 _zjson_window_base=0 _zjson_previous_end=0
