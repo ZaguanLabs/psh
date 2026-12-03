@@ -5,23 +5,23 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc6**, with six bundled companion projects.
+is **1.0.0-rc7**, with seven bundled companion projects.
 
-[Release notes](../Releases/1.0.0-rc6.md) ·
+[Release notes](../Releases/1.0.0-rc7.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Performance evidence](../Perf/README.md)
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc6.tar.xz` from
+Download the attached `psh-1.0.0-rc7.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc6.tar.xz
-cd psh-1.0.0-rc6
+tar -xf psh-1.0.0-rc7.tar.xz
+cd psh-1.0.0-rc7
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -30,13 +30,20 @@ python3 Perf/build.py --which candidate --profile release
 This core trial builds and runs in the extracted directory. It does not install
 a system shell, change your login shell or edit your startup files. Core builds
 retain debugger symbols; the full packaging workflow splits them into a separate
-file. Building the development branch with the full packaging workflow also
-installs ztoml for reading TOML settings.
+file. The full packaging workflow includes ztoml for reading TOML settings.
 
 The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc7
+
+The native zjson index reduced median indexing time for Podex's Codex
+catalog from 93.6 ms to 6.5 ms. Podex reached its composer in 98–104 ms
+p95 with its native reader enabled, compared with 114–118 ms for the
+Python fallback. rc7 also adds ztoml and updates zdraw, zjson, zcurl and
+zmdown. [rc7 release notes](../Releases/1.0.0-rc7.md)
 
 ## New in rc6
 
@@ -66,12 +73,12 @@ multibyte traversal, pattern matching, substitutions, arithmetic conversion,
 option emulation and local-parameter cleanup. Eligible paths avoid repeated
 work; uncertain cases retain the original implementation.
 
-The development branch bundles these companion projects:
+The package bundles these companion projects:
 
 | Project | Purpose |
 | --- | --- |
 | **zdraw** | Terminal drawing, Unicode measurement, input and UI companions |
-| **zjson** | Pure Zsh JSON parsing and encoding |
+| **zjson** | JSON parsing and encoding with native indexing for eligible large documents |
 | **ztoml** | TOML 1.0 parsing and typed queries in Zsh |
 | **zcurl** | Native HTTP/HTTPS and WebSocket operations through libcurl |
 | **zmdown** | Native Markdown rendering for terminals |
@@ -96,7 +103,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc6
+## Help test rc7
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,
