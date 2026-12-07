@@ -1293,6 +1293,54 @@ add_autoparam(const char *module, const char *pnam, int flags)
     int ne = noerrs;
 
     queue_signals();
+    if (!locallevel && isset(EXECOPT) && !isset(ALLEXPORT) &&
+	!isset(AUTONAMEDIRS) && !isset(WARNCREATEGLOBAL) &&
+	!isset(WARNNESTEDVAR) && paramtab == realparamtab &&
+	paramtab->getnode == psh_std_getparamnode &&
+	paramtab->hash == hasher && paramtab->cmpnodes == strcmp &&
+	pnam && (unsigned char)pnam[0] <= 0x7f &&
+	(typtab[(unsigned char)pnam[0]] & IIDENT) && !idigit(pnam[0])) {
+	const char *p = pnam + 1;
+	unsigned hv = (unsigned char)pnam[0];
+	while ((unsigned char)*p <= 0x7f && (typtab[(unsigned char)*p] & IIDENT)) {
+	    hv += (hv << 5) + (unsigned char)*p;
+	    p++;
+	}
+	if (*p == '\0') {
+	    size_t nlen = (size_t)(p - pnam);
+	    unsigned hsize = (unsigned)paramtab->hsize;
+	    unsigned bucket = ((hsize & (hsize - 1)) == 0)
+		? (hv & (hsize - 1)) : (hv % hsize);
+	    HashNode hp;
+
+	    for (hp = paramtab->nodes[bucket]; hp; hp = hp->next) {
+		if ((unsigned char)hp->nam[0] == (unsigned char)pnam[0] &&
+		    (nlen == 1 ||
+		     memcmp(hp->nam + 1, pnam + 1, nlen - 1) == 0) &&
+		    hp->nam[nlen] == '\0')
+		    break;
+	    }
+	    if (!hp) {
+		char *nam = (char *)zalloc(nlen + 1);
+		memcpy(nam, pnam, nlen + 1);
+		pm = (Param)zshcalloc(sizeof(struct param));
+		pm->node.flags = PM_SCALAR | PM_AUTOLOAD |
+		    ((flags & FEAT_AUTOALL) ? PM_AUTOALL : 0);
+		pm->u.str = ztrdup(module);
+		pm->gsu.s = &stdscalar_gsu;
+		if (paramtab->ct + 1 < paramtab->hsize * 2) {
+		    pm->node.nam = nam;
+		    pm->node.next = paramtab->nodes[bucket];
+		    paramtab->nodes[bucket] = &pm->node;
+		    paramtab->ct++;
+		} else {
+		    paramtab->addnode(paramtab, nam, pm);
+		}
+		unqueue_signals();
+		return 0;
+	    }
+	}
+    }
     if ((ret = checkaddparam(pnam, (flags & FEAT_IGNORE)))) {
 	unqueue_signals();
 	/*

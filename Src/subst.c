@@ -977,11 +977,11 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	    if (inbrace && (*sub == '(' || *sub == Inpar))
 		return try_simple_arr_revsearch(l, n, str, qt, idbeg, idlen,
 						hv, close_br, sub);
-	    if (!subst_parse_sub_idx(&sub, &idx1))
+	    if (!subst_parse_sub_expr(&sub, &idx1) || idx1 == 0)
 		return 0;
 	    if (*sub == ',') {
 		sub++;
-		if (!subst_parse_sub_idx(&sub, &idx2))
+		if (!subst_parse_sub_expr(&sub, &idx2) || idx2 == 0)
 		    return 0;
 		is_slice = 1;
 	    }
@@ -1122,6 +1122,307 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
     return 1;
 }
 
+static inline int
+psh_parse_arith_atom(const char **pp, const char *end, zlong *val_out)
+{
+    const char *p = *pp;
+
+    while (p < end && *p == ' ')
+	p++;
+    if (p >= end)
+	return 0;
+    if ((unsigned char)(*p - '0') <= 9U) {
+	zlong v = 0;
+	int digits = 0;
+	if (*p == '0' && p + 1 < end &&
+	    (((unsigned char)(p[1] - '0') <= 9U) || p[1] == 'x' ||
+	     p[1] == 'X' || p[1] == 'b' || p[1] == 'B' || p[1] == '#'))
+	    return 0;
+	while (p < end && (unsigned char)(*p - '0') <= 9U && digits < 9) {
+	    v = v * 10 + (*p - '0');
+	    p++;
+	    digits++;
+	}
+	if (p < end && ((unsigned char)(*p - '0') <= 9U || *p == '.' ||
+			*p == '#' || *p == '_' || *p == 'e' || *p == 'E'))
+	    return 0;
+	*val_out = v;
+	*pp = p;
+	return 1;
+    }
+    if ((unsigned char)*p <= 0x7f &&
+	(typtab[(unsigned char)*p] & IIDENT) && !idigit(*p)) {
+	const char *ib = p;
+	unsigned hv = 0;
+	Param pm;
+	do {
+	    hv += (hv << 5) + (unsigned char)*p;
+	    p++;
+	} while (p < end && (unsigned char)*p <= 0x7f &&
+		 (typtab[(unsigned char)*p] & IIDENT));
+	if (p < end && (*p == '[' || *p == '(' || *p == '='))
+	    return 0;
+	pm = subst_lookup_param(ib, (size_t)(p - ib), hv);
+	if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD)) ||
+	    PM_TYPE(pm->node.flags) != PM_INTEGER ||
+	    pm->gsu.i != &stdinteger_gsu ||
+	    pm->u.val > 1000000000LL || pm->u.val < -1000000000LL)
+	    return 0;
+	*val_out = pm->u.val;
+	*pp = p;
+	return 1;
+    }
+    return 0;
+}
+
+/* Fast evaluator for simple pure-integer $((a)), $((a+b)), $((a-b)), $((a*b))
+ * expressions on existing stdinteger_gsu PM_INTEGER parameters / literals. */
+static inline int
+psh_eval_simple_int_arith(const char *start, const char *end, zlong *res_out)
+{
+    const char *p = start;
+    zlong a = 0, b = 0;
+    char op;
+
+    if (!psh_parse_arith_atom(&p, end, &a))
+	return 0;
+    while (p < end && *p == ' ')
+	p++;
+    if (p == end) {
+	*res_out = a;
+	return 1;
+    }
+    op = *p;
+    if (op != '+' && op != '-' && op != Dash && op != '*')
+	return 0;
+    p++;
+    if (p >= end || *p == '=' || *p == '+' || *p == '-' || *p == Dash ||
+	*p == '*')
+	return 0;
+    if (!psh_parse_arith_atom(&p, end, &b))
+	return 0;
+    while (p < end && *p == ' ')
+	p++;
+    if (p != end)
+	return 0;
+    if (op == '+')
+	*res_out = a + b;
+    else if (op == '*')
+	*res_out = a * b;
+    else
+	*res_out = a - b;
+    return 1;
+}
+
+static inline char *
+psh_append_zlong(char *dst, zlong v)
+{
+    char tmp[32];
+    char *q = tmp + sizeof(tmp);
+    zulong uv;
+    int neg = 0;
+    if (v < 0) {
+	neg = 1;
+	uv = (zulong)(-(v + 1)) + 1;
+    } else {
+	uv = (zulong)v;
+    }
+    do {
+	*--q = (char)('0' + (uv % 10));
+	uv /= 10;
+    } while (uv);
+    if (neg)
+	*--q = '-';
+    {
+	size_t n = (size_t)((tmp + sizeof(tmp)) - q);
+	memcpy(dst, q, n);
+	return dst + n;
+    }
+}
+
+/* Single-pass double-quoted template interpolation for words containing
+ * multiple $var / $arr[expr] / $((expr)) expansions, eliminating quadratic
+ * per-substitution heap reallocations and redundant matheval()/convbase(). */
+PSH_NOINLINE int
+psh_try_fast_dquote_interp(LinkNode node, char *str3)
+{
+    char outbuf[512];
+    char *out = outbuf;
+    char *out_lim = outbuf + sizeof(outbuf) - 24;
+    char *p = str3 + 1;
+    int did_math = 0;
+
+    while (*p != Dnull) {
+	unsigned char c = (unsigned char)*p;
+	if (!c)
+	    return 0;
+	if (c == (unsigned char)Meta) {
+	    if (!p[1] || out + 2 >= out_lim)
+		return 0;
+	    *out++ = *p++;
+	    *out++ = *p++;
+	    continue;
+	}
+	if (c == (unsigned char)Qstring) {
+	    if (p[1] == Inparmath && p[2] == '(') {
+		char *q = p + 3;
+		zlong ival = 0;
+		while (*q && *q != Outparmath) {
+		    unsigned char qc = (unsigned char)*q;
+		    if (qc == (unsigned char)Inparmath ||
+			qc == (unsigned char)Meta ||
+			(qc >= (unsigned char)Pound &&
+			 qc <= (unsigned char)Marker &&
+			 qc != (unsigned char)Dash))
+			return 0;
+		    q++;
+		}
+		if (*q != Outparmath || q <= p + 3 || q[-1] != ')')
+		    return 0;
+		if (!psh_eval_simple_int_arith(p + 3, q - 1, &ival))
+		    return 0;
+		if (out >= out_lim)
+		    return 0;
+		out = psh_append_zlong(out, ival);
+		did_math = 1;
+		p = q + 1;
+		continue;
+	    }
+	    {
+		int inbrace = (p[1] == Inbrace);
+		char *s = p + (inbrace ? 2 : 1);
+		const char *idbeg;
+		unsigned hv = 0;
+		size_t idlen;
+		Param pm;
+		const char *val = NULL;
+		size_t vlen = 0;
+
+		if (!((unsigned char)*s <= 0x7f &&
+		      (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
+		    return 0;
+		idbeg = s;
+		do {
+		    hv += (hv << 5) + (unsigned char)*s;
+		    s++;
+		} while ((unsigned char)*s <= 0x7f &&
+			 (typtab[(unsigned char)*s] & IIDENT));
+		idlen = (size_t)(s - idbeg);
+
+		if (*s == '[' || *s == Inbrack) {
+		    char close_br = (*s == Inbrack) ? Outbrack : ']';
+		    char *sub = s + 1;
+		    zlong idx = 0;
+		    if (!subst_parse_sub_expr(&sub, &idx) || idx == 0 ||
+			*sub != close_br)
+			return 0;
+		    s = sub + 1;
+		    if (inbrace) {
+			if (*s != Outbrace)
+			    return 0;
+			s++;
+		    } else {
+			unsigned char next = (unsigned char)*s;
+			if (!(next == 0 ||
+			      (next <= 0x7f && next != '[' && next != ':') ||
+			      (next != (unsigned char)Inbrack &&
+			       itok((char)next))))
+			    return 0;
+		    }
+		    pm = subst_lookup_param(idbeg, idlen, hv);
+		    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
+						  PM_LEFT|PM_RIGHT_B|
+						  PM_RIGHT_Z|PM_LOWER|
+						  PM_UPPER)))
+			return 0;
+		    if (!psh_fast_param_elem(pm, idx, &val, &vlen))
+			return 0;
+		    if (vlen > (size_t)(out_lim - out))
+			return 0;
+		    if (vlen) {
+			memcpy(out, val, vlen);
+			out += vlen;
+		    }
+		    p = s;
+		    continue;
+		} else {
+		    if (inbrace) {
+			if (*s != Outbrace)
+			    return 0;
+			s++;
+		    } else {
+			unsigned char next = (unsigned char)*s;
+			if (!(next == 0 ||
+			      (next <= 0x7f && next != '[' && next != ':') ||
+			      (next != (unsigned char)Inbrack &&
+			       itok((char)next))))
+			    return 0;
+		    }
+		    pm = subst_lookup_param(idbeg, idlen, hv);
+		    if (!pm || (pm->node.flags & PM_UNSET)) {
+			if (unset(UNSET) ||
+			    (pm && (pm->node.flags & (PM_AUTOLOAD|PM_SPECIAL))))
+			    return 0;
+			p = s;
+			continue;
+		    }
+		    if (pm->node.flags & (PM_AUTOLOAD|PM_LEFT|PM_RIGHT_B|
+					  PM_RIGHT_Z|PM_LOWER|PM_UPPER))
+			return 0;
+		    if (PM_TYPE(pm->node.flags) == PM_SCALAR &&
+			pm->gsu.s == &stdscalar_gsu) {
+			val = pm->u.str ? pm->u.str : "";
+			vlen = strlen(val);
+			if (vlen > (size_t)(out_lim - out))
+			    return 0;
+			if (vlen) {
+			    memcpy(out, val, vlen);
+			    out += vlen;
+			}
+			p = s;
+			continue;
+		    }
+		    if (PM_TYPE(pm->node.flags) == PM_INTEGER &&
+			pm->gsu.i == &stdinteger_gsu &&
+			!pm->base && !pm->width) {
+			if (out >= out_lim)
+			    return 0;
+			out = psh_append_zlong(out, pm->u.val);
+			p = s;
+			continue;
+		    }
+		    return 0;
+		}
+	    }
+	}
+	if (c >= (unsigned char)Pound && c <= (unsigned char)Marker)
+	    return 0;
+	if (out >= out_lim)
+	    return 0;
+	*out++ = (char)c;
+	p++;
+    }
+    if (p[1] != '\0')
+	return 0;
+
+    if (did_math)
+	outputradix = outputunderscore = 0;
+
+    {
+	size_t outlen = (size_t)(out - outbuf);
+	char *res;
+	if (outlen == 0) {
+	    res = dupstring(nulstring);
+	} else {
+	    res = (char *)zhalloc(outlen + 1);
+	    memcpy(res, outbuf, outlen);
+	    res[outlen] = '\0';
+	}
+	setdata(node, (void *)res);
+    }
+    return 1;
+}
+
 /**/
 static LinkNode
 stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
@@ -1136,6 +1437,7 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
 
     if (!errflag && !asssub) {
 	char *p = str3, *first_subst = NULL;
+	int nsubst = 0;
 	for (;;) {
 	    while ((signed char)p[0] > 0 && (signed char)p[1] > 0 &&
 		   (signed char)p[2] > 0 && (signed char)p[3] > 0)
@@ -1145,6 +1447,13 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
 	    c = *p;
 	    if (!c) {
 		if (!first_subst)
+		    return node;
+		if (str3[0] == Dnull && *first_subst == Qstring &&
+		    (nsubst >= 2 || first_subst[1] == Inparmath) &&
+		    isset(EXECOPT) && PSH_PARAMTAB_STD() &&
+		    !isset(KSHARRAYS) && !isset(OCTALZEROES) &&
+		    !isset(GLOBSUBST) &&
+		    psh_try_fast_dquote_interp(node, str3))
 		    return node;
 		str = first_subst;
 		goto subst_loop;
@@ -1156,9 +1465,11 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
 		first_hi = first_subst ? first_subst : str3;
 		goto proc_subst;
 	    }
-	    if (!first_subst &&
-		(c == String || c == Qstring || c == Tick || c == Qtick))
-		first_subst = p;
+	    if (c == String || c == Qstring || c == Tick || c == Qtick) {
+		if (!first_subst)
+		    first_subst = p;
+		nsubst++;
+	    }
 	    p++;
 	}
     }
@@ -5190,9 +5501,27 @@ arithsubst(char *a, char **bptr, char *rest)
 {
     char *s = *bptr, *t;
     char buf[BDIGBUFSIZE], *b;
+    size_t slen, blen, rlen;
     mnumber v;
 
-    singsub(&a);
+    {
+	const char *p = a;
+	while ((signed char)*p > 0)
+	    p++;
+	if (!*p) {
+	    zlong ival = 0;
+	    if (PSH_PARAMTAB_STD() && !isset(OCTALZEROES) &&
+		psh_eval_simple_int_arith(a, p, &ival)) {
+		outputradix = outputunderscore = 0;
+		b = buf;
+		blen = (size_t)(psh_append_zlong(buf, ival) - buf);
+		buf[blen] = '\0';
+		goto format_done;
+	    }
+	} else {
+	    singsub(&a);
+	}
+    }
     v = matheval(a);
     if ((v.type & MN_FLOAT) && !outputradix)
 	b = convfloat_underscore(v.u.d, outputunderscore);
@@ -5201,14 +5530,20 @@ arithsubst(char *a, char **bptr, char *rest)
 	    v.u.l = (zlong) v.u.d;
 	b = convbase_underscore(buf, v.u.l, outputradix, outputunderscore);
     }
-    t = *bptr = (char *) hcalloc(strlen(*bptr) + strlen(b) +
-				 strlen(rest) + 1);
-    t--;
-    while ((*++t = *s++));
-    t--;
-    while ((*++t = *b++));
-    strcat(t, rest);
-    return t;
+    blen = strlen(b);
+
+format_done:
+    slen = *s ? strlen(s) : 0;
+    rlen = *rest ? strlen(rest) : 0;
+    t = *bptr = (char *) zhalloc(slen + blen + rlen + 1);
+    if (slen)
+	memcpy(t, s, slen);
+    if (blen)
+	memcpy(t + slen, b, blen);
+    if (rlen)
+	memcpy(t + slen + blen, rest, rlen);
+    t[slen + blen + rlen] = '\0';
+    return t + slen + blen;
 }
 
 /* This function implements colon modifiers.

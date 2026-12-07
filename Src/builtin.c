@@ -44,17 +44,17 @@ static struct builtin builtins[] =
     BIN_PREFIX("command", BINF_COMMAND),
     BIN_PREFIX("exec", BINF_EXEC),
     BIN_PREFIX("noglob", BINF_NOGLOB),
-    BUILTIN("[", BINF_HANDLES_OPTS, bin_test, 0, -1, BIN_BRACKET, NULL, NULL),
+    BUILTIN("[", BINF_HANDLES_OPTS | BINF_NO_STDOUT, bin_test, 0, -1, BIN_BRACKET, NULL, NULL),
     BUILTIN(".", BINF_PSPECIAL, bin_dot, 1, -1, 0, NULL, NULL),
-    BUILTIN(":", BINF_PSPECIAL, bin_true, 0, -1, 0, NULL, NULL),
+    BUILTIN(":", BINF_PSPECIAL | BINF_NO_STDOUT, bin_true, 0, -1, 0, NULL, NULL),
     BUILTIN("alias", BINF_MAGICEQUALS | BINF_PLUSOPTS, bin_alias, 0, -1, 0, "Lgmrs", NULL),
     BUILTIN("autoload", BINF_PLUSOPTS, bin_functions, 0, -1, 0, "dmktrRTUwWXz", "u"),
     BUILTIN("bg", 0, bin_fg, 0, -1, BIN_BG, NULL, NULL),
-    BUILTIN("break", BINF_PSPECIAL, bin_break, 0, 1, BIN_BREAK, NULL, NULL),
-    BUILTIN("bye", 0, bin_break, 0, 1, BIN_EXIT, NULL, NULL),
+    BUILTIN("break", BINF_PSPECIAL | BINF_NO_STDOUT, bin_break, 0, 1, BIN_BREAK, NULL, NULL),
+    BUILTIN("bye", BINF_NO_STDOUT, bin_break, 0, 1, BIN_EXIT, NULL, NULL),
     BUILTIN("cd", BINF_SKIPINVALID | BINF_SKIPDASH | BINF_DASHDASHVALID, bin_cd, 0, 2, BIN_CD, "qsPL", NULL),
     BUILTIN("chdir", BINF_SKIPINVALID | BINF_SKIPDASH | BINF_DASHDASHVALID, bin_cd, 0, 2, BIN_CD, "qsPL", NULL),
-    BUILTIN("continue", BINF_PSPECIAL, bin_break, 0, 1, BIN_CONTINUE, NULL, NULL),
+    BUILTIN("continue", BINF_PSPECIAL | BINF_NO_STDOUT, bin_break, 0, 1, BIN_CONTINUE, NULL, NULL),
     BUILTIN("declare", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, 0, "AE:%F:%HL:%R:%TUZ:%afghi:%klmp:%rtuxz", NULL),
     BUILTIN("dirs", 0, bin_dirs, 0, -1, 0, "clpv", NULL),
     BUILTIN("disable", 0, bin_enable, 0, -1, BIN_DISABLE, "afmprs", NULL),
@@ -63,9 +63,9 @@ static struct builtin builtins[] =
     BUILTIN("emulate", 0, bin_emulate, 0, -1, 0, "lLR", NULL),
     BUILTIN("enable", 0, bin_enable, 0, -1, BIN_ENABLE, "afmprs", NULL),
     BUILTIN("eval", BINF_PSPECIAL, bin_eval, 0, -1, BIN_EVAL, NULL, NULL),
-    BUILTIN("exit", BINF_PSPECIAL, bin_break, 0, 1, BIN_EXIT, NULL, NULL),
+    BUILTIN("exit", BINF_PSPECIAL | BINF_NO_STDOUT, bin_break, 0, 1, BIN_EXIT, NULL, NULL),
     BUILTIN("export", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, BIN_EXPORT, "E:%F:%HL:%R:%TUZ:%afhi:%lp:%rtu", "xg"),
-    BUILTIN("false", 0, bin_false, 0, -1, 0, NULL, NULL),
+    BUILTIN("false", BINF_NO_STDOUT, bin_false, 0, -1, 0, NULL, NULL),
     /*
      * We used to behave as if the argument to -e was optional.
      * But that's actually not useful, so it's more consistent to
@@ -87,9 +87,9 @@ static struct builtin builtins[] =
     BUILTIN("integer", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, 0, "HL:%R:%Z:%ghi:%lp:%rtux", "i"),
     BUILTIN("jobs", 0, bin_fg, 0, -1, BIN_JOBS, "dlpZrs", NULL),
     BUILTIN("kill", BINF_HANDLES_OPTS, bin_kill, 0, -1, 0, NULL, NULL),
-    BUILTIN("let", 0, bin_let, 1, -1, 0, NULL, NULL),
+    BUILTIN("let", BINF_NO_STDOUT, bin_let, 1, -1, 0, NULL, NULL),
     BUILTIN("local", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, 0, "AE:%F:%HL:%R:%TUZ:%ahi:%lp:%rtux", NULL),
-    BUILTIN("logout", 0, bin_break, 0, 1, BIN_LOGOUT, NULL, NULL),
+    BUILTIN("logout", BINF_NO_STDOUT, bin_break, 0, 1, BIN_LOGOUT, NULL, NULL),
 
 #if defined(ZSH_MEM) & defined(ZSH_MEM_DEBUG)
     BUILTIN("mem", 0, bin_mem, 0, 0, 0, "v", NULL),
@@ -109,24 +109,24 @@ static struct builtin builtins[] =
     BUILTIN("read", 0, bin_read, 0, -1, 0, "cd:ek:%lnpqrst:%zu:AE", NULL),
     BUILTIN("readonly", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, BIN_READONLY, "AE:%F:%HL:%R:%TUZ:%afghi:%lptux", "r"),
     BUILTIN("rehash", 0, bin_hash, 0, 0, 0, "df", "r"),
-    BUILTIN("return", BINF_PSPECIAL, bin_break, 0, 1, BIN_RETURN, NULL, NULL),
+    BUILTIN("return", BINF_PSPECIAL | BINF_NO_STDOUT, bin_break, 0, 1, BIN_RETURN, NULL, NULL),
     BUILTIN("set", BINF_PSPECIAL | BINF_HANDLES_OPTS, bin_set, 0, -1, 0, NULL, NULL),
     BUILTIN("setopt", 0, bin_setopt, 0, -1, BIN_SETOPT, NULL, NULL),
-    BUILTIN("shift", BINF_PSPECIAL, bin_shift, 0, -1, 0, "p", NULL),
+    BUILTIN("shift", BINF_PSPECIAL | BINF_NO_STDOUT, bin_shift, 0, -1, 0, "p", NULL),
     BUILTIN("source", BINF_PSPECIAL, bin_dot, 1, -1, 0, NULL, NULL),
     BUILTIN("suspend", 0, bin_suspend, 0, 0, 0, "f", NULL),
-    BUILTIN("test", BINF_HANDLES_OPTS, bin_test, 0, -1, BIN_TEST, NULL, NULL),
+    BUILTIN("test", BINF_HANDLES_OPTS | BINF_NO_STDOUT, bin_test, 0, -1, BIN_TEST, NULL, NULL),
     BUILTIN("ttyctl", 0, bin_ttyctl, 0, 0, 0, "fu", NULL),
     BUILTIN("times", BINF_PSPECIAL, bin_times, 0, 0, 0, NULL, NULL),
     BUILTIN("trap", BINF_PSPECIAL | BINF_HANDLES_OPTS, bin_trap, 0, -1, 0, NULL, NULL),
-    BUILTIN("true", 0, bin_true, 0, -1, 0, NULL, NULL),
+    BUILTIN("true", BINF_NO_STDOUT, bin_true, 0, -1, 0, NULL, NULL),
     BUILTIN("type", 0, bin_whence, 0, -1, 0, "ampfsSw", "v"),
     BUILTIN("typeset", BINF_PLUSOPTS | BINF_MAGICEQUALS | BINF_PSPECIAL | BINF_ASSIGN, (HandlerFunc)bin_typeset, 0, -1, 0, "AE:%F:%HL:%R:%TUZ:%afghi:%klp:%rtuxmz", NULL),
     BUILTIN("umask", 0, bin_umask, 0, 1, 0, "S", NULL),
     BUILTIN("unalias", 0, bin_unhash, 0, -1, BIN_UNALIAS, "ams", NULL),
     BUILTIN("unfunction", 0, bin_unhash, 1, -1, BIN_UNFUNCTION, "m", "f"),
     BUILTIN("unhash", 0, bin_unhash, 1, -1, BIN_UNHASH, "adfms", NULL),
-    BUILTIN("unset", BINF_PSPECIAL, bin_unset, 1, -1, BIN_UNSET, "fmv", NULL),
+    BUILTIN("unset", BINF_PSPECIAL | BINF_NO_STDOUT, bin_unset, 1, -1, BIN_UNSET, "fmv", NULL),
     BUILTIN("unsetopt", 0, bin_setopt, 0, -1, BIN_UNSETOPT, NULL, NULL),
     BUILTIN("wait", 0, bin_fg, 0, -1, BIN_WAIT, NULL, NULL),
     BUILTIN("whence", 0, bin_whence, 0, -1, 0, "acmpvfsSwx:", NULL),
@@ -144,6 +144,10 @@ static struct builtin builtins[] =
 
 /**/
 mod_export HashTable builtintab;
+
+/* Set by builtins like bin_typeset when they did not write to stdout. */
+/**/
+int psh_builtin_no_stdout;
 
 /**/
 void
@@ -2033,6 +2037,8 @@ typeset_single(char *cname, char *pname, Param pm, int func,
     int usepm, tc, keeplocal = 0, newspecial = NS_NONE, readonly, dont_set = 0;
     char *subscript;
 
+    psh_param_struct_gen++;
+
     /*
      * Do we use the existing pm?  Note that this isn't the end of the
      * story, because if we try and create a new pm at the same
@@ -2202,11 +2208,14 @@ typeset_single(char *cname, char *pname, Param pm, int func,
 	}
 	on &= ~PM_LOCAL;
 	if (!on && !roff && !ASG_VALUEP(asg)) {
-	    if (OPT_ISSET(ops,'p'))
+	    if (OPT_ISSET(ops,'p')) {
+		psh_builtin_no_stdout = 0;
 		paramtab->printnode(&pm->node, PRINT_TYPESET);
-	    else if (!OPT_ISSET(ops,'g') &&
-		     (unset(TYPESETSILENT) || OPT_ISSET(ops,'m')))
+	    } else if (!OPT_ISSET(ops,'g') &&
+		     (unset(TYPESETSILENT) || OPT_ISSET(ops,'m'))) {
+		psh_builtin_no_stdout = 0;
 		paramtab->printnode(&pm->node, PRINT_INCLUDEVALUE);
+	    }
 	    return pm;
 	}
 	if ((pm->node.flags & PM_RESTRICTED) && isset(RESTRICTED)) {
@@ -2720,6 +2729,9 @@ bin_typeset(char *name, char **argv, LinkList assigns, Options ops, int func)
 	unqueue_signals();
 	return 0;
     }
+
+    if (!OPT_ISSET(ops,'p') && !OPT_ISSET(ops,'m'))
+	psh_builtin_no_stdout = 1;
 
     if (!(OPT_ISSET(ops,'g') || OPT_ISSET(ops,'x') || OPT_ISSET(ops,'m')) ||
 	OPT_PLUS(ops,'g') || *name == 'l' ||
@@ -3567,6 +3579,7 @@ bin_functions(char *name, char **argv, Options ops, int func)
 				!(shf->node.flags & DISABLED)) {
 				shf->node.flags = (shf->node.flags |
 					      (on & ~PM_UNDEFINED)) & ~off;
+				psh_cmdtab_gen++;
 				if (check_autoload(shf, shf->node.nam,
 						   ops, func)) {
 				    returnval = 1;
@@ -3594,6 +3607,7 @@ bin_functions(char *name, char **argv, Options ops, int func)
 	    if (on|off) {
 		/* turn on/off the given flags */
 		shf->node.flags = (shf->node.flags | (on & ~PM_UNDEFINED)) & ~off;
+		psh_cmdtab_gen++;
 		if (check_autoload(shf, shf->node.nam, ops, func))
 		    returnval = 1;
 	    } else
@@ -3619,6 +3633,7 @@ bin_functions(char *name, char **argv, Options ops, int func)
 		    /* turn on/off the given flags */
 		    shf->node.flags =
 			(shf->node.flags | (on & ~PM_UNDEFINED)) & ~off;
+		    psh_cmdtab_gen++;
 		    if (shf->node.flags & PM_UNDEFINED) {
 			/* update path if not yet loaded */
 			if (base == *argv + 1)
@@ -4447,6 +4462,10 @@ mod_export LinkList bufstack;
  * deciding what state args is in.
  */
 
+/* Optional capture stream for no-fork pure-builtin command substitution. */
+/**/
+FILE *psh_print_capture_fout;
+
 /**/
 int
 bin_print(char *name, char **args, Options ops, int func)
@@ -4458,7 +4477,8 @@ bin_print(char *name, char **args, Options ops, int func)
     char **first, **argp, *curarg, *flagch = "'0+- #", save = '\0', nullstr = '\0';
     size_t rcount = 0, count = 0;
     size_t *cursplit = 0, *splits = 0;
-    FILE *fout = stdout;
+    FILE *default_fout = psh_print_capture_fout ? psh_print_capture_fout : stdout;
+    FILE *fout = default_fout;
 #ifdef HAVE_OPEN_MEMSTREAM
     size_t mcount;
 #define ASSIGN_MSTREAM(BUF,FOUT) \
@@ -4504,13 +4524,14 @@ bin_print(char *name, char **args, Options ops, int func)
 #endif
 
 #define IS_MSTREAM(FOUT) \
-    (FOUT != stdout && \
+    (FOUT != default_fout && \
      (OPT_ISSET(ops,'z') || OPT_ISSET(ops,'s') || OPT_ISSET(ops,'v')))
 
     /* Testing EBADF special-cases >&- redirections */
 #define CLOSE_CLEANLY(FOUT) \
     (IS_MSTREAM(FOUT) ? CLOSE_MSTREAM(FOUT) == 0 : \
-     ((FOUT == stdout) ? (fflush(FOUT) == 0 || errno == EBADF) : \
+     ((FOUT == default_fout) ? \
+      (psh_print_capture_fout ? 1 : (fflush(FOUT) == 0 || errno == EBADF)) : \
       (fclose(FOUT) == 0)))	/* implies error for -u on a closed fd */
 
     Histent ent;
@@ -5072,7 +5093,7 @@ bin_print(char *name, char **args, Options ops, int func)
 		    if (narg <= 0 || narg > argc) {
 		    	zwarnnam(name, "%d: argument specifier out of range",
 				 narg);
-			if (fout != stdout)
+			if (fout != default_fout)
 			    fclose(fout);
 #ifdef HAVE_OPEN_MEMSTREAM
 			if (buf)
@@ -5109,7 +5130,7 @@ bin_print(char *name, char **args, Options ops, int func)
 		    	    zwarnnam(name,
 				     "%d: argument specifier out of range",
 				     narg);
-			    if (fout != stdout)
+			    if (fout != default_fout)
 				fclose(fout);
 #ifdef HAVE_OPEN_MEMSTREAM
 			    if (buf)
@@ -5143,7 +5164,7 @@ bin_print(char *name, char **args, Options ops, int func)
 		    		zwarnnam(name,
 					 "%d: argument specifier out of range",
 					 narg);
-				if (fout != stdout)
+				if (fout != default_fout)
 				    fclose(fout);
 #ifdef HAVE_OPEN_MEMSTREAM
 				if (buf)
@@ -5302,7 +5323,7 @@ bin_print(char *name, char **args, Options ops, int func)
 		}
 		zwarnnam(name, "%s: invalid directive", start);
 		if (*c) c[1] = save;
-		if (fout != stdout)
+		if (fout != default_fout)
 		    fclose(fout);
 #ifdef HAVE_OPEN_MEMSTREAM
 		if (buf)
@@ -5535,6 +5556,7 @@ bin_shift(char *name, char **argv, Options ops, UNUSED(int func))
 	    } else {
 		if (survivors != pparams)
 		    memmove(pparams, survivors, bytes);
+		psh_pparams_mut_gen++;
 		pparams = zrealloc(pparams, bytes);
 	    }
 	}
@@ -6219,6 +6241,7 @@ bin_emulate(char *nam, char **argv, Options ops, UNUSED(int func))
     clearpatterndisables();
 
     saveemulation = emulation;
+    psh_opts_cow_materialize();
     emulation = new_emulation;
     memcpy(opts, new_opts, sizeof(opts));
     /* If "-c command" is given, evaluate command using specified

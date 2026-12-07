@@ -580,9 +580,22 @@ struct pat_cache_entry {
     } prog;
 };
 
-static struct pat_cache_entry pat_cache[PAT_CACHE_SETS][PAT_CACHE_WAYS];
+static struct pat_cache_entry (*pat_cache)[PAT_CACHE_WAYS];
 static unsigned char pat_cache_victim[PAT_CACHE_SETS];
 static const char zpc_disables_zero[ZPC_COUNT];
+
+#ifdef __GNUC__
+__attribute__((cold, noinline))
+#endif
+static int
+pat_cache_ensure(void)
+{
+    int saved_errno = errno;
+    pat_cache = (struct pat_cache_entry (*)[PAT_CACHE_WAYS])
+	calloc(PAT_CACHE_SETS, sizeof(*pat_cache));
+    errno = saved_errno;
+    return pat_cache != NULL;
+}
 
 /**/
 static Patprog
@@ -618,7 +631,7 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
 	    h = (h ^ ep[elen]) * 16777619U;
 	    elen++;
 	}
-	if (elen <= PAT_CACHE_MAX_EXP) {
+	if (elen <= PAT_CACHE_MAX_EXP && (pat_cache || pat_cache_ensure())) {
 	    unsigned short kf = (unsigned short)(patflags & ~(PAT_STATIC|PAT_ZDUP));
 	    unsigned char ob = (unsigned char)((isset(EXTENDEDGLOB) ? 1 : 0) |
 					       (isset(KSHGLOB)      ? 2 : 0) |
@@ -4513,6 +4526,8 @@ savepatterndisables(void)
     unsigned int disables, bit;
     char *disp;
 
+    if (memcmp(zpc_disables, zpc_disables_zero, ZPC_COUNT) == 0)
+	return 0;
     disables = 0;
     for (bit = 1, disp = zpc_disables;
 	 disp < zpc_disables + ZPC_COUNT;
@@ -4557,6 +4572,10 @@ restorepatterndisables(unsigned int disables)
 {
     char *disp;
     unsigned int bit;
+
+    if (!disables &&
+	memcmp(zpc_disables, zpc_disables_zero, ZPC_COUNT) == 0)
+	return;
 
     for (bit = 1, disp = zpc_disables;
 	 disp < zpc_disables + ZPC_COUNT;

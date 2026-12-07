@@ -28,4 +28,18 @@ psh_copy=("${psh_values[@]}")
 [[ $psh_copy[-1] == "value:5000:$psh_text" && $psh_map[4999] == 4999 ]] || exit 1
 for psh_i in {1..500}; do unset "psh_map[$psh_i]"; done
 (( ${#psh_map}==4500 )) || exit 1
-print -r -- "checked:$psh_sum:$psh_counter:${#psh_copy}:${#psh_map}"
+# Exercise scalar append, tail slicing, char indexing, array revsearch, (j::) join, and float formatting
+typeset psh_buf='' psh_ch='' psh_joined=''
+typeset -a psh_chars=(a b c d e f 界 x y z)
+for ((psh_i=1;psh_i<=2000;psh_i++)); do
+  psh_buf+='x'
+  [[ ${#psh_buf} -gt 6 && ${psh_buf[-6,-1]} == 'xxxxxx' ]] && psh_ch=${psh_buf[1]}
+done
+for ((psh_i=1;psh_i<=500;psh_i++)); do
+  (( psh_j = ${psh_chars[(i)[x-z]]} ))
+  psh_joined="${(j::)psh_chars[1,6]}"
+  [[ -n $psh_joined && $psh_joined == abcdef ]] || exit 1
+done
+typeset psh_fstr="$psh_float"
+[[ -n $psh_fstr && ${#psh_buf} -eq 2000 && $psh_j -eq 8 ]] || exit 1
+print -r -- "checked:$psh_sum:$psh_counter:${#psh_copy}:${#psh_map}:${#psh_buf}:$psh_j"

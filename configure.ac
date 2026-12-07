@@ -2724,6 +2724,15 @@ LDFLAGS="$LDFLAGS -rdynamic"
 AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[zsh_cv_rdynamic_available=yes
 EXTRA_LDFLAGS="${EXTRA_LDFLAGS=-rdynamic}"],[zsh_cvs_rdynamic_available=no])
 LDFLAGS="$old_LDFLAGS")
+AC_CACHE_CHECK([if we can use -Wl,--as-needed], psh_cv_as_needed_available,
+[old_LDFLAGS="$LDFLAGS"
+LDFLAGS="$LDFLAGS -Wl,--as-needed"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[psh_cv_as_needed_available=yes],[psh_cv_as_needed_available=no])
+LDFLAGS="$old_LDFLAGS"])
+if test "x$psh_cv_as_needed_available" = xyes; then
+  EXTRA_LDFLAGS="$EXTRA_LDFLAGS -Wl,--as-needed"
+  DLLDFLAGS="$DLLDFLAGS -Wl,--as-needed"
+fi
   AC_CACHE_CHECK(if your dlsym() needs a leading underscore,
    zsh_cv_func_dlsym_needs_underscore,
    [echo failed >conftestval && cat >conftest.c <<EOM

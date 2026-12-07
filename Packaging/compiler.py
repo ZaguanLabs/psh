@@ -15,8 +15,8 @@ def compiler_identity():
 
 
 def compiler_flags(optimization, profiles="@PROFILE_DIR@", generate=False):
-    base = "-O2 -g" + (" -flto" if "lto" in optimization else "")
-    link = "-g" + (" -flto" if "lto" in optimization else "")
+    base = "-O2 -g -ffunction-sections -fdata-sections" + (" -flto" if "lto" in optimization else "")
+    link = "-g -Wl,--gc-sections" + (" -flto" if "lto" in optimization else "")
     if optimization.startswith("pgo"):
         flag = shlex.quote(("-fprofile-generate=" if generate else "-fprofile-use=") + str(profiles))
         base += " " + flag

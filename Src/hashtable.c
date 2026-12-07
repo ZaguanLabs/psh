@@ -355,11 +355,22 @@ addhashnode(HashTable ht, char *nam, void *nodeptr)
 /* Add a node to a hash table, returning the old node on replacement. */
 
 /**/
+unsigned long psh_cmdtab_gen = 1;
+
+/**/
+unsigned long psh_param_struct_gen = 1;
+
+/**/
 HashNode
 addhashnode2(HashTable ht, char *nam, void *nodeptr)
 {
     unsigned hashval;
     HashNode hn, hp, hq;
+
+    if (ht == realparamtab)
+	psh_param_struct_gen++;
+    else if (ht == shfunctab || ht == builtintab)
+	psh_cmdtab_gen++;
 
     hn = (HashNode) nodeptr;
     hn->nam = nam;
@@ -568,6 +579,10 @@ removehashnode(HashTable ht, const char *nam)
     return NULL;
 
 gotit:
+    if (ht == realparamtab)
+	psh_param_struct_gen++;
+    else if (ht == shfunctab || ht == builtintab)
+	psh_cmdtab_gen++;
     ht->ct--;
     if(impl(ht)->scan) {
 	if(impl(ht)->scan->sorted) {
@@ -589,6 +604,7 @@ void
 disablehashnode(HashNode hn, UNUSED(int flags))
 {
     hn->flags |= DISABLED;
+    psh_cmdtab_gen++;
 }
 
 /* Enable a node in a hash table */
@@ -598,6 +614,7 @@ void
 enablehashnode(HashNode hn, UNUSED(int flags))
 {
     hn->flags &= ~DISABLED;
+    psh_cmdtab_gen++;
 }
 
 /* Compare two hash table entries by name */
@@ -910,6 +927,10 @@ resizehashtable(HashTable ht, int newsize)
 mod_export void
 emptyhashtable(HashTable ht)
 {
+    if (ht == realparamtab)
+	psh_param_struct_gen++;
+    else if (ht == shfunctab || ht == builtintab)
+	psh_cmdtab_gen++;
     resizehashtable(ht, ht->hsize);
 }
 
@@ -1247,6 +1268,7 @@ static void
 disableshfuncnode(HashNode hn, UNUSED(int flags))
 {
     hn->flags |= DISABLED;
+    psh_cmdtab_gen++;
     if (!strncmp(hn->nam, "TRAP", 4)) {
 	int sigidx = getsigidx(hn->nam + 4);
 	if (sigidx != -1) {
@@ -1267,6 +1289,7 @@ enableshfuncnode(HashNode hn, UNUSED(int flags))
     Shfunc shf = (Shfunc) hn;
 
     shf->node.flags &= ~DISABLED;
+    psh_cmdtab_gen++;
     if (!strncmp(shf->node.nam, "TRAP", 4)) {
 	int sigidx = getsigidx(shf->node.nam + 4);
 	if (sigidx != -1) {

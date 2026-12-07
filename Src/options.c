@@ -558,6 +558,9 @@ installemulation(int new_emulation, char *new_opts)
     int fully = !!(new_emulation & EMULATE_FULLY);
     int mode_idx = -1;
 
+    if (new_opts == opts)
+	psh_opts_cow_materialize();
+
     if (optiontab == orig_optiontab && !optiontab->scantab &&
 	optiontab->nodes == orig_optiontab_nodes &&
 	optiontab->ct == orig_optiontab_ct) {
@@ -957,12 +960,16 @@ dosetopt(int optno, int value, int force, char *new_opts)
     } else if ((optno == EMACSMODE || optno == VIMODE) && value) {
 	if (sticky && sticky->emulation)
 	    return -1;
+	if (new_opts == opts)
+	    psh_opts_cow_materialize();
 	zleentry(ZLE_CMD_SET_KEYMAP, optno);
 	new_opts[(optno == EMACSMODE) ? VIMODE : EMACSMODE] = 0;
     } else if (optno == SUNKEYBOARDHACK) {
 	/* for backward compatibility */
 	keyboardhackchar = (value ? '`' : '\0');
     }
+    if (new_opts == opts)
+	psh_opts_cow_materialize();
     new_opts[optno] = value;
     if (optno == BANGHIST || optno == SHINSTDIN)
 	inittyptab();

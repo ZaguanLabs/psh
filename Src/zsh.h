@@ -1476,6 +1476,8 @@ struct builtin {
  * assignment structures.
  */
 #define BINF_ASSIGN		(1<<19)
+/* Builtin never writes to stdout (internal skip for post-builtin fflush). */
+#define BINF_NO_STDOUT		(1<<20)
 
 /**
  * Parameters passed to execcmd().

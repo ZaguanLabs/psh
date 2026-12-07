@@ -621,15 +621,57 @@ execcase(Estate state, int do_exec)
 {
     Wordcode end, next;
     wordcode code = state->pc[-1];
-    char *word, *pat;
+    char *word = NULL, *pat;
+    const char *word_ro = NULL;
+    size_t word_len = 0;
+    char wnum[32], wshort[4], pshort[4];
     int npat, save, nalts, ialt, patok, anypatok;
     Patprog *spprog, pprog;
 
     end = state->pc + WC_CASE_SKIP(code);
 
-    word = ecgetstr(state, EC_DUP, NULL);
-    singsub(&word);
-    untokenize(word);
+    if (!isset(XTRACE)) {
+	wordcode wwc = *state->pc;
+	if (!(wwc & 1)) {
+	    if (wwc == 6) {
+		word_ro = "";
+		word_len = 0;
+	    } else if (wwc & 2) {
+		wshort[0] = (char)((wwc >> 3) & 0xff);
+		wshort[1] = (char)((wwc >> 11) & 0xff);
+		wshort[2] = (char)((wwc >> 19) & 0xff);
+		wshort[3] = '\0';
+		word_ro = wshort;
+		word_len = strlen(wshort);
+	    } else {
+		word_ro = state->prog->strs + (wwc >> 2);
+		word_len = strlen(word_ro);
+	    }
+	    state->pc++;
+	} else {
+	    const char *raw_w;
+	    if (wwc == 7) {
+		raw_w = "";
+	    } else if (wwc & 2) {
+		wshort[0] = (char)((wwc >> 3) & 0xff);
+		wshort[1] = (char)((wwc >> 11) & 0xff);
+		wshort[2] = (char)((wwc >> 19) & 0xff);
+		wshort[3] = '\0';
+		raw_w = wshort;
+	    } else {
+		raw_w = state->prog->strs + (wwc >> 2);
+	    }
+	    if (psh_peek_word_value(raw_w, NULL, &word_ro, &word_len, wnum))
+		state->pc++;
+	}
+    }
+    if (!word_ro) {
+	word = ecgetstr(state, EC_DUP, NULL);
+	singsub(&word);
+	untokenize(word);
+	word_ro = word;
+	word_len = strlen(word);
+    }
     anypatok = 0;
 
     cmdpush(CS_CASE);
@@ -649,6 +691,33 @@ execcase(Estate state, int do_exec)
 	}
 
 	while (!patok && nalts) {
+	    if (!isset(XTRACE) && isset(CASEMATCH) && !(state->pc[0] & 1)) {
+		wordcode pwc = state->pc[0];
+		const char *lit;
+		if (pwc == 6) {
+		    lit = "";
+		} else if (pwc & 2) {
+		    pshort[0] = (char)((pwc >> 3) & 0xff);
+		    pshort[1] = (char)((pwc >> 11) & 0xff);
+		    pshort[2] = (char)((pwc >> 19) & 0xff);
+		    pshort[3] = '\0';
+		    lit = pshort;
+		} else {
+		    lit = state->prog->strs + (pwc >> 2);
+		}
+		if (word_len == 0) {
+		    if (*lit == '\0')
+			patok = anypatok = 1;
+		} else if (*lit == *word_ro &&
+			   strncmp(lit, word_ro, word_len) == 0 &&
+			   lit[word_len] == '\0') {
+		    patok = anypatok = 1;
+		}
+		state->pc += 2;
+		nalts--;
+		continue;
+	    }
+
 	    npat = state->pc[1];
 	    spprog = state->prog->pats + npat;
 	    pprog = NULL;
@@ -688,8 +757,14 @@ execcase(Estate state, int do_exec)
 		else if (save)
 		    *spprog = pprog;
 	    }
-	    if (pprog && pattry(pprog, word))
-		patok = anypatok = 1;
+	    if (pprog) {
+		if (!word) {
+		    word = dupstrpfx(word_ro, word_len);
+		    word_ro = word;
+		}
+		if (pattry(pprog, word))
+		    patok = anypatok = 1;
+	    }
 	    state->pc += 2;
 	    nalts--;
 
@@ -701,6 +776,10 @@ execcase(Estate state, int do_exec)
 	    fflush(xtrerr);
 	}
 	if (patok) {
+	    if (!word && WC_CASE_TYPE(code) == WC_CASE_TESTAND) {
+		word = dupstrpfx(word_ro, word_len);
+		word_ro = word;
+	    }
 	    execlist(state, 1, ((WC_CASE_TYPE(code) == WC_CASE_OR) &&
 				do_exec));
 	    while (!retflag && wc_code(code) == WC_CASE &&

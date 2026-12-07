@@ -625,7 +625,8 @@ struct savetrap {
     void *list;
 };
 
-static LinkList savetraps;
+/**/
+LinkList savetraps;
 static int dontsavetrap;
 
 /*

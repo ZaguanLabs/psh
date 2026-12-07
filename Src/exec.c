@@ -44,7 +44,10 @@ enum {
 /* Structure in which to save values around shell function call */
 
 struct funcsave {
-    char opts[OPT_SIZE];
+    char *saved_opts;
+    struct funcsave *prev_cow;
+    char saved_xtrace, saved_printexitvalue, saved_localoptions,
+	 saved_localloops, saved_warnnestedvar;
     char *argv0;
     int zoptind, lastval, optcind, numpipestats;
     int *pipestats;
@@ -54,6 +57,54 @@ struct funcsave {
     struct funcstack fstack;
 };
 typedef struct funcsave *Funcsave;
+
+/* Copy-on-write opts[] snapshot chain for active doshfunc() frames. */
+static struct funcsave *psh_opts_cow_head;
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((cold, noinline)) void
+#else
+static void
+#endif
+psh_opts_cow_flush(void)
+{
+    struct funcsave *fs;
+
+    queue_signals();
+    fs = psh_opts_cow_head;
+    psh_opts_cow_head = NULL;
+    while (fs) {
+	struct funcsave *prev = fs->prev_cow;
+	fs->prev_cow = NULL;
+	if (!fs->saved_opts) {
+	    fs->saved_opts = (char *)zalloc(OPT_SIZE);
+	    memcpy(fs->saved_opts, opts, OPT_SIZE);
+	}
+	fs = prev;
+    }
+    unqueue_signals();
+}
+
+/**/
+void
+psh_opts_cow_materialize(void)
+{
+    if (psh_opts_cow_head)
+	psh_opts_cow_flush();
+}
+
+/* Pool of reusable 9-slot heap-allocated pparams vectors for 0..8-arg calls. */
+#define PSH_PPARAMS_POOL_SLOTS 16
+#define PSH_PPARAMS_POOL_MAXARGS 8
+static char **psh_pparams_pool[PSH_PPARAMS_POOL_SLOTS];
+static int psh_pparams_pool_count;
+
+/**/
+unsigned long psh_pparams_mut_gen;
+
+/* Currently borrowed (funcheap-owned) argzero pointer, if any. */
+/**/
+char *psh_borrowed_argzero;
 
 /*
  * used to suppress ERREXIT and trapping of SIGZERR, SIGEXIT.
@@ -1211,6 +1262,7 @@ entersubsh(int flags, struct entersubsh_ret *retp)
 	for (sig = 1; sig <= SIGCOUNT; sig++)
 	    if (sigtrapped[sig] && sigtrapped[sig] != ZSIG_IGNORED)
 		signal_unblock(signal_mask(sig));
+    psh_opts_cow_materialize();
     if (!job_control_ok)
 	opts[MONITOR] = 0;
     opts[USEZLE] = 0;
@@ -1254,6 +1306,7 @@ execode(Eprog p, int dont_change_job, int exiting, char *context)
 {
     struct estate s;
     static int zsh_eval_context_len;
+    static int zsh_eval_context_depth;
     int alen;
 
     if (!zsh_eval_context_len) {
@@ -1262,7 +1315,7 @@ execode(Eprog p, int dont_change_job, int exiting, char *context)
 	zsh_eval_context = (char **)zalloc(zsh_eval_context_len *
 					   sizeof(*zsh_eval_context));
     } else {
-	alen = arrlen(zsh_eval_context);
+	alen = zsh_eval_context_depth;
 	if (zsh_eval_context_len == alen + 1) {
 	    zsh_eval_context_len *= 2;
 	    zsh_eval_context = zrealloc(zsh_eval_context,
@@ -1272,6 +1325,7 @@ execode(Eprog p, int dont_change_job, int exiting, char *context)
     }
     zsh_eval_context[alen] = context;
     zsh_eval_context[alen+1] = NULL;
+    zsh_eval_context_depth = alen + 1;
 
     s.prog = p;
     s.pc = p->prog;
@@ -1287,6 +1341,7 @@ execode(Eprog p, int dont_change_job, int exiting, char *context)
      * call, but that's OK since we're using the global value.
      */
     zsh_eval_context[alen] = NULL;
+    zsh_eval_context_depth = alen;
 }
 
 /* Execute a simplified command. This is used to execute things that
@@ -1680,6 +1735,571 @@ sublist_done:
  * pass 2 down to execcmd().                                          *
  */
 
+static int esprefork, esglob = 1;
+
+/* Direct-mapped wordcode command inline cache for execpline() fast path.
+ * Allocated lazily so static .bss stays unchanged.  Invalidated via
+ * psh_eprog_gen (Eprog frees) and psh_cmdtab_gen (shfunctab/builtintab
+ * mutations). */
+#define PSH_CMD_IC_SIZE       512
+#define PSH_CMD_IC_MASK       (PSH_CMD_IC_SIZE - 1)
+#define PSH_CMD_IC_SHFUNC     (1u << 0)
+#define PSH_CMD_IC_BUILTIN    (1u << 1)
+#define PSH_CMD_IC_NO_TOKENS  (1u << 2)
+#define PSH_CMD_IC_FAST_RET   (1u << 3)
+#define PSH_CMD_IC_FAST_BRK   (1u << 4)
+#define PSH_CMD_IC_FAST_CONT  (1u << 5)
+#define PSH_CMD_IC_FAST_TRUE  (1u << 6)
+#define PSH_CMD_IC_FAST_FALSE (1u << 7)
+
+struct psh_cmd_ic {
+    Wordcode pc;
+    unsigned long eprog_gen;
+    unsigned long cmdtab_gen;
+    HashNode hn;
+    int fast_val;
+    unsigned char flags;
+    unsigned char local_mode; /* 1=scalar, 2=int, 3=array, 4=hash */
+};
+
+static struct psh_cmd_ic *psh_cmd_ic;
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((cold, noinline)) struct psh_cmd_ic *
+#else
+static struct psh_cmd_ic *
+#endif
+psh_cmd_ic_alloc(void)
+{
+    int saved_errno = errno;
+    struct psh_cmd_ic *p;
+
+    queue_signals();
+    p = psh_cmd_ic;
+    if (!p) {
+	p = (struct psh_cmd_ic *)calloc(PSH_CMD_IC_SIZE, sizeof(*p));
+	psh_cmd_ic = p;
+    }
+    unqueue_signals();
+    errno = saved_errno;
+    return p;
+}
+
+static inline int
+psh_parse_nonneg_int(const char *s, int *out)
+{
+    unsigned int v = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    int len = 0;
+
+    if (!p || !*p)
+	return 0;
+    while (*p) {
+	if (*p < '0' || *p > '9' || len >= 9)
+	    return 0;
+	v = v * 10u + (unsigned int)(*p - '0');
+	p++;
+	len++;
+    }
+    *out = (int)v;
+    return 1;
+}
+
+static inline char *
+psh_decode_wc_str(char *strs, wordcode c, char shortbuf[4])
+{
+    if (c == 6 || c == 7)
+	return "";
+    if (c & 2) {
+	shortbuf[0] = (char)((c >> 3) & 0xff);
+	shortbuf[1] = (char)((c >> 11) & 0xff);
+	shortbuf[2] = (char)((c >> 19) & 0xff);
+	shortbuf[3] = '\0';
+	return shortbuf;
+    }
+    return strs + (c >> 2);
+}
+
+static inline int
+psh_parse_zlong_literal(const char *s, zlong *out)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    int neg = 0, len = 0;
+    zlong v = 0;
+
+    if (!p || !*p)
+	return 0;
+    if (*p == '-') {
+	neg = 1;
+	p++;
+    } else if (*p == '+') {
+	p++;
+    }
+    if (!*p)
+	return 0;
+    if (*p == '0' && p[1] != '\0')
+	return 0;
+    while (*p) {
+	if (*p < '0' || *p > '9' || len >= 18)
+	    return 0;
+	v = v * 10 + (zlong)(*p - '0');
+	p++;
+	len++;
+    }
+    *out = neg ? -v : v;
+    return 1;
+}
+
+static int
+psh_is_plain_ascii_ident(const char *s)
+{
+    unsigned char c;
+
+    if (!s || !(c = (unsigned char)*s))
+	return 0;
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'))
+	return 0;
+    while ((c = (unsigned char)*++s)) {
+	if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+	      (c >= '0' && c <= '9') || c == '_'))
+	    return 0;
+    }
+    return 1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((cold, noinline)) unsigned char
+#else
+static unsigned char
+#endif
+psh_classify_fast_local(Eprog prog, Wordcode cmdpc, int argc,
+			int postassigns, Wordcode assignspc, const char *cmd0)
+{
+    unsigned char mode = 0;
+    char sbuf[4], shortnames[8][4];
+    const char *names[8];
+    char *strs = prog->strs;
+    Wordcode pc = assignspc;
+    int i, j;
+
+    if (postassigns < 1 || postassigns > 8 ||
+	cmd0[0] != 'l' || strcmp(cmd0, "local") != 0)
+	return 0;
+    if (argc == 1) {
+	mode = 1;
+    } else if (argc == 2) {
+	const char *a1 = psh_decode_wc_str(strs, cmdpc[2], sbuf);
+	if (a1[0] == '-' && a1[2] == '\0') {
+	    if (a1[1] == 'i')
+		mode = 2;
+	    else if (a1[1] == 'a')
+		mode = 3;
+	    else if (a1[1] == 'A')
+		mode = 4;
+	}
+    }
+    if (!mode)
+	return 0;
+
+    for (i = 0; i < postassigns; i++) {
+	wordcode ac = *pc++;
+	wordcode nwc = *pc++;
+	const char *nam;
+	if (wc_code(ac) != WC_ASSIGN || (nwc & 1))
+	    return 0;
+	nam = psh_decode_wc_str(strs, nwc, shortnames[i]);
+	if (!psh_is_plain_ascii_ident(nam))
+	    return 0;
+	for (j = 0; j < i; j++) {
+	    if (strcmp(names[j], nam) == 0)
+		return 0;
+	}
+	names[i] = nam;
+	if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR) {
+	    if (mode >= 3 && WC_ASSIGN_TYPE2(ac) != WC_ASSIGN_INC)
+		return 0;
+	    pc++;
+	} else {
+	    int n = WC_ASSIGN_NUM(ac);
+	    if (mode == 1 || mode == 2)
+		return 0;
+	    if (mode == 4 && n != 0)
+		return 0;
+	    pc += n;
+	}
+    }
+    return mode;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) int
+#else
+static int
+#endif
+psh_exec_fast_local(Estate state, int argc, int postassigns,
+		    Wordcode assignspc, unsigned char local_mode)
+{
+    static const int target_types[5] = {
+	0, PM_SCALAR, PM_INTEGER, PM_ARRAY, PM_HASHED
+    };
+    int target_type = target_types[local_mode];
+    char *strs = state->prog->strs;
+    char shortnames[8][4], valshort[8][4];
+    const char *names[8];
+    Param oldpms[8];
+    int modes[8], has_vals[8], intbases[8], kv_flags[8];
+    const char *strvals[8];
+    size_t strlens[8];
+    char numbufs[8][32];
+    zlong intvals[8];
+    char **arrvals[8];
+    Wordcode pc = assignspc, endpc;
+    int i, any_rhs_tok = 0, any_mode2 = 0;
+
+    /* Pass 1: validate every variable can take the fast path before any
+     * RHS evaluation (so fallback never double-runs side effects). */
+    for (i = 0; i < postassigns; i++) {
+	wordcode ac = *pc++;
+	wordcode nwc = *pc++;
+	int hv = !(WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR &&
+		   WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC);
+	names[i] = psh_decode_wc_str(strs, nwc, shortnames[i]);
+	has_vals[i] = hv;
+	modes[i] = psh_fast_local_check(names[i], target_type, hv, &oldpms[i]);
+	if (!modes[i])
+	    return -1;
+	if (modes[i] == 2)
+	    any_mode2 = 1;
+	pc += (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR) ? 1 : WC_ASSIGN_NUM(ac);
+    }
+    endpc = pc;
+
+    /* Pass 2: evaluate all RHS values before creating/shadowing any local
+     * (preserving Zsh's `local a=$b b=$a` evaluation order). */
+    esprefork = 0;
+    esglob = 1;
+    pc = assignspc;
+    for (i = 0; i < postassigns; i++) {
+	wordcode ac = *pc++;
+	pc++; /* skip name */
+	kv_flags[i] = 0;
+	intbases[i] = 0;
+	if (!has_vals[i]) {
+	    pc++;
+	    strvals[i] = NULL;
+	    strlens[i] = 0;
+	    intvals[i] = 0;
+	    arrvals[i] = NULL;
+	    continue;
+	}
+	if (local_mode == 1 || local_mode == 2) {
+	    wordcode vwc = *pc++;
+	    const char *val;
+	    size_t vlen;
+	    if (vwc & 1) {
+		const char *raw_v = psh_decode_wc_str(strs, vwc, valshort[i]);
+		if (psh_peek_word_value(raw_v, NULL, &val, &vlen, numbufs[i])) {
+		    /* If an earlier variable in a multi-var declaration updates
+		     * a same-level local in place, snapshot the borrowed param
+		     * bytes before Pass 3 frees the old string. */
+		    if (local_mode == 1 && any_mode2 && postassigns > 1 && vlen > 0)
+			val = dupstrpfx(val, vlen);
+		} else {
+		    local_list1(svl);
+		    char *raw = dupstring(raw_v);
+		    any_rhs_tok = 1;
+		    init_list1(svl, raw);
+		    prefork(&svl, PREFORK_SINGLE | PREFORK_ASSIGN, NULL);
+		    if (errflag)
+			return 1;
+		    val = empty(&svl) ? "" : (char *)getdata(firstnode(&svl));
+		    untokenize((char *)val);
+		    vlen = strlen(val);
+		}
+	    } else {
+		val = psh_decode_wc_str(strs, vwc, valshort[i]);
+		vlen = strlen(val);
+	    }
+	    if (local_mode == 1) {
+		strvals[i] = val;
+		strlens[i] = vlen;
+	    } else {
+		if (vlen == 0) {
+		    intvals[i] = 0;
+		    lastbase = -1;
+		} else {
+		    /* val may not be NUL-terminated for quoted literals. */
+		    char tmpint[32];
+		    const char *ival_s = val;
+		    if (vlen < sizeof(tmpint) && val[vlen] != '\0') {
+			memcpy(tmpint, val, vlen);
+			tmpint[vlen] = '\0';
+			ival_s = tmpint;
+		    }
+		    if (vlen < sizeof(tmpint) &&
+			psh_parse_zlong_literal(ival_s, &intvals[i])) {
+			lastbase = -1;
+		    } else {
+			char *ms = (val[vlen] == '\0') ? (char *)val :
+			    dupstrpfx(val, vlen);
+			intvals[i] = mathevali(ms);
+			if (errflag)
+			    return 1;
+			if (lastbase != -1)
+			    intbases[i] = lastbase;
+		    }
+		}
+	    }
+	} else if (local_mode == 3) {
+	    int n = WC_ASSIGN_NUM(ac);
+	    if (n == 0) {
+		arrvals[i] = NULL;
+	    } else {
+		int ahtok = 0;
+		LinkList vl;
+		state->pc = pc;
+		vl = ecgetlist(state, n, EC_DUPTOK, &ahtok);
+		pc += n;
+		if (vl && ahtok) {
+		    int pf_ret = 0;
+		    any_rhs_tok = 1;
+		    prefork(vl, PREFORK_ASSIGN, &pf_ret);
+		    if (!errflag) {
+			if (pf_ret & PREFORK_KEY_VALUE)
+			    kv_flags[i] = ASSPM_KEY_VALUE;
+			globlist(vl, pf_ret);
+		    }
+		}
+		if (errflag) {
+		    int k;
+		    for (k = 0; k < i; k++)
+			if (arrvals[k])
+			    freearray(arrvals[k]);
+		    return 1;
+		}
+		arrvals[i] = vl ? zlinklist2array(vl, 1) : NULL;
+	    }
+	} else {
+	    /* local_mode == 4 (empty local -A map=()) */
+	    arrvals[i] = NULL;
+	}
+    }
+
+    /* Pass 3: commit all locals into realparamtab. */
+    for (i = 0; i < postassigns; i++) {
+	if (local_mode == 1) {
+	    psh_fast_local_commit_scalar_len(names[i], oldpms[i], modes[i],
+					     strvals[i], strlens[i],
+					     has_vals[i], any_rhs_tok);
+	} else if (local_mode == 2) {
+	    psh_fast_local_commit_int(names[i], oldpms[i], modes[i],
+				      intvals[i], intbases[i], any_rhs_tok);
+	} else if (local_mode == 3) {
+	    if (kv_flags[i]) {
+		psh_fast_local_commit_array(names[i], oldpms[i], modes[i],
+					    NULL, any_rhs_tok);
+		assignaparam((char *)names[i],
+			     arrvals[i] ? arrvals[i] : mkarray(NULL),
+			     kv_flags[i]);
+	    } else {
+		psh_fast_local_commit_array(names[i], oldpms[i], modes[i],
+					    arrvals[i], any_rhs_tok);
+	    }
+	} else {
+	    psh_fast_local_commit_hash(names[i], oldpms[i], modes[i],
+				       has_vals[i], any_rhs_tok);
+	}
+    }
+
+    setunderscore(argc == 1 ? "local" :
+		  (local_mode == 2 ? "-i" :
+		   (local_mode == 3 ? "-a" : "-A")));
+    state->pc = endpc;
+    return errflag ? 1 : 0;
+}
+
+static inline LinkList
+psh_ecgetlist_stack(Estate state, int argc, int dup_literals, int *htokp,
+		    union linkroot *list, struct linknode *nodes,
+		    char shortbuf[][4])
+{
+    Wordcode pc = state->pc;
+    char *strs = state->prog->strs;
+    int i, htok = 0;
+    LinkNode prev = &list->node;
+
+    list->list.first = &nodes[0];
+    list->list.last = &nodes[argc - 1];
+    list->list.flags = 0;
+    for (i = 0; i < argc; i++) {
+	wordcode c = pc[i];
+	char *s;
+	int tok = (int)(c & 1);
+	htok |= tok;
+	if (c == 6 || c == 7) {
+	    s = (tok || dup_literals) ? dupstring("") : "";
+	} else if (c & 2) {
+	    shortbuf[i][0] = (char)((c >> 3) & 0xff);
+	    shortbuf[i][1] = (char)((c >> 11) & 0xff);
+	    shortbuf[i][2] = (char)((c >> 19) & 0xff);
+	    shortbuf[i][3] = '\0';
+	    s = (tok || dup_literals) ? dupstring(shortbuf[i]) : shortbuf[i];
+	} else {
+	    s = strs + (c >> 2);
+	    if (tok || dup_literals)
+		s = dupstring(s);
+	}
+	nodes[i].prev = prev;
+	nodes[i].next = (i + 1 < argc) ? &nodes[i + 1] : NULL;
+	nodes[i].dat = s;
+	prev = &nodes[i];
+    }
+    state->pc = pc + argc;
+    *htokp = htok;
+    return list;
+}
+
+static inline int
+wordcode_has_procsubst_n(Eprog prog, Wordcode pc, int n)
+{
+    while (n--) {
+	wordcode c = *pc++;
+	if (c & 1) {
+	    const char *s = ecrawstr(prog, pc - 1, NULL);
+	    const char *p = strchr(s, Inpar);
+	    while (p) {
+		if (p > s && (p[-1] == Inang || p[-1] == Outang ||
+			      p[-1] == OutangProc || p[-1] == Equals))
+		    return 1;
+		p = strchr(p + 1, Inpar);
+	    }
+	}
+    }
+    return 0;
+}
+
+static int
+typeset_assigns_have_procsubst(Eprog prog, Wordcode pc, int postassigns)
+{
+    while (postassigns--) {
+	wordcode ac = *pc++;
+	if (wordcode_has_procsubst_n(prog, pc, 1))
+	    return 1;
+	pc++;
+	if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR) {
+	    if (wordcode_has_procsubst_n(prog, pc, 1))
+		return 1;
+	    pc++;
+	} else {
+	    int n = WC_ASSIGN_NUM(ac);
+	    if (wordcode_has_procsubst_n(prog, pc, n))
+		return 1;
+	    pc += n;
+	}
+    }
+    return 0;
+}
+
+static LinkList
+build_typeset_assigns(Estate state, Wordcode assignspc, int postassigns)
+{
+    Wordcode opc = state->pc;
+    LinkList assigns = newlinklist();
+
+    state->pc = assignspc;
+    while (postassigns--) {
+	int htok;
+	wordcode ac = *state->pc++;
+	char *name = ecgetstr(state, EC_DUPTOK, &htok);
+	Asgment asg;
+	local_list1(svl);
+
+	DPUTS(wc_code(ac) != WC_ASSIGN,
+	      "BUG: bad assignment list for typeset");
+	if (htok) {
+	    init_list1(svl, name);
+	    if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR &&
+		WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC) {
+		char *data;
+		(void)ecgetstr(state, EC_DUPTOK, &htok);
+		prefork(&svl, PREFORK_TYPESET, NULL);
+		if (errflag) {
+		    state->pc = opc;
+		    break;
+		}
+		globlist(&svl, 0);
+		if (errflag) {
+		    state->pc = opc;
+		    break;
+		}
+		while ((data = ugetnode(&svl))) {
+		    char *ptr;
+		    asg = (Asgment)zhalloc(sizeof(struct asgment));
+		    asg->flags = 0;
+		    if ((ptr = strchr(data, '='))) {
+			*ptr++ = '\0';
+			asg->name = data;
+			asg->value.scalar = ptr;
+		    } else {
+			asg->name = data;
+			asg->value.scalar = NULL;
+		    }
+		    uaddlinknode(assigns, &asg->node);
+		}
+		continue;
+	    }
+	    prefork(&svl, PREFORK_SINGLE, NULL);
+	    name = empty(&svl) ? "" : (char *)getdata(firstnode(&svl));
+	}
+	untokenize(name);
+	asg = (Asgment)zhalloc(sizeof(struct asgment));
+	asg->name = name;
+	if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR) {
+	    char *val = ecgetstr(state, EC_DUPTOK, &htok);
+	    asg->flags = 0;
+	    if (WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC) {
+		asg->value.scalar = NULL;
+	    } else {
+		if (htok) {
+		    init_list1(svl, val);
+		    prefork(&svl, PREFORK_SINGLE|PREFORK_ASSIGN, NULL);
+		    if (errflag) {
+			state->pc = opc;
+			break;
+		    }
+		    val = empty(&svl) ? "" : (char *)getdata(firstnode(&svl));
+		}
+		untokenize(val);
+		asg->value.scalar = val;
+	    }
+	} else {
+	    asg->flags = ASG_ARRAY;
+	    asg->value.array = ecgetlist(state, WC_ASSIGN_NUM(ac),
+					 EC_DUPTOK, &htok);
+	    if (asg->value.array) {
+		if (!errflag) {
+		    int prefork_ret = 0;
+		    prefork(asg->value.array, PREFORK_ASSIGN, &prefork_ret);
+		    if (errflag) {
+			state->pc = opc;
+			break;
+		    }
+		    if (prefork_ret & PREFORK_KEY_VALUE)
+			asg->flags |= ASG_KEY_VALUE;
+		    globlist(asg->value.array, prefork_ret);
+		}
+		if (errflag) {
+		    state->pc = opc;
+		    break;
+		}
+	    }
+	}
+	uaddlinknode(assigns, &asg->node);
+    }
+    state->pc = opc;
+    return assigns;
+}
+
 /**/
 static int
 execpline(Estate state, wordcode slcode, int how, int last1)
@@ -1695,6 +2315,435 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 	return lastval = (slflags & WC_SUBLIST_NOT) != 0;
     else if (slflags & WC_SUBLIST_NOT)
 	last1 = 0;
+
+    /* Zero-syscall fast path for synchronous, non-piped, non-redirected
+     * WC_SIMPLE / WC_TYPESET calls (to resolved shell functions or builtins)
+     * and compound control-flow constructs (if/case/for/while/repeat/{}/try/
+     * cond/arith).  Avoids child_block()/child_unblock() (3x rt_sigprocmask),
+     * initjob(), freejob(), and execcmd_exec() boilerplate. */
+    if (WC_PIPE_TYPE(code) == WC_PIPE_END &&
+	!(how & (Z_ASYNC | Z_TIMED | Z_DISOWN)) &&
+	!(slflags & WC_SUBLIST_COPROC) &&
+	!list_pipe && !list_pipe_child &&
+	!breaks && !retflag && !errflag && isset(EXECOPT) &&
+	!isset(XTRACE) && !isset(AUTORESUME) && !isset(PRINTEXITVALUE) &&
+	(!jobbing || sfcontext)) {
+	Wordcode cmdpc = state->pc;
+	wordcode cmdcode = *cmdpc;
+	int ctype = wc_code(cmdcode);
+
+	if (ctype == WC_SIMPLE || ctype == WC_TYPESET) {
+	    int argc = (ctype == WC_SIMPLE) ?
+		WC_SIMPLE_ARGC(cmdcode) : WC_TYPESET_ARGC(cmdcode);
+	    if (argc >= 1 && !((cmdpc[1]) & 1)) {
+		HashNode hn = NULL;
+		int is_shfunc = 0, is_builtin = 0;
+		int postassigns = 0;
+		Wordcode assignspc = NULL;
+		int bad_procsubst = 0;
+		unsigned char ic_flags = 0;
+		unsigned char local_mode = 0;
+		int fast_val = -1;
+		int can_cache = !(state->prog->flags & EF_HEAP);
+		struct psh_cmd_ic *ic = NULL;
+
+		if (can_cache && psh_cmd_ic) {
+		    unsigned idx =
+			(unsigned)((((uintptr_t)cmdpc >> 3) ^
+				    ((uintptr_t)cmdpc >> 12)) & PSH_CMD_IC_MASK);
+		    ic = &psh_cmd_ic[idx];
+		    if (ic->pc == cmdpc &&
+			ic->eprog_gen == psh_eprog_gen &&
+			ic->cmdtab_gen == psh_cmdtab_gen) {
+			hn = ic->hn;
+			ic_flags = ic->flags;
+			local_mode = ic->local_mode;
+			fast_val = ic->fast_val;
+			is_shfunc = (ic_flags & PSH_CMD_IC_SHFUNC) != 0;
+			is_builtin = (ic_flags & PSH_CMD_IC_BUILTIN) != 0;
+			if (ctype == WC_TYPESET) {
+			    postassigns = (int)cmdpc[1 + argc];
+			    assignspc = cmdpc + 2 + argc;
+			}
+			goto execpline_resolved;
+		    }
+		}
+
+		{
+		    const char *cmd0 = ecrawstr(state->prog, cmdpc + 1, NULL);
+		    if (cmd0 && cmd0[0] && cmd0[0] != '%' &&
+			!(interact && unset(RMSTARSILENT) && isset(SHINSTDIN) &&
+			  cmd0[0] == 'r' && cmd0[1] == 'm' && cmd0[2] == '\0')) {
+			if (ctype == WC_TYPESET) {
+			    hn = builtintab->getnode(builtintab, cmd0);
+			    if (hn && !(hn->flags & BINF_PREFIX) &&
+				((Builtin)hn)->handlerfunc)
+				is_builtin = 1;
+			} else {
+			    if ((hn = shfunctab->getnode(shfunctab, cmd0))) {
+				Shfunc shf = (Shfunc)hn;
+				if (!shf->redir && !(hn->flags & PM_UNDEFINED))
+				    is_shfunc = 1;
+			    } else if ((hn = builtintab->getnode(builtintab, cmd0))) {
+				Builtin bn = (Builtin)hn;
+				if (!(hn->flags & BINF_PREFIX) && bn->handlerfunc &&
+				    bn->handlerfunc != bin_fg &&
+				    bn->handlerfunc != bin_suspend &&
+				    bn->handlerfunc != bin_kill &&
+				    bn->handlerfunc != bin_eval &&
+				    !(bn->handlerfunc == bin_break &&
+				      (bn->funcid == BIN_EXIT ||
+				       bn->funcid == BIN_LOGOUT)))
+				    is_builtin = 1;
+			    }
+			}
+
+			if (is_shfunc || is_builtin) {
+			    int i, any_tok = 0;
+			    for (i = 1; i < argc; i++) {
+				if (cmdpc[1 + i] & 1) {
+				    any_tok = 1;
+				    break;
+				}
+			    }
+			    if (any_tok &&
+				wordcode_has_procsubst_n(state->prog,
+							 cmdpc + 2, argc - 1))
+				bad_procsubst = 1;
+			    if (!bad_procsubst && ctype == WC_TYPESET) {
+				postassigns = (int)cmdpc[1 + argc];
+				assignspc = cmdpc + 2 + argc;
+				if (postassigns &&
+				    typeset_assigns_have_procsubst(state->prog,
+								   assignspc,
+								   postassigns))
+				    bad_procsubst = 1;
+			    }
+			    if (!bad_procsubst) {
+				ic_flags = (is_shfunc ? PSH_CMD_IC_SHFUNC
+						      : PSH_CMD_IC_BUILTIN);
+				if (!any_tok) {
+				    ic_flags |= PSH_CMD_IC_NO_TOKENS;
+				    if (is_builtin && ctype == WC_SIMPLE) {
+					Builtin bn = (Builtin)hn;
+					if (bn->handlerfunc == bin_break) {
+					    if (bn->funcid == BIN_RETURN &&
+						argc <= 2) {
+						if (argc == 1) {
+						    ic_flags |= PSH_CMD_IC_FAST_RET;
+						    fast_val = -1;
+						} else if (psh_parse_nonneg_int(
+							       ecrawstr(state->prog,
+									cmdpc + 2,
+									NULL),
+							       &fast_val)) {
+						    ic_flags |= PSH_CMD_IC_FAST_RET;
+						}
+					    } else if (bn->funcid == BIN_BREAK &&
+						       argc == 1) {
+						ic_flags |= PSH_CMD_IC_FAST_BRK;
+					    } else if (bn->funcid == BIN_CONTINUE &&
+						       argc == 1) {
+						ic_flags |= PSH_CMD_IC_FAST_CONT;
+					    }
+					} else if (bn->handlerfunc == bin_true) {
+					    ic_flags |= PSH_CMD_IC_FAST_TRUE;
+					} else if (bn->handlerfunc == bin_false) {
+					    ic_flags |= PSH_CMD_IC_FAST_FALSE;
+					}
+				    } else if (is_builtin &&
+					       ctype == WC_TYPESET &&
+					       ((Builtin)hn)->handlerfunc ==
+					       (HandlerFunc)bin_typeset) {
+					local_mode = psh_classify_fast_local(
+					    state->prog, cmdpc, argc,
+					    postassigns, assignspc, cmd0);
+				    }
+				}
+				if (can_cache) {
+				    struct psh_cmd_ic *tbl = psh_cmd_ic;
+				    if (!tbl)
+					tbl = psh_cmd_ic_alloc();
+				    if (tbl) {
+					unsigned idx =
+					    (unsigned)((((uintptr_t)cmdpc >> 3) ^
+							((uintptr_t)cmdpc >> 12)) &
+						       PSH_CMD_IC_MASK);
+					ic = &tbl[idx];
+					ic->pc = cmdpc;
+					ic->eprog_gen = psh_eprog_gen;
+					ic->cmdtab_gen = psh_cmdtab_gen;
+					ic->hn = hn;
+					ic->fast_val = fast_val;
+					ic->flags = ic_flags;
+					ic->local_mode = local_mode;
+				    }
+				}
+			    }
+			}
+		    }
+		}
+
+execpline_resolved:
+		if ((is_shfunc || is_builtin) && !bad_procsubst) {
+		    /* Fast WC_TYPESET `local [-i|-a|-A]` executor: bypasses
+		     * Asgment lists, execbuiltin option parsing, and
+		     * bin_typeset for plain local declarations/assignments. */
+		    if (local_mode &&
+			locallevel > 0 && paramtab == realparamtab &&
+			realparamtab->addnode == addhashnode &&
+			!isset(ALLEXPORT) && !isset(POSIXBUILTINS) &&
+			!isset(GLOBASSIGN) && !isset(TYPESETTOUNSET) &&
+			!isset(AUTONAMEDIRS)) {
+			int fl_ret;
+			int otj = thisjob;
+
+			if (!IN_EVAL_TRAP() && !ineval &&
+			    WC_PIPE_LINENO(code))
+			    lineno = WC_PIPE_LINENO(code) - 1;
+			if (!pline_level++) {
+			    list_pipe_pid = 0;
+			    nowait = 0;
+			    simple_pline = 1;
+			    list_pipe_job = 0;
+			    list_pipe_text[0] = '\0';
+			}
+			if (noerrexit & NOERREXIT_UNTIL_EXEC)
+			    noerrexit = 0;
+			thisjob = -1;
+			doneps4 = 0;
+			use_cmdoutval = 0;
+
+			fl_ret = psh_exec_fast_local(state, argc, postassigns,
+						     assignspc, local_mode);
+			thisjob = otj;
+			pline_level--;
+			if (!pline_level)
+			    simple_pline = old_simple_pline;
+			if (fl_ret >= 0) {
+			    if (!(errflag & ERRFLAG_INT))
+				lastval = fl_ret;
+			    pipestats[0] = lastval;
+			    numpipestats = 1;
+			    if ((slflags & WC_SUBLIST_NOT) && !errflag)
+				lastval = !lastval;
+			    return lastval;
+			}
+		    }
+
+		    /* Ultra-fast inline execution for pure control/truth
+		     * builtins (return [N], break, continue, :, true, false)
+		     * with zero LinkList or option-struct allocations. */
+		    if (ic_flags & (PSH_CMD_IC_FAST_RET | PSH_CMD_IC_FAST_BRK |
+				    PSH_CMD_IC_FAST_CONT | PSH_CMD_IC_FAST_TRUE |
+				    PSH_CMD_IC_FAST_FALSE)) {
+			int handled = 0;
+			if (ic_flags & PSH_CMD_IC_FAST_RET) {
+			    if ((locallevel || sourcelevel) &&
+				trap_state != TRAP_STATE_PRIMED) {
+				retflag = 1;
+				breaks = loops;
+				if (fast_val >= 0)
+				    lastval = fast_val;
+				handled = 1;
+			    }
+			} else if (ic_flags & PSH_CMD_IC_FAST_CONT) {
+			    if (loops > 0) {
+				contflag = 1;
+				breaks = 1;
+				lastval = 0;
+				handled = 1;
+			    }
+			} else if (ic_flags & PSH_CMD_IC_FAST_BRK) {
+			    if (loops > 0) {
+				breaks = 1;
+				lastval = 0;
+				handled = 1;
+			    }
+			} else if (ic_flags & PSH_CMD_IC_FAST_TRUE) {
+			    lastval = 0;
+			    handled = 1;
+			} else {
+			    lastval = 1;
+			    handled = 1;
+			}
+			if (handled) {
+			    if (!IN_EVAL_TRAP() && !ineval &&
+				WC_PIPE_LINENO(code))
+				lineno = WC_PIPE_LINENO(code) - 1;
+			    if (noerrexit & NOERREXIT_UNTIL_EXEC)
+				noerrexit = 0;
+			    doneps4 = 0;
+			    use_cmdoutval = 0;
+			    setunderscore(ecrawstr(state->prog,
+						   cmdpc + argc, NULL));
+			    state->pc = cmdpc + 1 + argc;
+			    pipestats[0] = lastval;
+			    numpipestats = 1;
+			    if ((slflags & WC_SUBLIST_NOT) && !errflag)
+				lastval = !lastval;
+			    return lastval;
+			}
+		    }
+
+		    {
+			int htok = 0, otj, q;
+			LinkList args;
+			union linkroot stack_args;
+			struct linknode stack_nodes[8];
+			char stack_short[8][4];
+
+			queue_signals();
+			if (!IN_EVAL_TRAP() && !ineval &&
+			    WC_PIPE_LINENO(code))
+			    lineno = WC_PIPE_LINENO(code) - 1;
+			if (!pline_level++) {
+			    list_pipe_pid = 0;
+			    nowait = 0;
+			    simple_pline = 1;
+			    list_pipe_job = 0;
+			    list_pipe_text[0] = '\0';
+			}
+			if (noerrexit & NOERREXIT_UNTIL_EXEC)
+			    noerrexit = 0;
+			otj = thisjob;
+			thisjob = -1;
+			doneps4 = 0;
+			use_cmdoutval = 0;
+
+			esprefork = (ctype != WC_TYPESET &&
+				     ((is_builtin &&
+				       (hn->flags & BINF_MAGICEQUALS)) ||
+				      isset(MAGICEQUALSUBST)))
+			    ? PREFORK_TYPESET : 0;
+			esglob = 1;
+
+			state->pc = cmdpc + 1;
+			if (argc <= 8) {
+			    args = psh_ecgetlist_stack(
+				state, argc, !(is_shfunc && !esprefork),
+				&htok, &stack_args, stack_nodes, stack_short);
+			} else {
+			    args = ecgetlist(state, argc, EC_DUP, &htok);
+			}
+			if (ctype == WC_TYPESET) {
+			    int pa;
+			    state->pc++; /* skip postassigns count */
+			    for (pa = 0; pa < postassigns; pa++) {
+				wordcode ac = *state->pc;
+				state->pc +=
+				    (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR
+				     ? 3 : WC_ASSIGN_NUM(ac) + 2);
+			    }
+			}
+
+			if (htok && args)
+			    prefork(args, esprefork, NULL);
+			if (errflag) {
+			    if (!lastval)
+				lastval = 1;
+			} else {
+			    setunderscore((args && nonempty(args)) ?
+					  ((char *)getdata(lastnode(args)))
+					  : "");
+			    if (htok && args)
+				globlist(args, 0);
+			    if (errflag) {
+				lastval = 1;
+			    } else if (is_shfunc) {
+				q = queue_signal_level();
+				dont_queue_signals();
+				execshfunc((Shfunc)hn, args);
+				restore_queue_signals(q);
+			    } else {
+				LinkList assigns = NULL;
+				if (postassigns)
+				    assigns = build_typeset_assigns(
+					state, assignspc, postassigns);
+				q = queue_signal_level();
+				dont_queue_signals();
+				if (!errflag) {
+				    int ret;
+				    psh_builtin_no_stdout = 0;
+				    ret = execbuiltin(args, assigns,
+						      (Builtin)hn);
+				    if (!(errflag & ERRFLAG_INT))
+					lastval = ret;
+				}
+				restore_queue_signals(q);
+				if (!(hn->flags & BINF_NO_STDOUT) &&
+				    !psh_builtin_no_stdout) {
+				    fflush(stdout);
+				    if (ferror(stdout)) {
+					zwarn("write error: %e", errno);
+					clearerr(stdout);
+				    }
+				}
+				if (errflag && isset(POSIXBUILTINS) &&
+				    (hn->flags & BINF_PSPECIAL)) {
+				    if (!isset(INTERACTIVE)) {
+					if (zsh_subshell)
+					    _exit(1);
+					else
+					    exit(1);
+				    }
+				    errflag |= ERRFLAG_ERROR;
+				}
+			    }
+			}
+
+			thisjob = otj;
+			pline_level--;
+			if (!pline_level)
+			    simple_pline = old_simple_pline;
+			pipestats[0] = lastval;
+			numpipestats = 1;
+			if ((slflags & WC_SUBLIST_NOT) && !errflag)
+			    lastval = !lastval;
+			unqueue_signals();
+			return lastval;
+		    }
+		}
+	    }
+	} else if (!last1 && (!jobbing || sfcontext >= SFC_SIGNAL) &&
+		   (ctype == WC_IF || ctype == WC_CASE || ctype == WC_FOR ||
+		    ctype == WC_REPEAT || ctype == WC_CURSH || ctype == WC_TRY ||
+		    ctype == WC_COND || ctype == WC_ARITH)) {
+	    int otj, q;
+
+	    queue_signals();
+	    if (!IN_EVAL_TRAP() && !ineval && WC_PIPE_LINENO(code))
+		lineno = WC_PIPE_LINENO(code) - 1;
+	    if (!pline_level++) {
+		list_pipe_pid = 0;
+		nowait = 0;
+		simple_pline = 1;
+		list_pipe_job = 0;
+		list_pipe_text[0] = '\0';
+	    }
+	    if (noerrexit & NOERREXIT_UNTIL_EXEC)
+		noerrexit = 0;
+	    otj = thisjob;
+	    thisjob = -1;
+	    doneps4 = 0;
+	    use_cmdoutval = 0;
+	    state->pc = cmdpc + 1;
+	    q = queue_signal_level();
+	    dont_queue_signals();
+	    lastval = (execfuncs[ctype - WC_CURSH])(state, 0);
+	    restore_queue_signals(q);
+	    thisjob = otj;
+	    pline_level--;
+	    if (!pline_level)
+		simple_pline = old_simple_pline;
+	    pipestats[0] = lastval;
+	    numpipestats = 1;
+	    if ((slflags & WC_SUBLIST_NOT) && !errflag)
+		lastval = !lastval;
+	    unqueue_signals();
+	    return lastval;
+	}
+    }
 
     /* If trap handlers are allowed to run here, they may start another
      * external job in the middle of us starting this one, which can
@@ -2590,6 +3639,42 @@ addvars(Estate state, Wordcode pc, int addflags)
     state->pc = pc;
     while (wc_code(ac = *state->pc++) == WC_ASSIGN) {
 	int myflags = flags;
+
+	/* Direct WC_ASSIGN scalar/integer fast path: bypasses LinkList,
+	 * prefork, dupstring, untokenize, and throwaway ztrdup+zsfree for
+	 * plain literal or simple-param assignments/appends to existing
+	 * mutable scalars and integers. */
+	if (!xtr && !(addflags & ADDVAR_EXPORT) &&
+	    WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR &&
+	    paramtab == realparamtab &&
+	    !isset(ALLEXPORT) && !isset(GLOBASSIGN) && !isset(AUTONAMEDIRS)) {
+	    wordcode nwc = state->pc[0];
+	    wordcode vwc = state->pc[1];
+	    if (!(nwc & 1)) {
+		char *strs = state->prog->strs;
+		char nshort[4], vshort[4], vnum[32];
+		const char *nm = psh_decode_wc_str(strs, nwc, nshort);
+		if (!strchr(nm, '[')) {
+		    const char *rhs = NULL;
+		    size_t rlen = 0;
+		    int r_ok = 0;
+		    if (!(vwc & 1)) {
+			rhs = psh_decode_wc_str(strs, vwc, vshort);
+			rlen = strlen(rhs);
+			r_ok = 1;
+		    } else {
+			const char *raw_v = psh_decode_wc_str(strs, vwc, vshort);
+			r_ok = psh_peek_word_value(raw_v, NULL, &rhs, &rlen, vnum);
+		    }
+		    if (r_ok && psh_fast_assign_word(nm, rhs, rlen,
+						     WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)) {
+			state->pc += 2;
+			continue;
+		    }
+		}
+	    }
+	}
+
 	name = ecgetstr(state, EC_DUPTOK, &htok);
 	if (htok)
 	    untokenize(name);
@@ -2642,8 +3727,18 @@ addvars(Estate state, Wordcode pc, int addflags)
 	    if (empty(vl))
 		val = ztrdup("");
 	    else {
-		untokenize(peekfirst(vl));
-		val = ztrdup(ugetnode(vl));
+		char *u = (char *)ugetnode(vl);
+		untokenize(u);
+		if (!xtr && !(addflags & ADDVAR_EXPORT) &&
+		    (myflags & ASSPM_AUGMENT) &&
+		    psh_fast_append_word(name, u, strlen(u))) {
+		    if (errflag) {
+			state->pc = opc;
+			return;
+		    }
+		    continue;
+		}
+		val = ztrdup(u);
 	    }
 	    if (xtr) {
 		quotedzputs(val, xtrerr);
@@ -2733,7 +3828,7 @@ setunderscore(char *str)
  * used in execsubst() which might be called from one of the functions
  * called from execcmd() (like execfor() and so on). */
 
-static int esprefork, esglob = 1;
+/* esprefork and esglob are declared earlier for execpline(). */
 
 /**/
 void
@@ -3745,7 +4840,8 @@ execcmd_exec(Estate state, Execcmd_params eparams,
     }
 
     /* Make a copy of stderr for xtrace output before redirecting */
-    fflush(xtrerr);
+    if (isset(XTRACE) || redir)
+	fflush(xtrerr);
     if (isset(XTRACE) && xtrerr == stderr &&
 	(type < WC_SUBSH || type == WC_TIMED)) {
 	if ((newxtrerr = fdopen(movefd(dup(fileno(stderr))), "w"))) {
@@ -4150,128 +5246,14 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		int postassigns = eparams->postassigns;
 		if (forked)
 		    closem(FDT_INTERNAL, 0);
-		if (postassigns) {
-		    Wordcode opc = state->pc;
-		    state->pc = eparams->assignspc;
-		    assigns = newlinklist();
-		    while (postassigns--) {
-			int htok;
-			wordcode ac = *state->pc++;
-			char *name = ecgetstr(state, EC_DUPTOK, &htok);
-			Asgment asg;
-			local_list1(svl);
-
-			DPUTS(wc_code(ac) != WC_ASSIGN,
-			      "BUG: bad assignment list for typeset");
-			if (htok) {
-			    init_list1(svl, name);
-			    if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR &&
-				WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC) {
-				char *data;
-				/*
-				 * Special case: this is a name only, so
-				 * it's not required to be a single
-				 * expansion.  Furthermore, for
-				 * consistency with the builtin
-				 * interface, it may expand into
-				 * scalar assignments:
-				 *  ass=(one=two three=four)
-				 *  typeset a=b $ass
-				 */
-				/* Unused dummy value for name */
-				(void)ecgetstr(state, EC_DUPTOK, &htok);
-				prefork(&svl, PREFORK_TYPESET, NULL);
-				if (errflag) {
-				    state->pc = opc;
-				    break;
-				}
-				globlist(&svl, 0);
-				if (errflag) {
-				    state->pc = opc;
-				    break;
-				}
-				while ((data = ugetnode(&svl))) {
-				    char *ptr;
-				    asg = (Asgment)zhalloc(sizeof(struct asgment));
-				    asg->flags = 0;
-				    if ((ptr = strchr(data, '='))) {
-					*ptr++ = '\0';
-					asg->name = data;
-					asg->value.scalar = ptr;
-				    } else {
-					asg->name = data;
-					asg->value.scalar = NULL;
-				    }
-				    uaddlinknode(assigns, &asg->node);
-				}
-				continue;
-			    }
-			    prefork(&svl, PREFORK_SINGLE, NULL);
-			    name = empty(&svl) ? "" :
-				(char *)getdata(firstnode(&svl));
-			}
-			untokenize(name);
-			asg = (Asgment)zhalloc(sizeof(struct asgment));
-			asg->name = name;
-			if (WC_ASSIGN_TYPE(ac) == WC_ASSIGN_SCALAR) {
-			    char *val = ecgetstr(state, EC_DUPTOK, &htok);
-			    asg->flags = 0;
-			    if (WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC) {
-				/* Fake assignment, no value */
-				asg->value.scalar = NULL;
-			    } else {
-				if (htok) {
-				    init_list1(svl, val);
-				    prefork(&svl,
-					    PREFORK_SINGLE|PREFORK_ASSIGN,
-					    NULL);
-				    if (errflag) {
-					state->pc = opc;
-					break;
-				    }
-				    /*
-				     * No globassign for typeset
-				     * arguments, thank you
-				     */
-				    val = empty(&svl) ? "" :
-					(char *)getdata(firstnode(&svl));
-				}
-				untokenize(val);
-				asg->value.scalar = val;
-			    }
-			} else {
-			    asg->flags = ASG_ARRAY;
-			    asg->value.array =
-				ecgetlist(state, WC_ASSIGN_NUM(ac),
-					  EC_DUPTOK, &htok);
-			    if (asg->value.array)
-			    {
-				if (!errflag) {
-				    int prefork_ret = 0;
-				    prefork(asg->value.array, PREFORK_ASSIGN,
-					    &prefork_ret);
-				    if (errflag) {
-					state->pc = opc;
-					break;
-				    }
-				    if (prefork_ret & PREFORK_KEY_VALUE)
-					asg->flags |= ASG_KEY_VALUE;
-				    globlist(asg->value.array, prefork_ret);
-				}
-				if (errflag) {
-				    state->pc = opc;
-				    break;
-				}
-			    }
-			}
-
-			uaddlinknode(assigns, &asg->node);
-		    }
-		    state->pc = opc;
-		}
+		if (postassigns)
+		    assigns = build_typeset_assigns(state, eparams->assignspc,
+						    postassigns);
 		dont_queue_signals();
 		if (!errflag) {
-		    int ret = execbuiltin(args, assigns, (Builtin) hn);
+		    int ret;
+		    psh_builtin_no_stdout = 0;
+		    ret = execbuiltin(args, assigns, (Builtin) hn);
 		    /*
 		     * In case of interruption assume builtin status
 		     * is less useful than what interrupt set.
@@ -4282,14 +5264,16 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 		if (do_save & BINF_COMMAND)
 		    errflag &= ~ERRFLAG_ERROR;
 		restore_queue_signals(q);
-		fflush(stdout);
-		if (save[1] == -2) {
-		    if (ferror(stdout)) {
-			zwarn("write error: %e", errno);
+		if (!(hn->flags & BINF_NO_STDOUT) && !psh_builtin_no_stdout) {
+		    fflush(stdout);
+		    if (save[1] == -2) {
+			if (ferror(stdout)) {
+			    zwarn("write error: %e", errno);
+			    clearerr(stdout);
+			}
+		    } else
 			clearerr(stdout);
-		    }
-		} else
-		    clearerr(stdout);
+		}
 	    }
 	    if (isset(PRINTEXITVALUE) && isset(SHINSTDIN) &&
 		lastval && !subsh) {
@@ -4744,6 +5728,442 @@ simple_redir_name(Eprog prog, int redir_type)
     return NULL;
 }
 
+/* Build the LinkList returned by getoutput() from a captured output buffer,
+ * matching readoutput_sized() trailing-newline stripping and splitting. */
+static LinkList
+psh_build_cmdsubst_list(const char *data, size_t len, int is_metafied, int qt)
+{
+    LinkList ret = newlinklist();
+    char *out;
+
+    while (len && data[len - 1] == '\n')
+	len--;
+    if (len == 0) {
+	if (qt) {
+	    out = (char *)zhalloc(2);
+	    out[0] = Nularg;
+	    out[1] = '\0';
+	    addlinknode(ret, out);
+	}
+	return ret;
+    }
+    if (is_metafied) {
+	out = (char *)zhalloc(len + 1);
+	memcpy(out, data, len);
+	out[len] = '\0';
+    } else {
+	out = metafy((char *)data, (int)len, META_HEAPDUP);
+    }
+    if (qt) {
+	addlinknode(ret, out);
+    } else {
+	char **words = spacesplit(out, 0, 1, 0);
+	while (*words) {
+	    if (isset(GLOBSUBST))
+		shtokenize(*words);
+	    addlinknode(ret, *words++);
+	}
+    }
+    return ret;
+}
+
+/* Verify that a tokenized wordcode string contains only literal text, quotes,
+ * and side-effect-free reads of ordinary non-special parameters or $1..$9. */
+static int
+psh_word_is_pure_read(const char *s)
+{
+    while (*s) {
+	unsigned char c = (unsigned char)*s;
+	if (c == (unsigned char)Meta) {
+	    if (!s[1])
+		return 0;
+	    s += 2;
+	    continue;
+	}
+	if (c == (unsigned char)Snull || c == (unsigned char)Dnull ||
+	    c == (unsigned char)Bnull || c == (unsigned char)Bnullkeep ||
+	    c == (unsigned char)Nularg || c == (unsigned char)Dash) {
+	    s++;
+	    continue;
+	}
+	if (c == (unsigned char)String || c == (unsigned char)Qstring) {
+	    int braced = 0;
+	    s++;
+	    if (*s == Inbrace) {
+		braced = 1;
+		s++;
+	    }
+	    if (*s >= '1' && *s <= '9' &&
+		(braced ? s[1] == Outbrace : !idigit(s[1]))) {
+		if (unset(UNSET)) {
+		    int idx = *s - '0';
+		    if (!pparams || !arrlen_ge(pparams, (unsigned)idx))
+			return 0;
+		}
+		s += braced ? 2 : 1;
+		continue;
+	    }
+	    if ((unsigned char)*s <= 0x7f &&
+		(typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)) {
+		const char *start = s;
+		char nbuf[128];
+		size_t nlen;
+		Param pm;
+		while ((unsigned char)*s <= 0x7f &&
+		       (typtab[(unsigned char)*s] & IIDENT))
+		    s++;
+		nlen = (size_t)(s - start);
+		if (nlen >= sizeof(nbuf))
+		    return 0;
+		if (braced) {
+		    if (*s != Outbrace)
+			return 0;
+		    s++;
+		} else if (*s == Inbrack || *s == Inbrace) {
+		    return 0;
+		}
+		memcpy(nbuf, start, nlen);
+		nbuf[nlen] = '\0';
+		pm = (Param)gethashnode2(realparamtab, nbuf);
+		if (pm) {
+		    int ptype = PM_TYPE(pm->node.flags);
+		    if (pm->node.flags & (PM_SPECIAL | PM_AUTOLOAD | PM_TIED))
+			return 0;
+		    if (pm->node.flags & PM_UNSET) {
+			if (unset(UNSET))
+			    return 0;
+		    } else if (!((ptype == PM_SCALAR &&
+				  pm->gsu.s == &stdscalar_gsu) ||
+				 (ptype == PM_INTEGER &&
+				  pm->gsu.i == &stdinteger_gsu) ||
+				 ((ptype == PM_EFLOAT || ptype == PM_FFLOAT) &&
+				  pm->gsu.f == &stdfloat_gsu) ||
+				 (ptype == PM_ARRAY &&
+				  pm->gsu.a == &stdarray_gsu))) {
+			return 0;
+		    }
+		} else if (unset(UNSET)) {
+		    return 0;
+		}
+		continue;
+	    }
+	    return 0;
+	}
+	if (c >= (unsigned char)Pound && c <= (unsigned char)Marker)
+	    return 0;
+	s++;
+    }
+    return 1;
+}
+
+#ifdef HAVE_OPEN_MEMSTREAM
+static int
+psh_is_pure_printf_num(const char *s)
+{
+    int digits = 0, dots = 0;
+    if (!*s)
+	return 1;
+    if (*s == '+' || *s == '-')
+	s++;
+    while (*s) {
+	if (*s >= '0' && *s <= '9') {
+	    digits = 1;
+	} else if (*s == '.' && !dots) {
+	    dots = 1;
+	} else {
+	    return 0;
+	}
+	s++;
+    }
+    return digits;
+}
+
+/* Validate expanded options/arguments of print/printf/echo for pure stdout
+ * capture with zero parent-shell state mutation. */
+static int
+psh_print_args_pure(LinkList args, int funcid)
+{
+    LinkNode n = nextnode(firstnode(args)); /* skip command name */
+
+    if (funcid == BIN_ECHO)
+	return 1;
+
+    if (funcid == BIN_PRINT) {
+	for (; n; n = nextnode(n)) {
+	    const char *a = (const char *)getdata(n);
+	    if (a[0] != '-' || a[1] == '\0')
+		break;
+	    if (a[1] == '-' && a[2] == '\0')
+		break;
+	    if (idigit(a[1]))
+		break;
+	    for (a++; *a; a++) {
+		switch (*a) {
+		case 'r': case 'n': case 'l': case 'N': case '0':
+		case 'b': case 'e': case 'o': case 'O': case 'i': case 'a':
+		    break;
+		case 'R':
+		    /* After -R only echo-style options (-n/-e) remain */
+		    if (a[1] == '\0' || (a[1] == 'n' && a[2] == '\0'))
+			return 1;
+		    return 0;
+		default:
+		    return 0;
+		}
+	    }
+	}
+	return 1;
+    }
+
+    if (funcid == BIN_PRINTF) {
+	const char *fmt;
+	LinkNode first_val, vn;
+	int spec_count = 0;
+	if (!n)
+	    return 0;
+	fmt = (const char *)getdata(n);
+	if (fmt[0] == '-') {
+	    if (fmt[1] == '-' && fmt[2] == '\0') {
+		n = nextnode(n);
+		if (!n)
+		    return 0;
+		fmt = (const char *)getdata(n);
+	    } else if (fmt[1] == 'v') {
+		return 0;
+	    }
+	}
+	first_val = nextnode(n);
+	vn = first_val;
+	do {
+	    int consumed = 0;
+	    for (const char *p = fmt; *p; p++) {
+		if (*p != '%')
+		    continue;
+		p++;
+		if (*p == '%')
+		    continue;
+		while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' ||
+		       *p == '0' || *p == '\'')
+		    p++;
+		while (*p >= '0' && *p <= '9')
+		    p++;
+		if (*p == '.') {
+		    p++;
+		    while (*p >= '0' && *p <= '9')
+			p++;
+		}
+		if (*p == 'l' || *p == 'L' || *p == 'h')
+		    p++;
+		switch (*p) {
+		case 's': case 'c': case 'b': case 'q':
+		    if (vn) {
+			vn = nextnode(vn);
+			consumed = 1;
+		    }
+		    spec_count++;
+		    break;
+		case 'd': case 'i': case 'u': case 'o': case 'x': case 'X':
+		case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
+		case 'a': case 'A':
+		    if (vn) {
+			if (!psh_is_pure_printf_num((const char *)getdata(vn)))
+			    return 0;
+			vn = nextnode(vn);
+			consumed = 1;
+		    }
+		    spec_count++;
+		    break;
+		default:
+		    return 0;
+		}
+	    }
+	    if (!consumed || !spec_count)
+		break;
+	} while (vn);
+	return 1;
+    }
+
+    return 0;
+}
+#endif
+
+/* No-fork command substitution fast path for single pure-output builtins
+ * ($(emulate), $(pwd [-L|-P|-r]), $(echo/print/printf ...)).
+ * Returns non-NULL LinkList when handled, NULL to fall back to fork+pipe. */
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static LinkList
+psh_try_nofork_getoutput(Eprog prog, int qt)
+{
+    Wordcode pc = prog->prog;
+    int ltype, argc;
+    char shortcmd[4];
+    const char *cmdname;
+    Builtin bn;
+
+    if (prog == &dummy_eprog ||
+	isset(XTRACE) || isset(ERREXIT) || isset(ERRRETURN) ||
+	isset(GLOBSUBST) || isset(MAGICEQUALSUBST) ||
+	sigtrapped[SIGDEBUG] || sigtrapped[SIGZERR] ||
+	paramtab != realparamtab)
+	return NULL;
+
+    if (wc_code(pc[0]) != WC_LIST)
+	return NULL;
+    ltype = WC_LIST_TYPE(pc[0]);
+    if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN | Z_SIMPLE)))
+	return NULL;
+    if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
+	WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
+	return NULL;
+    if (wc_code(pc[2]) != WC_PIPE || WC_PIPE_TYPE(pc[2]) != WC_PIPE_END)
+	return NULL;
+    if (wc_code(pc[3]) != WC_SIMPLE)
+	return NULL;
+    argc = WC_SIMPLE_ARGC(pc[3]);
+    if (argc < 1 || (pc[4] & 1))
+	return NULL;
+
+    cmdname = psh_decode_wc_str(prog->strs, pc[4], shortcmd);
+
+    /* Fast filter on first char before any hash lookup. */
+    if (cmdname[0] == 'e') {
+	if (strcmp(cmdname, "emulate") == 0) {
+	    if (argc != 1)
+		return NULL;
+	    if (shfunctab->getnode(shfunctab, "emulate"))
+		return NULL;
+	    bn = (Builtin)builtintab->getnode(builtintab, "emulate");
+	    if (!bn || (bn->node.flags & DISABLED) ||
+		bn->handlerfunc != bin_emulate)
+		return NULL;
+	    {
+		const char *shname;
+		switch (SHELL_EMULATION()) {
+		case EMULATE_CSH: shname = "csh"; break;
+		case EMULATE_KSH: shname = "ksh"; break;
+		case EMULATE_SH:  shname = "sh";  break;
+		default:          shname = "zsh"; break;
+		}
+		lastval = cmdoutval = 0;
+		cmdoutpid = 0;
+		return psh_build_cmdsubst_list(shname, strlen(shname), 1, qt);
+	    }
+	}
+	if (strcmp(cmdname, "echo") != 0)
+	    return NULL;
+    } else if (cmdname[0] == 'p') {
+	if (strcmp(cmdname, "pwd") == 0) {
+	    int physical = isset(CHASELINKS);
+	    if (argc > 2)
+		return NULL;
+	    if (argc == 2) {
+		char shortopt[4];
+		const char *opt = psh_decode_wc_str(prog->strs, pc[5], shortopt);
+		if ((opt[0] != '-' && opt[0] != Dash) || opt[2] != '\0')
+		    return NULL;
+		if (opt[1] == 'P' || opt[1] == 'r')
+		    physical = 1;
+		else if (opt[1] == 'L')
+		    physical = 0;
+		else
+		    return NULL;
+	    }
+	    if (shfunctab->getnode(shfunctab, "pwd"))
+		return NULL;
+	    bn = (Builtin)builtintab->getnode(builtintab, "pwd");
+	    if (!bn || (bn->node.flags & DISABLED) ||
+		bn->handlerfunc != bin_pwd)
+		return NULL;
+	    lastval = cmdoutval = 0;
+	    cmdoutpid = 0;
+	    if (physical) {
+		char *g = zgetcwd();
+		return psh_build_cmdsubst_list(g, strlen(g), 0, qt);
+	    } else {
+		const char *p = pwd ? pwd : "";
+		return psh_build_cmdsubst_list(p, strlen(p), 1, qt);
+	    }
+	}
+	if (strcmp(cmdname, "print") != 0 && strcmp(cmdname, "printf") != 0)
+	    return NULL;
+    } else {
+	return NULL;
+    }
+
+#ifdef HAVE_OPEN_MEMSTREAM
+    if (shfunctab->getnode(shfunctab, cmdname))
+	return NULL;
+    bn = (Builtin)builtintab->getnode(builtintab, cmdname);
+    if (!bn || (bn->node.flags & DISABLED) || bn->handlerfunc != bin_print)
+	return NULL;
+
+    /* Verify every argument word is pure read-only before expanding. */
+    for (int i = 1; i < argc; i++) {
+	wordcode wc = pc[4 + i];
+	if (wc & 1) {
+	    char shortarg[4];
+	    const char *raw = psh_decode_wc_str(prog->strs, wc, shortarg);
+	    if (!psh_word_is_pure_read(raw))
+		return NULL;
+	}
+    }
+
+    {
+	struct estate s;
+	LinkList args;
+	LinkNode node;
+	int htok = 0, ret;
+	char *mbuf = NULL;
+	size_t mlen = 0;
+	FILE *ms, *saved_cap;
+
+	s.prog = prog;
+	s.pc = pc + 4;
+	s.strs = prog->strs;
+	args = ecgetlist(&s, argc, EC_DUP, &htok);
+	if (errflag || !args)
+	    return NULL;
+	if (htok) {
+	    prefork(args, 0, NULL);
+	    if (errflag)
+		return NULL;
+	    for (node = firstnode(args); node; incnode(node)) {
+		char *w = (char *)getdata(node);
+		if (haswilds(w))
+		    return NULL;
+		untokenize(w);
+	    }
+	}
+	if (!psh_print_args_pure(args, bn->funcid))
+	    return NULL;
+
+	ms = open_memstream(&mbuf, &mlen);
+	if (!ms)
+	    return NULL;
+	saved_cap = psh_print_capture_fout;
+	psh_print_capture_fout = ms;
+	ret = execbuiltin(args, NULL, bn);
+	psh_print_capture_fout = saved_cap;
+	if (fclose(ms) != 0 || mlen > (size_t)(INT_MAX / 2)) {
+	    free(mbuf);
+	    return NULL;
+	}
+	lastval = cmdoutval = ret;
+	cmdoutpid = 0;
+	{
+	    LinkList retval = psh_build_cmdsubst_list(mbuf ? mbuf : "",
+						      mlen, 0, qt);
+	    free(mbuf);
+	    return retval;
+	}
+    }
+#else
+    return NULL;
+#endif
+}
+
 /* $(...) */
 
 /**/
@@ -4771,6 +6191,8 @@ getoutput(char *cmd, int qt)
 	int stream;
 	LinkList retval;
 	int readerror;
+	size_t initial_size = 64;
+	struct stat st;
 
 	singsub(&s);
 	if (errflag)
@@ -4781,12 +6203,20 @@ getoutput(char *cmd, int qt)
 	    lastval = cmdoutval = 1;
 	    return newlinklist();
 	}
-	retval = readoutput(stream, qt, &readerror);
+	if (fstat(stream, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_size > 0 && st.st_size <= (off_t)(64 * 1024 * 1024))
+	    initial_size = (size_t)st.st_size + 64;
+	retval = readoutput_sized(stream, qt, &readerror, initial_size);
 	if (readerror) {
 	  zwarn("error when reading %s: %e", s, readerror);
 	  lastval = cmdoutval = 1;
 	}
 	return retval;
+    }
+    {
+	LinkList fast = psh_try_nofork_getoutput(prog, qt);
+	if (fast)
+	    return fast;
     }
     if (mpipe(pipes) < 0) {
 	errflag |= ERRFLAG_ERROR;
@@ -4840,15 +6270,17 @@ getoutput(char *cmd, int qt)
 
 /**/
 static LinkList
-readoutput(int in, int qt, int *readerror)
+readoutput_sized(int in, int qt, int *readerror, size_t initial_size)
 {
     LinkList ret;
-    char *buf, *bufptr, *ptr, inbuf[64];
-    int bsiz, c, cnt = 0, readret;
+    char *buf, *ptr, inbuf[8192];
+    size_t bsiz, cnt = 0;
+    ssize_t readret;
     int q = queue_signal_level();
 
     ret = newlinklist();
-    ptr = buf = (char *) hcalloc(bsiz = 64);
+    bsiz = (initial_size > 64) ? initial_size : 64;
+    ptr = buf = (char *) zhalloc(bsiz);
     /*
      * We need to be sensitive to SIGCHLD else we can be
      * stuck forever with important processes unreaped.
@@ -4859,30 +6291,83 @@ readoutput(int in, int qt, int *readerror)
     dont_queue_signals();
     child_unblock();
     for (;;) {
-	readret = read(in, inbuf, 64);
+	readret = read(in, inbuf, sizeof(inbuf));
 	if (readret <= 0) {
 	    if (readret < 0 && errno == EINTR)
 		continue;
 	    else
 		break;
 	}
-	for (bufptr = inbuf; bufptr < inbuf + readret; bufptr++) {
-	    c = *bufptr;
-	    if (imeta(c)) {
-		*ptr++ = Meta;
-		c ^= 32;
-		cnt++;
-	    }
-	    if (++cnt >= bsiz) {
-		char *pp;
-		queue_signals();
-		pp = (char *) hcalloc(bsiz *= 2);
-		dont_queue_signals();
+	{
+	    const char *src = inbuf;
+	    const char *end = inbuf + readret;
+	    size_t worst_need = (size_t)readret * 2 + 2;
 
-		memcpy(pp, buf, cnt - 1);
-		ptr = (buf = pp) + cnt - 1;
+	    if (bsiz - cnt < worst_need) {
+		size_t exact_need = (size_t)readret + 2;
+		const char *scan = src;
+		while (scan < end) {
+#if defined(UINT64_MAX) && CHAR_BIT == 8
+		    while ((size_t)(end - scan) >= 8) {
+			uint64_t w;
+			memcpy(&w, scan, 8);
+			if ((w | (w - 0x0101010101010101ULL)) &
+			    0x8080808080808080ULL)
+			    break;
+			scan += 8;
+		    }
+#endif
+		    while (scan < end && !imeta(*scan))
+			scan++;
+		    if (scan < end) {
+			exact_need++;
+			scan++;
+		    }
+		}
+		if (bsiz - cnt < exact_need) {
+		    size_t old_bsiz = bsiz;
+		    size_t target = cnt + exact_need;
+		    while (bsiz < target) {
+			if (bsiz > ((size_t)-1) / 2) {
+			    bsiz = target;
+			    break;
+			}
+			bsiz *= 2;
+		    }
+		    queue_signals();
+		    buf = (char *) hrealloc(buf, old_bsiz, bsiz);
+		    dont_queue_signals();
+		    ptr = buf + cnt;
+		}
 	    }
-	    *ptr++ = c;
+
+	    while (src < end) {
+		const char *run = src;
+#if defined(UINT64_MAX) && CHAR_BIT == 8
+		while ((size_t)(end - src) >= 8) {
+		    uint64_t w;
+		    memcpy(&w, src, 8);
+		    if ((w | (w - 0x0101010101010101ULL)) &
+			0x8080808080808080ULL)
+			break;
+		    src += 8;
+		}
+#endif
+		while (src < end && !imeta(*src))
+		    src++;
+		if (src > run) {
+		    size_t n = (size_t)(src - run);
+		    memcpy(ptr, run, n);
+		    ptr += n;
+		    cnt += n;
+		}
+		if (src < end) {
+		    int c = *src++;
+		    *ptr++ = Meta;
+		    *ptr++ = (char)(c ^ 32);
+		    cnt += 2;
+		}
+	    }
 	}
     }
     child_block();
@@ -4909,6 +6394,13 @@ readoutput(int in, int qt, int *readerror)
 	}
     }
     return ret;
+}
+
+/**/
+static LinkList
+readoutput(int in, int qt, int *readerror)
+{
+    return readoutput_sized(in, qt, readerror, 64);
 }
 
 /**/
@@ -5777,6 +7269,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
 	    else
 		shf->funcdef = prog;
 	    shf->node.flags &= ~PM_UNDEFINED;
+	    psh_cmdtab_gen++;
 	    loadautofnsetfile(shf, fdir);
 	} else {
 	    VARARR(char, n, strlen(shf->node.nam) + 1);
@@ -5802,6 +7295,7 @@ loadautofn(Shfunc shf, int fksh, int autol, int current_fpath)
 	    freeeprog(prog);
 	}
 	shf->node.flags &= ~PM_UNDEFINED;
+	psh_cmdtab_gen++;
 	loadautofnsetfile(shf, fdir);
     }
     popheap();
@@ -5895,12 +7389,15 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
     useeprog(marked_prog);
 
     NEWHEAPS(funcheap) {
-	/*
-	 * Save data in heap rather than on stack to keep recursive
-	 * function cost down --- use of heap memory should be efficient
-	 * at this point.  Saving is not actually massive.
-	 */
-	Funcsave funcsave = zhalloc(sizeof(struct funcsave));
+	struct funcsave funcsave_buf;
+	Funcsave funcsave = &funcsave_buf;
+	char **pooled_pp = NULL;
+	unsigned long entry_pp_mut_gen = psh_pparams_mut_gen;
+	char *old_borrowed_argzero = psh_borrowed_argzero;
+	int opts_on_cow = 0;
+
+	funcsave->saved_opts = NULL;
+	funcsave->prev_cow = NULL;
 	funcsave->scriptname = scriptname;
 	funcsave->argv0 = NULL;
 	funcsave->breaks = breaks;
@@ -5926,7 +7423,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    memcpy(funcsave->pipestats, pipestats, bytes);
 	}
 
-	if (!strcmp(name, "TRAPEXIT")) {
+	if (name[0] == 'T' && !strcmp(name, "TRAPEXIT")) {
 	    /*
 	     * If we are executing TRAPEXIT directly, starttrapscope()
 	     * will pull the rug out from under us to ensure the
@@ -5943,7 +7440,8 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    name = shfunc->node.nam;
 	}
 
-	starttrapscope();
+	if (sigtrapped[SIGEXIT])
+	    starttrapscope();
 	startpatternscope();
 
 	pptab = pparams;
@@ -5956,92 +7454,117 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    optcind = 0;
 	}
 
-	/* We need to save the current options even if LOCALOPTIONS is *
-	 * not currently set.  That's because if it gets set in the    *
-	 * function we need to restore the original options on exit.   */
-	memcpy(funcsave->opts, opts, sizeof(opts));
+	funcsave->saved_xtrace = opts[XTRACE];
+	funcsave->saved_printexitvalue = opts[PRINTEXITVALUE];
+	funcsave->saved_localoptions = opts[LOCALOPTIONS];
+	funcsave->saved_localloops = opts[LOCALLOOPS];
+	funcsave->saved_warnnestedvar = opts[WARNNESTEDVAR];
 	funcsave->emulation = emulation;
 	funcsave->sticky = sticky;
 
-	if (sticky_emulation_differs(shfunc->sticky)) {
-	    /*
-	     * Function is marked for sticky emulation.
-	     * Enable it now.
-	     *
-	     * We deliberately do not do this if the sticky emulation
-	     * in effect is the same as that requested.  This enables
-	     * option setting naturally within emulation environments.
-	     * Note that a difference in EMULATE_FULLY (emulate with
-	     * or without -R) counts as a different environment.
-	     *
-	     * This propagates the sticky emulation to subfunctions.
-	     */
-	    sticky = sticky_emulation_dup(shfunc->sticky, 1);
-	    emulation = sticky->emulation;
-	    funcsave->restore_sticky = 1;
-	    installemulation(emulation, opts);
-	    if (sticky->n_on_opts) {
-		OptIndex *onptr;
-		for (onptr = sticky->on_opts;
-		     onptr < sticky->on_opts + sticky->n_on_opts;
-		     onptr++)
-		    opts[*onptr] = 1;
-	    }
-	    if (sticky->n_off_opts) {
-		OptIndex *offptr;
-		for (offptr = sticky->off_opts;
-		     offptr < sticky->off_opts + sticky->n_off_opts;
-		     offptr++)
-		    opts[*offptr] = 0;
-	    }
-	    /* All emulations start with pattern disables clear */
-	    clearpatterndisables();
-	} else
+	/* Defer the 200-byte opts[] copy via copy-on-write when entry itself
+	 * does not mutate any option bytes. */
+	if (opts[PRINTEXITVALUE] == 0 &&
+	    !(flags & (PM_TAGGED|PM_TAGGED_LOCAL|PM_WARNNESTED)) &&
+	    !(oflags & (PM_TAGGED_LOCAL|PM_WARNNESTED)) &&
+	    !sticky_emulation_differs(shfunc->sticky)) {
 	    funcsave->restore_sticky = 0;
+	    funcsave->prev_cow = psh_opts_cow_head;
+	    psh_opts_cow_head = funcsave;
+	    opts_on_cow = 1;
+	} else {
+	    psh_opts_cow_materialize();
+	    funcsave->saved_opts = (char *)zalloc(OPT_SIZE);
+	    memcpy(funcsave->saved_opts, opts, OPT_SIZE);
 
-	if (flags & (PM_TAGGED|PM_TAGGED_LOCAL))
-	    opts[XTRACE] = 1;
-	else if (oflags & PM_TAGGED_LOCAL) {
-	    if (shfunc->node.nam == ANONYMOUS_FUNCTION_NAME /* pointer comparison */)
-		flags |= PM_TAGGED_LOCAL;
-	    else
-		opts[XTRACE] = 0;
-	}
-	if (flags & PM_WARNNESTED)
-	    opts[WARNNESTEDVAR] = 1;
-	else if (oflags & PM_WARNNESTED) {
-	    if (shfunc->node.nam == ANONYMOUS_FUNCTION_NAME)
-		flags |= PM_WARNNESTED;
-	    else
-		opts[WARNNESTEDVAR] = 0;
+	    if (sticky_emulation_differs(shfunc->sticky)) {
+		sticky = sticky_emulation_dup(shfunc->sticky, 1);
+		emulation = sticky->emulation;
+		funcsave->restore_sticky = 1;
+		installemulation(emulation, opts);
+		if (sticky->n_on_opts) {
+		    OptIndex *onptr;
+		    for (onptr = sticky->on_opts;
+			 onptr < sticky->on_opts + sticky->n_on_opts;
+			 onptr++)
+			opts[*onptr] = 1;
+		}
+		if (sticky->n_off_opts) {
+		    OptIndex *offptr;
+		    for (offptr = sticky->off_opts;
+			 offptr < sticky->off_opts + sticky->n_off_opts;
+			 offptr++)
+			opts[*offptr] = 0;
+		}
+		/* All emulations start with pattern disables clear */
+		clearpatterndisables();
+	    } else
+		funcsave->restore_sticky = 0;
+
+	    if (flags & (PM_TAGGED|PM_TAGGED_LOCAL))
+		opts[XTRACE] = 1;
+	    else if (oflags & PM_TAGGED_LOCAL) {
+		if (shfunc->node.nam == ANONYMOUS_FUNCTION_NAME)
+		    flags |= PM_TAGGED_LOCAL;
+		else
+		    opts[XTRACE] = 0;
+	    }
+	    if (flags & PM_WARNNESTED)
+		opts[WARNNESTEDVAR] = 1;
+	    else if (oflags & PM_WARNNESTED) {
+		if (shfunc->node.nam == ANONYMOUS_FUNCTION_NAME)
+		    flags |= PM_WARNNESTED;
+		else
+		    opts[WARNNESTEDVAR] = 0;
+	    }
+	    opts[PRINTEXITVALUE] = 0;
 	}
 	funcsave->oflags = oflags;
-	/*
-	 * oflags is static, because we compare it on the next recursive
-	 * call.  Hence also we maintain a saved version for restoring
-	 * the previous value of oflags after the call.
-	 */
 	oflags = flags;
-	opts[PRINTEXITVALUE] = 0;
-	if (doshargs) {
-	    LinkNode node;
 
-	    node = firstnode(doshargs);
-	    /* The name node supplies the slot for the terminating NULL. */
-	    pparams = x = (char **) zshcalloc(sizeof *x * countlinknodes(doshargs));
-	    if (isset(FUNCTIONARGZERO)) {
-		funcsave->argv0 = argzero;
-		argzero = ztrdup(getdata(node));
+	if (doshargs) {
+	    LinkNode node = firstnode(doshargs);
+	    LinkNode argnode = node->next;
+	    int nargs = 0;
+	    LinkNode cnt;
+
+	    for (cnt = argnode; cnt && nargs <= PSH_PPARAMS_POOL_MAXARGS;
+		 cnt = cnt->next)
+		nargs++;
+	    if (nargs <= PSH_PPARAMS_POOL_MAXARGS) {
+		if (psh_pparams_pool_count > 0)
+		    pooled_pp = psh_pparams_pool[--psh_pparams_pool_count];
+		else
+		    pooled_pp = (char **)zalloc(
+			(PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
+		pparams = x = pooled_pp;
+	    } else {
+		pparams = x = (char **)zshcalloc(
+		    sizeof *x * countlinknodes(doshargs));
 	    }
-	    /* first node contains name regardless of option */
-	    node = node->next;
-	    for (; node; node = node->next, x++)
-		*x = ztrdup(getdata(node));
+	    if (isset(FUNCTIONARGZERO)) {
+		char *a0 = (char *)getdata(node);
+		funcsave->argv0 = argzero;
+		if (!(flags & PM_UNDEFINED) &&
+		    (a0 == name || strcmp(a0, name) == 0))
+		    argzero = psh_borrowed_argzero = scriptname;
+		else
+		    argzero = psh_borrowed_argzero = dupstring(a0);
+	    }
+	    for (; argnode; argnode = argnode->next, x++)
+		*x = ztrdup(getdata(argnode));
+	    *x = NULL;
 	} else {
-	    pparams = (char **) zshcalloc(sizeof *pparams);
+	    if (psh_pparams_pool_count > 0)
+		pooled_pp = psh_pparams_pool[--psh_pparams_pool_count];
+	    else
+		pooled_pp = (char **)zalloc(
+		    (PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
+	    pooled_pp[0] = NULL;
+	    pparams = pooled_pp;
 	    if (isset(FUNCTIONARGZERO)) {
 		funcsave->argv0 = argzero;
-		argzero = ztrdup(argzero);
+		argzero = psh_borrowed_argzero = dupstring(argzero);
 	    }
 	}
 	++funcdepth;
@@ -6050,7 +7573,8 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    lastval = 1;
 	    goto undoshfunc;
 	}
-	funcsave->fstack.name = dupstring(name);
+	funcsave->fstack.name = !(flags & PM_UNDEFINED) ? scriptname
+							: dupstring(name);
 	/*
 	 * The caller is whatever is immediately before on the stack,
 	 * unless we're at the top, in which case it's the script
@@ -6099,21 +7623,26 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	     * This function is forced to return.
 	     */
 	    retflag = 0;
-	    /*
-	     * The calling function isn't necessarily forced to return,
-	     * but it should be made sensitive to ERR_EXIT and
-	     * ERR_RETURN as the assumptions we made at the end of
-	     * constructs within this function no longer apply.  If
-	     * there are cases where this is not true, they need adding
-	     * to C03traps.ztst.
-	     */
 	    this_noerrexit = 0;
 	    breaks = funcsave->breaks;
 	}
-	freearray(pparams);
+	if (pooled_pp && pparams == pooled_pp &&
+	    psh_pparams_mut_gen == entry_pp_mut_gen) {
+	    for (x = pparams; *x; x++)
+		zsfree(*x);
+	    if (psh_pparams_pool_count < PSH_PPARAMS_POOL_SLOTS)
+		psh_pparams_pool[psh_pparams_pool_count++] = pooled_pp;
+	    else
+		zfree(pooled_pp,
+		      (PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
+	} else {
+	    freearray(pparams);
+	}
 	if (funcsave->argv0) {
-	    zsfree(argzero);
+	    if (argzero != psh_borrowed_argzero)
+		zsfree(argzero);
 	    argzero = funcsave->argv0;
+	    psh_borrowed_argzero = old_borrowed_argzero;
 	}
 	pparams = pptab;
 	if (!isset(POSIXBUILTINS)) {
@@ -6125,28 +7654,33 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 
 	endpatternscope();	/* before restoring old LOCALPATTERNS */
 
-	if (funcsave->restore_sticky) {
-	    /*
-	     * If we switched to an emulation environment just for
-	     * this function, we interpret the option and emulation
-	     * switch as being a firewall between environments.
-	     */
-	    memcpy(opts, funcsave->opts, sizeof(opts));
-	    emulation = funcsave->emulation;
-	    sticky = funcsave->sticky;
-	} else if (isset(LOCALOPTIONS)) {
-	    /* restore all shell options except PRIVILEGED and RESTRICTED */
-	    funcsave->opts[PRIVILEGED] = opts[PRIVILEGED];
-	    funcsave->opts[RESTRICTED] = opts[RESTRICTED];
-	    memcpy(opts, funcsave->opts, sizeof(opts));
-	    emulation = funcsave->emulation;
+	if (opts_on_cow && !funcsave->saved_opts) {
+	    /* No options were modified during this call; unlink from CoW
+	     * list and restore only the 5 frame-scoped option bytes. */
+	    psh_opts_cow_head = funcsave->prev_cow;
+	    opts[XTRACE] = funcsave->saved_xtrace;
+	    opts[PRINTEXITVALUE] = funcsave->saved_printexitvalue;
+	    opts[LOCALOPTIONS] = funcsave->saved_localoptions;
+	    opts[LOCALLOOPS] = funcsave->saved_localloops;
+	    opts[WARNNESTEDVAR] = funcsave->saved_warnnestedvar;
 	} else {
-	    /* just restore a couple. */
-	    opts[XTRACE] = funcsave->opts[XTRACE];
-	    opts[PRINTEXITVALUE] = funcsave->opts[PRINTEXITVALUE];
-	    opts[LOCALOPTIONS] = funcsave->opts[LOCALOPTIONS];
-	    opts[LOCALLOOPS] = funcsave->opts[LOCALLOOPS];
-	    opts[WARNNESTEDVAR] = funcsave->opts[WARNNESTEDVAR];
+	    if (funcsave->restore_sticky) {
+		memcpy(opts, funcsave->saved_opts, OPT_SIZE);
+		emulation = funcsave->emulation;
+		sticky = funcsave->sticky;
+	    } else if (isset(LOCALOPTIONS)) {
+		funcsave->saved_opts[PRIVILEGED] = opts[PRIVILEGED];
+		funcsave->saved_opts[RESTRICTED] = opts[RESTRICTED];
+		memcpy(opts, funcsave->saved_opts, OPT_SIZE);
+		emulation = funcsave->emulation;
+	    } else {
+		opts[XTRACE] = funcsave->saved_opts[XTRACE];
+		opts[PRINTEXITVALUE] = funcsave->saved_opts[PRINTEXITVALUE];
+		opts[LOCALOPTIONS] = funcsave->saved_opts[LOCALOPTIONS];
+		opts[LOCALLOOPS] = funcsave->saved_opts[LOCALLOOPS];
+		opts[WARNNESTEDVAR] = funcsave->saved_opts[WARNNESTEDVAR];
+	    }
+	    zfree(funcsave->saved_opts, OPT_SIZE);
 	}
 
 	if (opts[LOCALLOOPS]) {
@@ -6159,7 +7693,8 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    loops = funcsave->loops;
 	}
 
-	endtrapscope();
+	if (sigtrapped[SIGEXIT] || (savetraps && firstnode(savetraps)))
+	    endtrapscope();
 
 	if (trap_state == TRAP_STATE_PRIMED)
 	    trap_return++;

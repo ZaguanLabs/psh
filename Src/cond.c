@@ -193,6 +193,90 @@ evalcond(Estate state, char *fromtest)
 	    return 2;
 	}
     }
+    /* Zero-copy fast paths for common [[ -n / -z / == / != ]] expressions
+     * when operands are plain literals or simple scalar/int/positional params. */
+    if (!tracingcond && !fromtest && !errflag) {
+	if (ctype == 'n' || ctype == 'z') {
+	    wordcode lwc = *state->pc;
+	    char lshort[4];
+	    const char *raw = (lwc == 6 || lwc == 7) ? "" :
+		(lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+			     lshort[1] = (char)((lwc >> 11) & 0xff),
+			     lshort[2] = (char)((lwc >> 19) & 0xff),
+			     lshort[3] = '\0', lshort) :
+		(state->prog->strs + (lwc >> 2));
+	    if (!(lwc & 1)) {
+		state->pc++;
+		return (ctype == 'n') ? (!*raw) : (!!*raw);
+	    } else {
+		const char *val;
+		if (psh_peek_word_value(raw, NULL, &val, NULL, NULL)) {
+		    state->pc++;
+		    return (ctype == 'n') ? (!*val) : (!!*val);
+		}
+	    }
+	} else if ((ctype == COND_STREQ || ctype == COND_STRDEQ ||
+		    ctype == COND_STRNEQ) && isset(CASEMATCH)) {
+	    wordcode lwc = state->pc[0];
+	    wordcode rwc = state->pc[1];
+	    char *strs = state->prog->strs;
+	    char lshort[4], rshort[4], lnum[32], rnum[32];
+	    const char *lval = NULL, *rval = NULL;
+	    size_t llen = 0, rlen = 0;
+	    int l_ok = 0, r_ok = 0;
+
+	    if (!(lwc & 1)) {
+		lval = (lwc == 6) ? "" :
+		    (lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				 lshort[1] = (char)((lwc >> 11) & 0xff),
+				 lshort[2] = (char)((lwc >> 19) & 0xff),
+				 lshort[3] = '\0', lshort) :
+		    (strs + (lwc >> 2));
+		llen = strlen(lval);
+		l_ok = 1;
+	    } else {
+		const char *raw = (lwc == 7) ? "" :
+		    (lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				 lshort[1] = (char)((lwc >> 11) & 0xff),
+				 lshort[2] = (char)((lwc >> 19) & 0xff),
+				 lshort[3] = '\0', lshort) :
+		    (strs + (lwc >> 2));
+		l_ok = psh_peek_word_value(raw, NULL, &lval, &llen, lnum);
+	    }
+
+	    if (l_ok) {
+		if (!(rwc & 1)) {
+		    rval = (rwc == 6) ? "" :
+			(rwc & 2) ? (rshort[0] = (char)((rwc >> 3) & 0xff),
+				     rshort[1] = (char)((rwc >> 11) & 0xff),
+				     rshort[2] = (char)((rwc >> 19) & 0xff),
+				     rshort[3] = '\0', rshort) :
+			(strs + (rwc >> 2));
+		    rlen = strlen(rval);
+		    r_ok = 1;
+		} else {
+		    int r_quoted = 0;
+		    const char *raw = (rwc == 7) ? "" :
+			(rwc & 2) ? (rshort[0] = (char)((rwc >> 3) & 0xff),
+				     rshort[1] = (char)((rwc >> 11) & 0xff),
+				     rshort[2] = (char)((rwc >> 19) & 0xff),
+				     rshort[3] = '\0', rshort) :
+			(strs + (rwc >> 2));
+		    if (psh_peek_word_value(raw, &r_quoted, &rval, &rlen, rnum) &&
+			(r_quoted || !isset(GLOBSUBST)))
+			r_ok = 1;
+		}
+	    }
+
+	    if (l_ok && r_ok) {
+		int eq = (llen == rlen &&
+			  (llen == 0 || memcmp(lval, rval, llen) == 0));
+		state->pc += 3;
+		return !(ctype == COND_STRNEQ ? !eq : eq);
+	    }
+	}
+    }
+
     left = ecgetstr(state, EC_DUPTOK, &htok);
     if (htok) {
 	cond_subst(&left, !fromtest);
@@ -347,7 +431,7 @@ evalcond(Estate state, char *fromtest)
     case 'k':
 	return (!(dostat(left) & S_ISVTX));
     case 'n':
-	return (!strlen(left));
+	return (!*left);
     case 'o':
 	return (optison(fromtest, left));
     case 'p':
@@ -371,7 +455,7 @@ evalcond(Estate state, char *fromtest)
 	}
 	return !doaccess(left, X_OK);
     case 'z':
-	return !!(strlen(left));
+	return (!!*left);
     case 'h':
     case 'L':
 	return (!S_ISLNK(dolstat(left)));
