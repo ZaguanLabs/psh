@@ -1,5 +1,13 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc8** delivers fourteen optimization rounds (rounds 123–136) across
+startup, zero-syscall pipeline execution, command inline caching, fast `local`
+and function-frame execution, math VM array/function/goto-threaded dispatch,
+geometric scalar and array-element `+=`, no-fork pure-builtin command
+substitution, zero-copy `${param:-def}`/`$'...'`/`${var[-K,-1]}`/`case`, and
+single-pass double-quoted template interpolation.
+[rc8 release notes](Releases/1.0.0-rc8.md) · [campaign summary](Perf/summary-r123-r136.md)
+
 psh **1.0.0-rc7** adds a native zjson document index and bundles ztoml.
 [rc7 release notes](Releases/1.0.0-rc7.md)
 
@@ -15,7 +23,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc7 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc8 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

@@ -1,4 +1,4 @@
-# Compatibility policy for psh 1.0.0-rc7
+# Compatibility policy for psh 1.0.0-rc8
 
 psh aims for meaningful performance gains on **Zsh 5.9.2** while preserving
 existing behavior by default. Existing scripts working unchanged is the normal
@@ -401,7 +401,7 @@ controls introduce no installed language, module or ownership difference.
 
 | Surface | Difference and practical consequence |
 | --- | --- |
-| Program identity | Version/help text identifies psh; `psh --version` reports `psh 1.0.0-rc7 (zsh 5.9.2)`. Built-in diagnostic and prompt prefixes use `psh:` when invoked as `psh` (including `psh-*` and `rpsh`, covering `-c`, stdin/interactive errors, `SPROMPT`, `PRINTEXITVALUE`, `IGNOREEOF`, `rm *`, completion listing, and job status messages), while invoking the binary as `zsh` or under `sh`/`ksh`/`csh` `ARGV0` emulation retains upstream `zsh:`. Tools parsing the old `zsh --version` format need to use `$ZSH_VERSION` or `psh-config --zsh-version`. |
+| Program identity | Version/help text identifies psh; `psh --version` reports `psh 1.0.0-rc8 (zsh 5.9.2)`. Built-in diagnostic and prompt prefixes use `psh:` when invoked as `psh` (including `psh-*` and `rpsh`, covering `-c`, stdin/interactive errors, `SPROMPT`, `PRINTEXITVALUE`, `IGNOREEOF`, `rm *`, completion listing, and job status messages), while invoking the binary as `zsh` or under `sh`/`ksh`/`csh` `ARGV0` emulation retains upstream `zsh:`. Tools parsing the old `zsh --version` format need to use `$ZSH_VERSION` or `psh-config --zsh-version`. |
 | Language identity | `$ZSH_VERSION` remains `5.9.2`. There is no new reserved `PSH_VERSION` shell parameter. Project versioning does not replace the upstream version used by scripts and module paths. |
 | Global startup | Global startup files live under `/usr/local/psh/etc`, separately from the system Zsh configuration. Personal `.zshenv`, `.zshrc`, `.zprofile`, `.zlogin` and `.zlogout` names retain their meaning. A setup depending on system global startup content may need equivalent psh configuration. |
 | Functions and modules | Default paths are private, versioned psh paths. Bundled stock modules keep their `zsh/*` names and base version. The six added packages provide additional autoload names. Inherited `FPATH`, and user assignments to `fpath` or `module_path`, retain their usual effects. |
