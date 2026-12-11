@@ -1,11 +1,8 @@
 /*
- * pshd_watch.c — Native monotonic timers and lazy Linux inotify filesystem watcher.
+ * pshd_watch.c — Dynamic high-scale monotonic timers and lazy Linux inotify watcher.
  *
- * Both run inside pshd's single poll(2) loop with 0 idle FDs and ~0 idle PSS:
- * - Timers: one-shot or drift-free repeating, optional named debounce slot.
- * - Watchers: lazy inotify_init1(IN_NONBLOCK|IN_CLOEXEC) on first pshd_watch,
- *   optional per-watch event coalescing debounce, shared-wd reference safety,
- *   and scoped client ownership.
+ * Uses dynamically grown pointer tables (0 bytes allocated when idle, scaling
+ * up to PSHD_MAX_TIMERS / PSHD_MAX_WATCHES = 1024) wired into pshd_io (epoll/poll).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -25,7 +22,6 @@
 #endif
 
 typedef struct {
-    int active;
     int owner;
     uint32_t id;
     uint32_t flags;
@@ -39,7 +35,6 @@ typedef struct {
 } timer_ent_t;
 
 typedef struct {
-    int active;
     int owner;
     uint32_t id;
     int wd;
@@ -47,7 +42,6 @@ typedef struct {
     char *path;
     uint32_t path_len;
 
-    /* Coalescing debounce state */
     int pending;
     uint32_t pending_mask;
     int64_t flush_at_ms;
@@ -55,16 +49,44 @@ typedef struct {
     uint32_t pending_name_len;
 } watch_ent_t;
 
-static timer_ent_t timers[PSHD_MAX_TIMERS];
-static watch_ent_t watches[PSHD_MAX_WATCHES];
+static timer_ent_t **timers = NULL;
+static int timers_cap = 0;
+static int timers_count = 0;
+
+static watch_ent_t **watches = NULL;
+static int watches_cap = 0;
+static int watches_count = 0;
+
 static int inotify_fd = -1;
 
 void pshd_tw_init(void) {
-    /* Static .bss timers[]/watches[] start zeroed (active==0) on shared zero page. */
     inotify_fd = -1;
 }
 
 /* --- Timers --- */
+
+static int alloc_timer_slot(void) {
+    for (int i = 0; i < timers_cap; i++) {
+        if (!timers[i]) return i;
+    }
+    if (timers_cap >= PSHD_MAX_TIMERS) return -1;
+    int nc = timers_cap ? timers_cap * 2 : 8;
+    if (nc > PSHD_MAX_TIMERS) nc = PSHD_MAX_TIMERS;
+    timer_ent_t **nt = (timer_ent_t **)realloc(timers, (size_t)nc * sizeof(*nt));
+    if (!nt) return -1;
+    memset(nt + timers_cap, 0, (size_t)(nc - timers_cap) * sizeof(*nt));
+    int idx = timers_cap;
+    timers = nt;
+    timers_cap = nc;
+    return idx;
+}
+
+static void free_timer_slot(int i) {
+    if (i < 0 || i >= timers_cap || !timers[i]) return;
+    free(timers[i]);
+    timers[i] = NULL;
+    if (timers_count > 0) timers_count--;
+}
 
 static void emit_timer_fire(timer_ent_t *t) {
     if (!pshd_client_active(t->owner)) return;
@@ -91,28 +113,26 @@ void pshd_timer_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
         return;
     }
 
-    /* Supersede existing timer in same slot for this client */
     if (sp.slot_len > 0) {
-        for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-            if (timers[i].active && timers[i].owner == ci &&
-                timers[i].slot_len == sp.slot_len &&
-                memcmp(timers[i].slot, sp.slot, sp.slot_len) == 0) {
-                memset(&timers[i], 0, sizeof(timers[i]));
+        for (int i = 0; i < timers_cap; i++) {
+            timer_ent_t *e = timers[i];
+            if (e && e->owner == ci && e->slot_len == sp.slot_len &&
+                memcmp(e->slot, sp.slot, sp.slot_len) == 0) {
+                free_timer_slot(i);
             }
         }
     }
 
-    timer_ent_t *t = NULL;
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-        if (!timers[i].active) { t = &timers[i]; break; }
-    }
-    if (!t) {
+    int slot = alloc_timer_slot();
+    if (slot < 0) {
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "timer table full", 16);
         return;
     }
-
-    memset(t, 0, sizeof(*t));
-    t->active = 1;
+    timer_ent_t *t = (timer_ent_t *)calloc(1, sizeof(*t));
+    if (!t) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
     t->owner = ci;
     t->id = pshd_alloc_id();
     t->flags = sp.flags;
@@ -128,6 +148,8 @@ void pshd_timer_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
         t->tag[sp.tag_len] = '\0';
         t->tag_len = sp.tag_len;
     }
+    timers[slot] = t;
+    timers_count++;
 
     uint8_t ack[4];
     pshd_put_u32(ack, t->id);
@@ -136,30 +158,43 @@ void pshd_timer_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
 
 /* --- Filesystem Watchers --- */
 
-static void free_watch(watch_ent_t *w) {
-    if (!w->active) return;
+static int alloc_watch_slot(void) {
+    for (int i = 0; i < watches_cap; i++) {
+        if (!watches[i]) return i;
+    }
+    if (watches_cap >= PSHD_MAX_WATCHES) return -1;
+    int nc = watches_cap ? watches_cap * 2 : 8;
+    if (nc > PSHD_MAX_WATCHES) nc = PSHD_MAX_WATCHES;
+    watch_ent_t **nw = (watch_ent_t **)realloc(watches, (size_t)nc * sizeof(*nw));
+    if (!nw) return -1;
+    memset(nw + watches_cap, 0, (size_t)(nc - watches_cap) * sizeof(*nw));
+    int idx = watches_cap;
+    watches = nw;
+    watches_cap = nc;
+    return idx;
+}
+
+static void free_watch_slot(int idx) {
+    if (idx < 0 || idx >= watches_cap || !watches[idx]) return;
+    watch_ent_t *w = watches[idx];
+    watches[idx] = NULL;
+    if (watches_count > 0) watches_count--;
 #if defined(__linux__)
     int wd = w->wd;
-    w->active = 0;
-    w->wd = -1;
     if (inotify_fd >= 0 && wd >= 0) {
         int shared = 0;
-        for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-            if (watches[i].active && watches[i].wd == wd) { shared = 1; break; }
+        for (int i = 0; i < watches_cap; i++) {
+            if (watches[i] && watches[i]->wd == wd) { shared = 1; break; }
         }
         if (!shared) inotify_rm_watch(inotify_fd, wd);
     }
-#else
-    w->active = 0;
-    w->wd = -1;
 #endif
     free(w->path);
-    memset(w, 0, sizeof(*w));
-    w->wd = -1;
+    free(w);
 }
 
 static void emit_watch_ev(watch_ent_t *w, uint32_t mask, const char *name, uint32_t nlen) {
-    if (!w->active || !pshd_client_active(w->owner)) return;
+    if (!w || !pshd_client_active(w->owner)) return;
     uint8_t h1[12], h2[4];
     pshd_put_u32(h1 + 0, w->id);
     pshd_put_u32(h1 + 4, mask);
@@ -189,13 +224,11 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
             return;
         }
         pshd_set_cap_bit(PSHD_CAP_WATCH);
+        pshd_io_set(inotify_fd, PSHD_IO_IN, PSHD_IO_WATCH, 0);
     }
 
-    watch_ent_t *w = NULL;
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (!watches[i].active) { w = &watches[i]; break; }
-    }
-    if (!w) {
+    int slot = alloc_watch_slot();
+    if (slot < 0) {
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "watch table full", 16);
         return;
     }
@@ -219,14 +252,21 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
         return;
     }
 
-    memset(w, 0, sizeof(*w));
-    w->active = 1;
+    watch_ent_t *w = (watch_ent_t *)calloc(1, sizeof(*w));
+    if (!w) {
+        inotify_rm_watch(inotify_fd, wd);
+        free(path);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
     w->owner = ci;
     w->id = pshd_alloc_id();
     w->wd = wd;
     w->debounce_ms = sp.debounce_ms;
     w->path = path;
     w->path_len = sp.path_len;
+    watches[slot] = w;
+    watches_count++;
 
     uint8_t ack[4];
     pshd_put_u32(ack, w->id);
@@ -241,24 +281,24 @@ void pshd_watch_handle_del(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
     (void)req_id;
     if (plen != 4u) return;
     uint32_t id = pshd_get_u32(pl);
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (watches[i].active && watches[i].id == id && watches[i].owner == ci) {
-            free_watch(&watches[i]);
+    for (int i = 0; i < watches_cap; i++) {
+        if (watches[i] && watches[i]->id == id && watches[i]->owner == ci) {
+            free_watch_slot(i);
             return;
         }
     }
 }
 
 int pshd_tw_cancel(int ci, uint32_t id) {
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-        if (timers[i].active && timers[i].id == id && timers[i].owner == ci) {
-            memset(&timers[i], 0, sizeof(timers[i]));
+    for (int i = 0; i < timers_cap; i++) {
+        if (timers[i] && timers[i]->id == id && timers[i]->owner == ci) {
+            free_timer_slot(i);
             return 1;
         }
     }
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (watches[i].active && watches[i].id == id && watches[i].owner == ci) {
-            free_watch(&watches[i]);
+    for (int i = 0; i < watches_cap; i++) {
+        if (watches[i] && watches[i]->id == id && watches[i]->owner == ci) {
+            free_watch_slot(i);
             return 1;
         }
     }
@@ -266,94 +306,84 @@ int pshd_tw_cancel(int ci, uint32_t id) {
 }
 
 void pshd_tw_close_client(int ci) {
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-        if (timers[i].active && timers[i].owner == ci) {
-            memset(&timers[i], 0, sizeof(timers[i]));
-        }
+    for (int i = 0; i < timers_cap; i++) {
+        if (timers[i] && timers[i]->owner == ci) free_timer_slot(i);
     }
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (watches[i].active && watches[i].owner == ci) {
-            free_watch(&watches[i]);
-        }
+    for (int i = 0; i < watches_cap; i++) {
+        if (watches[i] && watches[i]->owner == ci) free_watch_slot(i);
     }
 }
 
 void pshd_tw_teardown_all(void) {
-    memset(timers, 0, sizeof(timers));
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (watches[i].active) free_watch(&watches[i]);
-    }
+    for (int i = 0; i < timers_cap; i++) free_timer_slot(i);
+    free(timers); timers = NULL; timers_cap = 0; timers_count = 0;
+    for (int i = 0; i < watches_cap; i++) free_watch_slot(i);
+    free(watches); watches = NULL; watches_cap = 0; watches_count = 0;
     if (inotify_fd >= 0) {
+        pshd_io_del(inotify_fd);
         close(inotify_fd);
         inotify_fd = -1;
     }
 }
 
-int pshd_timer_active_count(void) {
-    int c = 0;
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) if (timers[i].active) c++;
-    return c;
-}
-
-int pshd_watch_active_count(void) {
-    int c = 0;
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) if (watches[i].active) c++;
-    return c;
-}
+int pshd_timer_active_count(void) { return timers_count; }
+int pshd_watch_active_count(void) { return watches_count; }
 
 int pshd_tw_next_timeout_ms(int64_t now) {
     int best = -1;
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-        if (!timers[i].active) continue;
-        int64_t d = timers[i].fire_at_ms - now;
-        if (d < 0) d = 0;
-        if (best < 0 || d < best) best = (int)d;
+    if (timers_count > 0) {
+        for (int i = 0; i < timers_cap; i++) {
+            timer_ent_t *t = timers[i];
+            if (!t) continue;
+            int64_t d = t->fire_at_ms - now;
+            if (d < 0) d = 0;
+            if (best < 0 || d < best) best = (int)d;
+        }
     }
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        if (!watches[i].active || !watches[i].pending) continue;
-        int64_t d = watches[i].flush_at_ms - now;
-        if (d < 0) d = 0;
-        if (best < 0 || d < best) best = (int)d;
+    if (watches_count > 0) {
+        for (int i = 0; i < watches_cap; i++) {
+            watch_ent_t *w = watches[i];
+            if (!w || !w->pending) continue;
+            int64_t d = w->flush_at_ms - now;
+            if (d < 0) d = 0;
+            if (best < 0 || d < best) best = (int)d;
+        }
     }
     return best;
 }
 
 void pshd_tw_tick(int64_t now) {
-    for (int i = 0; i < PSHD_MAX_TIMERS; i++) {
-        timer_ent_t *t = &timers[i];
-        if (!t->active || now < t->fire_at_ms) continue;
-        t->fires++;
-        emit_timer_fire(t);
-        if (t->flags & PSHD_TIMER_REPEAT) {
-            t->fire_at_ms += (int64_t)t->delay_ms;
-            if (t->fire_at_ms <= now) t->fire_at_ms = now + (int64_t)t->delay_ms;
-        } else {
-            memset(t, 0, sizeof(*t));
+    if (timers_count > 0) {
+        for (int i = 0; i < timers_cap; i++) {
+            timer_ent_t *t = timers[i];
+            if (!t || now < t->fire_at_ms) continue;
+            t->fires++;
+            emit_timer_fire(t);
+            if (t->flags & PSHD_TIMER_REPEAT) {
+                t->fire_at_ms += (int64_t)t->delay_ms;
+                if (t->fire_at_ms <= now) t->fire_at_ms = now + (int64_t)t->delay_ms;
+            } else {
+                free_timer_slot(i);
+            }
         }
     }
-    for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-        watch_ent_t *w = &watches[i];
-        if (!w->active || !w->pending || now < w->flush_at_ms) continue;
-        uint32_t mask = w->pending_mask;
-        w->pending = 0;
-        w->pending_mask = 0;
-        emit_watch_ev(w, mask, w->pending_name, w->pending_name_len);
-        w->pending_name[0] = '\0';
-        w->pending_name_len = 0;
+    if (watches_count > 0) {
+        for (int i = 0; i < watches_cap; i++) {
+            watch_ent_t *w = watches[i];
+            if (!w || !w->pending || now < w->flush_at_ms) continue;
+            uint32_t mask = w->pending_mask;
+            w->pending = 0;
+            w->pending_mask = 0;
+            emit_watch_ev(w, mask, w->pending_name, w->pending_name_len);
+            w->pending_name[0] = '\0';
+            w->pending_name_len = 0;
+        }
     }
 }
 
-int pshd_tw_fill_poll(struct pollfd *pfds, int max_n) {
-    if (inotify_fd < 0 || max_n <= 0) return 0;
-    pfds[0].fd = inotify_fd;
-    pfds[0].events = POLLIN;
-    pfds[0].revents = 0;
-    return 1;
-}
-
-void pshd_tw_handle_poll(const struct pollfd *pfds, int n, int64_t now) {
+void pshd_tw_on_io(int64_t now) {
 #if defined(__linux__)
-    if (n <= 0 || inotify_fd < 0 || !(pfds[0].revents & POLLIN)) return;
+    if (inotify_fd < 0) return;
     char buf[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
     for (;;) {
         ssize_t len = read(inotify_fd, buf, sizeof(buf));
@@ -381,9 +411,9 @@ void pshd_tw_handle_poll(const struct pollfd *pfds, int n, int64_t now) {
             const char *name = (ev->len > 0) ? ev->name : "";
             uint32_t nlen = (uint32_t)strnlen(name, ev->len);
 
-            for (int i = 0; i < PSHD_MAX_WATCHES; i++) {
-                watch_ent_t *w = &watches[i];
-                if (!w->active || w->wd != ev->wd) continue;
+            for (int i = 0; i < watches_cap; i++) {
+                watch_ent_t *w = watches[i];
+                if (!w || w->wd != ev->wd) continue;
                 if (w->debounce_ms > 0) {
                     w->pending = 1;
                     w->pending_mask |= pm;
@@ -401,6 +431,6 @@ void pshd_tw_handle_poll(const struct pollfd *pfds, int n, int64_t now) {
         }
     }
 #else
-    (void)pfds; (void)n; (void)now;
+    (void)now;
 #endif
 }

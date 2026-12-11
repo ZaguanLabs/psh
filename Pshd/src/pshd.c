@@ -92,11 +92,11 @@ typedef struct {
 } line_buf_t;
 
 typedef struct {
-    int active;
+    int slot;
     int owner;
     uint32_t id;
     uint32_t flags;
-    char slot[PSHD_MAX_SLOT_LEN + 1];
+    char slot_name[PSHD_MAX_SLOT_LEN + 1];
 
     int debouncing;
     int64_t spawn_at_ms;
@@ -150,8 +150,11 @@ typedef struct {
     uint64_t bytes;
 } trace_entry_t;
 
-static client_t clients[PSHD_MAX_CLIENTS];
-static job_t jobs[PSHD_MAX_JOBS];
+static client_t **clients = NULL;
+static int clients_cap = 0;
+static job_t **jobs = NULL;
+static int jobs_cap = 0;
+static int jobs_count = 0;
 static uint32_t next_res_id = 1;
 static int sigchld_pipe[2] = {-1, -1};
 static uint32_t daemon_caps = 0;
@@ -205,7 +208,72 @@ void pshd_set_cap_bit(uint32_t bit) {
 }
 
 int pshd_client_active(int ci) {
-    return ci >= 0 && ci < PSHD_MAX_CLIENTS && clients[ci].active;
+    return ci >= 0 && ci < clients_cap && clients[ci] != NULL;
+}
+
+static void client_sync_io(int ci) {
+    if (!pshd_client_active(ci) || clients[ci]->fd < 0) return;
+    uint32_t mask = PSHD_IO_IN;
+    if (pshd_bq_len(&clients[ci]->outq) > 0) mask |= PSHD_IO_OUT;
+    pshd_io_set(clients[ci]->fd, mask, PSHD_IO_CLIENT, (uint32_t)ci);
+}
+
+static void job_sync_io(job_t *j) {
+    if (!j || j->debouncing) return;
+    if (j->out_fd >= 0) {
+        uint32_t mask = 0;
+        if (!j->is_bidir ||
+            (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->out_line.len >= j->max_chunk))) {
+            mask |= PSHD_IO_IN;
+        }
+        if (j->is_pty && pshd_bq_len(&j->stdin_q) > 0) mask |= PSHD_IO_OUT;
+        pshd_io_set(j->out_fd, mask, PSHD_IO_JOB_OUT, (uint32_t)j->slot);
+    }
+    if (j->err_fd >= 0) {
+        uint32_t mask = 0;
+        if (!j->is_bidir ||
+            (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->err_line.len >= j->max_chunk))) {
+            mask |= PSHD_IO_IN;
+        }
+        pshd_io_set(j->err_fd, mask, PSHD_IO_JOB_ERR, (uint32_t)j->slot);
+    }
+    if (!j->is_pty && j->in_fd >= 0) {
+        uint32_t mask = pshd_bq_len(&j->stdin_q) > 0 ? PSHD_IO_OUT : 0;
+        pshd_io_set(j->in_fd, mask, PSHD_IO_JOB_IN, (uint32_t)j->slot);
+    }
+}
+
+static int alloc_client_slot(int min_idx) {
+    for (int i = min_idx; i < clients_cap; i++) {
+        if (!clients[i]) return i;
+    }
+    if (clients_cap >= PSHD_MAX_CLIENTS) return -1;
+    int nc = clients_cap ? clients_cap * 2 : 4;
+    if (nc <= min_idx) nc = min_idx + 1;
+    if (nc > PSHD_MAX_CLIENTS) nc = PSHD_MAX_CLIENTS;
+    client_t **arr = (client_t **)realloc(clients, (size_t)nc * sizeof(*arr));
+    if (!arr) return -1;
+    memset(arr + clients_cap, 0, (size_t)(nc - clients_cap) * sizeof(*arr));
+    int idx = clients_cap > min_idx ? clients_cap : min_idx;
+    clients = arr;
+    clients_cap = nc;
+    return idx;
+}
+
+static int alloc_job_slot(void) {
+    for (int i = 0; i < jobs_cap; i++) {
+        if (!jobs[i]) return i;
+    }
+    if (jobs_cap >= PSHD_MAX_JOBS) return -1;
+    int nc = jobs_cap ? jobs_cap * 2 : 8;
+    if (nc > PSHD_MAX_JOBS) nc = PSHD_MAX_JOBS;
+    job_t **arr = (job_t **)realloc(jobs, (size_t)nc * sizeof(*arr));
+    if (!arr) return -1;
+    memset(arr + jobs_cap, 0, (size_t)(nc - jobs_cap) * sizeof(*arr));
+    int idx = jobs_cap;
+    jobs = arr;
+    jobs_cap = nc;
+    return idx;
 }
 
 void pshd_bq_free(byte_queue_t *q) {
@@ -271,7 +339,7 @@ int pshd_client_push_framev(int ci, uint32_t type, uint32_t req_id,
     if (plen > PSHD_MAX_FRAME) return -1;
     size_t total = PSHD_HDR_LEN + plen;
 
-    client_t *cl = &clients[ci];
+    client_t *cl = clients[ci];
     if (bq_reserve(&cl->outq, total, PSHD_OUTQ_LIMIT) < 0) return -1;
 
     uint8_t *dst = cl->outq.data + cl->outq.tail;
@@ -307,18 +375,23 @@ static void on_sigchld(int sig) {
 }
 
 static int client_flush_outq(int ci) {
-    client_t *cl = &clients[ci];
+    if (!pshd_client_active(ci)) return -1;
+    client_t *cl = clients[ci];
     while (pshd_bq_len(&cl->outq) > 0) {
         ssize_t w = send(cl->fd, cl->outq.data + cl->outq.head,
                          pshd_bq_len(&cl->outq), MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                client_sync_io(ci);
+                return 0;
+            }
             return -1;
         }
         if (w == 0) return -1;
         pshd_bq_consume(&cl->outq, (size_t)w);
     }
+    client_sync_io(ci);
     return 0;
 }
 
@@ -334,20 +407,26 @@ static void job_flush_stdin(job_t *j) {
                           pshd_bq_len(&j->stdin_q));
         if (w < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                job_sync_io(j);
+                return;
+            }
             pshd_bq_free(&j->stdin_q);
-            if (!j->is_pty && j->in_fd >= 0) { close(j->in_fd); j->in_fd = -1; }
+            if (!j->is_pty && j->in_fd >= 0) { pshd_io_del(j->in_fd); close(j->in_fd); j->in_fd = -1; }
             j->stdin_eof_pending = 0;
+            job_sync_io(j);
             return;
         }
-        if (w == 0) return;
+        if (w == 0) { job_sync_io(j); return; }
         pshd_bq_consume(&j->stdin_q, (size_t)w);
     }
     if (j->stdin_eof_pending && !j->is_pty && j->in_fd >= 0) {
+        pshd_io_del(j->in_fd);
         close(j->in_fd);
         j->in_fd = -1;
         j->stdin_eof_pending = 0;
     }
+    job_sync_io(j);
 }
 
 /* --- Capture buffer --- */
@@ -542,13 +621,14 @@ static void sweep_orphan_children(int kill_all_non_detached) {
         int ppid = 0, pgrp = 0;
         if (sscanf(rp + 2, "%c %d %d", &state, &ppid, &pgrp) == 3 && ppid == (int)self) {
             int keep = 0;
-            for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-                if (!jobs[i].active || jobs[i].reaped) continue;
-                if (jobs[i].pid == pid) {
-                    if (jobs[i].detached || !kill_all_non_detached) keep = 1;
+            for (int i = 0; i < jobs_cap; i++) {
+                job_t *j = jobs[i];
+                if (!j || j->reaped) continue;
+                if (j->pid == pid) {
+                    if (j->detached || !kill_all_non_detached) keep = 1;
                     break;
                 }
-                if (jobs[i].detached && jobs[i].pid > 0 && pgrp == (int)jobs[i].pid) {
+                if (j->detached && j->pid > 0 && pgrp == (int)j->pid) {
                     keep = 1;
                     break;
                 }
@@ -570,7 +650,7 @@ static void sweep_orphan_children(int kill_all_non_detached) {
 static void record_trace(const job_t *j, uint32_t dflags) {
     trace_entry_t *e = &trace_ring[trace_head];
     e->id = j->id;
-    snprintf(e->slot, sizeof(e->slot), "%.23s", j->slot);
+    snprintf(e->slot, sizeof(e->slot), "%.23s", j->slot_name);
     e->duration_ms = j->began_ms > 0 ? (pshd_now_ms() - j->began_ms) : 0;
     e->exit_code = (uint32_t)(j->timed_out ? 124 : (j->cancelled ? 130 : j->exit_code));
     e->flags = dflags;
@@ -580,9 +660,15 @@ static void record_trace(const job_t *j, uint32_t dflags) {
 }
 
 static void job_free(job_t *j) {
-    if (j->out_fd >= 0) close(j->out_fd);
-    if (j->err_fd >= 0) close(j->err_fd);
-    if (j->in_fd >= 0) close(j->in_fd);
+    if (!j) return;
+    int slot = j->slot;
+    if (slot >= 0 && slot < jobs_cap && jobs[slot] == j) {
+        jobs[slot] = NULL;
+        if (jobs_count > 0) jobs_count--;
+    }
+    if (j->out_fd >= 0) { pshd_io_del(j->out_fd); close(j->out_fd); }
+    if (j->err_fd >= 0) { pshd_io_del(j->err_fd); close(j->err_fd); }
+    if (j->in_fd >= 0)  { pshd_io_del(j->in_fd);  close(j->in_fd); }
     if (j->out_file_fd >= 0) close(j->out_file_fd);
     free(j->deferred_pl);
     free(j->out_line.buf);
@@ -590,12 +676,7 @@ static void job_free(job_t *j) {
     pshd_bq_free(&j->stdin_q);
     capture_free(&j->out);
     capture_free(&j->err);
-    memset(j, 0, sizeof(*j));
-    j->out_fd = -1;
-    j->err_fd = -1;
-    j->in_fd  = -1;
-    j->out_file_fd = -1;
-    j->out_file_fd = -1;
+    free(j);
 }
 
 static int job_io_closed(const job_t *j) {
@@ -673,7 +754,7 @@ static void maybe_emit_progress(job_t *j, int64_t now) {
 }
 
 static void cancel_job(job_t *j, int graceful, int silent) {
-    if (!j->active) return;
+    if (!j) return;
     if (silent) j->silent_cancel = 1;
     if (j->debouncing) {
         stat_cancelled++;
@@ -696,10 +777,10 @@ static void cancel_job(job_t *j, int graceful, int silent) {
     }
     pshd_bq_free(&j->stdin_q);
     j->stdin_eof_pending = 0;
-    if (j->in_fd >= 0) { close(j->in_fd); j->in_fd = -1; }
+    if (j->in_fd >= 0) { pshd_io_del(j->in_fd); close(j->in_fd); j->in_fd = -1; }
     if (j->silent_cancel) {
-        if (j->out_fd >= 0) { close(j->out_fd); j->out_fd = -1; }
-        if (j->err_fd >= 0) { close(j->err_fd); j->err_fd = -1; }
+        if (j->out_fd >= 0) { pshd_io_del(j->out_fd); close(j->out_fd); j->out_fd = -1; }
+        if (j->err_fd >= 0) { pshd_io_del(j->err_fd); close(j->err_fd); j->err_fd = -1; }
         if (j->reaped) job_free(j);
     } else if (j->reaped && job_io_closed(j)) {
         emit_job_done(j);
@@ -907,6 +988,7 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
     for (uint32_t i = 0; i < sp->env_count; i++) free(env_strs[i]);
     for (uint32_t i = 0; i < sp->argc; i++) free(argv[i]);
     free(cwd);
+    job_sync_io(j);
     return 0;
 
 fail_fds:
@@ -936,9 +1018,9 @@ static void drain_sigchld_and_reap(void) {
         if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) < 0 || si.si_pid <= 0) break;
         pid_t pid = si.si_pid;
         job_t *matched = NULL;
-        for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-            if (jobs[i].active && !jobs[i].debouncing && jobs[i].pid == pid) {
-                matched = &jobs[i];
+        for (int i = 0; i < jobs_cap; i++) {
+            if (jobs[i] && !jobs[i]->debouncing && jobs[i]->pid == pid) {
+                matched = jobs[i];
                 break;
             }
         }
@@ -955,7 +1037,7 @@ static void drain_sigchld_and_reap(void) {
             else matched->exit_code = 1;
             pshd_bq_free(&matched->stdin_q);
             matched->stdin_eof_pending = 0;
-            if (matched->in_fd >= 0) { close(matched->in_fd); matched->in_fd = -1; }
+            if (matched->in_fd >= 0) { pshd_io_del(matched->in_fd); close(matched->in_fd); matched->in_fd = -1; }
             if (job_io_closed(matched)) {
                 if (matched->silent_cancel) job_free(matched);
                 else emit_job_done(matched);
@@ -965,19 +1047,20 @@ static void drain_sigchld_and_reap(void) {
 }
 
 static job_t *find_owned_job(int ci, uint32_t jid) {
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (jobs[i].active && jobs[i].id == jid && jobs[i].owner == ci) return &jobs[i];
+    for (int i = 0; i < jobs_cap; i++) {
+        if (jobs[i] && jobs[i]->id == jid && jobs[i]->owner == ci) return jobs[i];
     }
     return NULL;
 }
 
 static void close_client(int ci) {
-    client_t *cl = &clients[ci];
-    if (!cl->active) return;
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (jobs[i].active && jobs[i].owner == ci) {
-            if (!jobs[i].detached) cancel_job(&jobs[i], 0, 1);
-            else jobs[i].owner = -1;
+    if (!pshd_client_active(ci)) return;
+    client_t *cl = clients[ci];
+    clients[ci] = NULL;
+    for (int i = 0; i < jobs_cap; i++) {
+        if (jobs[i] && jobs[i]->owner == ci) {
+            if (!jobs[i]->detached) cancel_job(jobs[i], 0, 1);
+            else jobs[i]->owner = -1;
         }
     }
     pshd_sock_close_client(ci);
@@ -986,10 +1069,8 @@ static void close_client(int ci) {
     if (cl->inf.pending_fd >= 0) close(cl->inf.pending_fd);
     free(cl->inf.pl);
     pshd_bq_free(&cl->outq);
-    if (cl->fd >= 0) close(cl->fd);
-    memset(cl, 0, sizeof(*cl));
-    cl->fd = -1;
-    cl->inf.pending_fd = -1;
+    if (cl->fd >= 0) { pshd_io_del(cl->fd); close(cl->fd); }
+    free(cl);
 }
 
 static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
@@ -1000,27 +1081,28 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     }
 
     if (sp.slot_len > 0) {
-        for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-            if (jobs[i].active && jobs[i].owner == ci && !jobs[i].cancelled &&
-                strlen(jobs[i].slot) == sp.slot_len &&
-                memcmp(jobs[i].slot, sp.slot, sp.slot_len) == 0) {
-                cancel_job(&jobs[i], 0, 1);
+        for (int i = 0; i < jobs_cap; i++) {
+            job_t *e = jobs[i];
+            if (e && e->owner == ci && !e->cancelled &&
+                strlen(e->slot_name) == sp.slot_len &&
+                memcmp(e->slot_name, sp.slot, sp.slot_len) == 0) {
+                cancel_job(e, 0, 1);
             }
         }
     }
 
-    int idx = -1;
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (!jobs[i].active) { idx = i; break; }
-    }
+    int idx = alloc_job_slot();
     if (idx < 0) {
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "job table full", 14);
         return;
     }
 
-    job_t *j = &jobs[idx];
-    memset(j, 0, sizeof(*j));
-    j->active = 1;
+    job_t *j = (job_t *)calloc(1, sizeof(*j));
+    if (!j) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "out of memory", 13);
+        return;
+    }
+    j->slot = idx;
     j->owner = ci;
     j->id = pshd_alloc_id();
     j->flags = sp.flags;
@@ -1028,9 +1110,11 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     j->err_fd = -1;
     j->in_fd  = -1;
     j->out_file_fd = -1;
+    jobs[idx] = j;
+    jobs_count++;
     if (sp.slot_len > 0) {
-        memcpy(j->slot, sp.slot, sp.slot_len);
-        j->slot[sp.slot_len] = '\0';
+        memcpy(j->slot_name, sp.slot, sp.slot_len);
+        j->slot_name[sp.slot_len] = '\0';
     }
     if (!(sp.flags & PSHD_JOB_STREAM_BIDIR)) {
         int spill = (sp.flags & PSHD_JOB_SPILL_FULL) != 0;
@@ -1071,28 +1155,32 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
 }
 
 static void handle_add_client(int ci, uint32_t req_id, int new_fd) {
-    if (!clients[ci].is_primary || new_fd < 0) {
+    if (!pshd_client_active(ci) || !clients[ci]->is_primary || new_fd < 0) {
         if (new_fd >= 0) close(new_fd);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "lease denied", 12);
         return;
     }
-    int slot = -1;
-    for (int i = 1; i < PSHD_MAX_CLIENTS; i++) {
-        if (!clients[i].active) { slot = i; break; }
-    }
+    int slot = alloc_client_slot(1);
     if (slot < 0) {
         close(new_fd);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "client table full", 17);
         return;
     }
+    client_t *cl = (client_t *)calloc(1, sizeof(*cl));
+    if (!cl) {
+        close(new_fd);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "out of memory", 13);
+        return;
+    }
     pshd_set_cloexec(new_fd);
     pshd_set_nonblock(new_fd);
     pshd_set_nosigpipe(new_fd);
-    memset(&clients[slot], 0, sizeof(clients[slot]));
-    clients[slot].active = 1;
-    clients[slot].is_primary = 0;
-    clients[slot].fd = new_fd;
-    clients[slot].inf.pending_fd = -1;
+    cl->active = 1;
+    cl->is_primary = 0;
+    cl->fd = new_fd;
+    cl->inf.pending_fd = -1;
+    clients[slot] = cl;
+    client_sync_io(slot);
 
     uint8_t ack[4];
     pshd_put_u32(ack, (uint32_t)slot);
@@ -1101,14 +1189,14 @@ static void handle_add_client(int ci, uint32_t req_id, int new_fd) {
 
 static void handle_stats(int ci, uint32_t req_id) {
     int active = 0, debouncing = 0, active_clients = 0;
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (jobs[i].active) {
+    for (int i = 0; i < jobs_cap; i++) {
+        if (jobs[i]) {
             active++;
-            if (jobs[i].debouncing) debouncing++;
+            if (jobs[i]->debouncing) debouncing++;
         }
     }
-    for (int i = 0; i < PSHD_MAX_CLIENTS; i++) {
-        if (clients[i].active) active_clients++;
+    for (int i = 0; i < clients_cap; i++) {
+        if (clients[i]) active_clients++;
     }
     long pss_kb = 0, priv_dirty_kb = 0;
 #if defined(__linux__)
@@ -1136,18 +1224,18 @@ static void handle_stats(int ci, uint32_t req_id) {
     char buf[2048];
     int n = snprintf(
         buf, sizeof(buf),
-        "pid=%d clients=%d active=%d debouncing=%d socks=%d http=%d timers=%d watches=%d open_fds=%d caps=%u "
+        "pid=%d clients=%d active=%d debouncing=%d socks=%d http=%d ws=%d timers=%d watches=%d open_fds=%d caps=%u "
         "submitted=%llu completed=%llu cancelled=%llu timed_out=%llu "
         "pss_kb=%ld priv_dirty_kb=%ld",
         (int)getpid(), active_clients, active, debouncing,
-        pshd_sock_active_count(), pshd_http_active_count(),
+        pshd_sock_active_count(), pshd_http_active_count(), pshd_ws_active_count(),
         pshd_timer_active_count(), pshd_watch_active_count(),
         open_fds, daemon_caps,
         (unsigned long long)stat_submitted, (unsigned long long)stat_completed,
         (unsigned long long)stat_cancelled, (unsigned long long)stat_timed_out,
         pss_kb, priv_dirty_kb
     );
-    if (clients[ci].is_primary && trace_count > 0 && n > 0 && (size_t)n < sizeof(buf) - 64) {
+    if (pshd_client_active(ci) && clients[ci]->is_primary && trace_count > 0 && n > 0 && (size_t)n < sizeof(buf) - 64) {
         size_t start = (trace_head + TRACE_RING_SIZE - trace_count) % TRACE_RING_SIZE;
         for (size_t k = 0; k < trace_count; k++) {
             const trace_entry_t *e = &trace_ring[(start + k) % TRACE_RING_SIZE];
@@ -1209,6 +1297,7 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
                         flush_bidir_lines(j, &j->out_line, 0, 0);
                         flush_bidir_lines(j, &j->err_line, 1, 0);
                     }
+                    job_sync_io(j);
                 } else {
                     uint64_t next = (uint64_t)j->progress_credits + (uint64_t)add;
                     j->progress_credits = next > PSHD_MAX_CAPTURE ? PSHD_MAX_CAPTURE : (uint32_t)next;
@@ -1265,8 +1354,17 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
         break;
     case PSHD_MSG_HTTP_REQ:
         pshd_http_handle_req(ci, req_id, pl, plen);
-        /* Wipe HTTP request payload (may contain Authorization/API headers) before free */
         pshd_secure_wipe(pl, plen);
+        break;
+    case PSHD_MSG_WS_OPEN:
+        pshd_ws_handle_open(ci, req_id, pl, plen);
+        pshd_secure_wipe(pl, plen);
+        break;
+    case PSHD_MSG_WS_SEND:
+        pshd_ws_handle_send(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_WS_CLOSE:
+        pshd_ws_handle_close(ci, req_id, pl, plen);
         break;
     case PSHD_MSG_TIMER_ADD:
         pshd_timer_handle_add(ci, req_id, pl, plen);
@@ -1318,7 +1416,8 @@ static ssize_t recv_with_fd(int fd, void *buf, size_t len, int *out_fd) {
 }
 
 static int pump_client_read(int ci) {
-    client_t *cl = &clients[ci];
+    if (!pshd_client_active(ci)) return -1;
+    client_t *cl = clients[ci];
     in_frame_t *f = &cl->inf;
     for (;;) {
         if (f->hdr_got < PSHD_HDR_LEN) {
@@ -1362,22 +1461,27 @@ static int pump_client_read(int ci) {
 }
 
 static void teardown_all_and_exit(void) {
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (jobs[i].active && !jobs[i].debouncing && !jobs[i].detached &&
-            jobs[i].pid > 0 && !jobs[i].reaped) {
-            kill(-jobs[i].pid, SIGKILL);
+    for (int i = 0; i < jobs_cap; i++) {
+        job_t *j = jobs[i];
+        if (j && !j->debouncing && !j->detached && j->pid > 0 && !j->reaped) {
+            kill(-j->pid, SIGKILL);
         }
     }
     sweep_orphan_children(1);
-    for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-        if (jobs[i].active) job_free(&jobs[i]);
+    for (int i = 0; i < jobs_cap; i++) {
+        if (jobs[i]) job_free(jobs[i]);
     }
+    free(jobs); jobs = NULL; jobs_cap = 0; jobs_count = 0;
     pshd_sock_teardown_all();
     pshd_http_teardown_all();
     pshd_tw_teardown_all();
-    for (int i = 0; i < PSHD_MAX_CLIENTS; i++) {
-        if (clients[i].active) close_client(i);
+    for (int i = 0; i < clients_cap; i++) {
+        if (clients[i]) close_client(i);
     }
+    free(clients); clients = NULL; clients_cap = 0;
+    if (sigchld_pipe[0] >= 0) { pshd_io_del(sigchld_pipe[0]); close(sigchld_pipe[0]); }
+    if (sigchld_pipe[1] >= 0) close(sigchld_pipe[1]);
+    pshd_io_teardown();
     _exit(0);
 }
 
@@ -1477,12 +1581,14 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
             if (j->is_bidir && (j->flags & PSHD_JOB_LINE_MODE)) {
                 flush_bidir_lines(j, lb, stream_idx, 1);
             }
+            pshd_io_del(*fd_ptr);
             close(*fd_ptr);
             *fd_ptr = -1;
             break;
         } else {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            pshd_io_del(*fd_ptr);
             close(*fd_ptr);
             *fd_ptr = -1;
             break;
@@ -1491,6 +1597,8 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
     if (j->reaped && job_io_closed(j)) {
         if (j->silent_cancel) job_free(j);
         else emit_job_done(j);
+    } else {
+        job_sync_io(j);
     }
 }
 
@@ -1528,11 +1636,7 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
         }
     }
 
-    /* Keep unused .bss tables on kernel shared zero page (0 bytes Private_Dirty). */
-    pshd_sock_init();
-    pshd_http_init();
-    pshd_tw_init();
-
+    /* Move primary_fd to PRIMARY_FD BEFORE creating epoll/pipes so FD 3 is never clobbered. */
     if (primary_fd != PRIMARY_FD) {
         if (dup2(primary_fd, PRIMARY_FD) < 0) _exit(1);
         close(primary_fd);
@@ -1540,14 +1644,25 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
     pshd_set_cloexec(PRIMARY_FD);
     pshd_set_nonblock(PRIMARY_FD);
     pshd_set_nosigpipe(PRIMARY_FD);
-    clients[0].active = 1;
-    clients[0].is_primary = 1;
-    clients[0].fd = PRIMARY_FD;
-    clients[0].inf.pending_fd = -1;
+
+    pshd_io_init();
+    pshd_sock_init();
+    pshd_http_init();
+    pshd_tw_init();
+
+    if (alloc_client_slot(0) != 0) _exit(1);
+    clients[0] = (client_t *)calloc(1, sizeof(client_t));
+    if (!clients[0]) _exit(1);
+    clients[0]->active = 1;
+    clients[0]->is_primary = 1;
+    clients[0]->fd = PRIMARY_FD;
+    clients[0]->inf.pending_fd = -1;
+    client_sync_io(0);
 
     if (pipe(sigchld_pipe) < 0) _exit(1);
     pshd_set_cloexec(sigchld_pipe[0]); pshd_set_nonblock(sigchld_pipe[0]);
     pshd_set_cloexec(sigchld_pipe[1]); pshd_set_nonblock(sigchld_pipe[1]);
+    pshd_io_set(sigchld_pipe[0], PSHD_IO_IN, PSHD_IO_SIGCHLD, 0);
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1557,182 +1672,156 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
 }
 
 static void run_event_loop(void) {
+    pshd_io_ev_t evs[128];
     for (;;) {
         int64_t now = pshd_now_ms();
         pshd_tw_tick(now);
+        pshd_http_tick(now);
         int timeout_ms = pshd_http_next_timeout_ms(now);
         int tw_to = pshd_tw_next_timeout_ms(now);
         if (tw_to >= 0 && (timeout_ms < 0 || tw_to < timeout_ms)) timeout_ms = tw_to;
 
-        for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-            job_t *j = &jobs[i];
-            if (!j->active) continue;
+        if (jobs_count > 0) {
+            for (int i = 0; i < jobs_cap; i++) {
+                job_t *j = jobs[i];
+                if (!j) continue;
 
-            if (j->debouncing) {
-                if (now >= j->spawn_at_ms) {
-                    pshd_submit_spec_t sp;
-                    uint8_t *dpl = j->deferred_pl;
-                    uint32_t dplen = j->deferred_plen;
-                    j->deferred_pl = NULL;
-                    j->deferred_plen = 0;
-                    if (pshd_parse_submit(dpl, dplen, &sp) < 0 || spawn_job_from_spec(j, &sp) < 0) {
+                if (j->debouncing) {
+                    if (now >= j->spawn_at_ms) {
+                        pshd_submit_spec_t sp;
+                        uint8_t *dpl = j->deferred_pl;
+                        uint32_t dplen = j->deferred_plen;
+                        j->deferred_pl = NULL;
+                        j->deferred_plen = 0;
+                        if (pshd_parse_submit(dpl, dplen, &sp) < 0 || spawn_job_from_spec(j, &sp) < 0) {
+                            free(dpl);
+                            j->debouncing = 0;
+                            j->spawn_err = 1;
+                            j->exit_code = 127;
+                            emit_job_done(j);
+                            continue;
+                        }
                         free(dpl);
-                        j->debouncing = 0;
-                        j->spawn_err = 1;
-                        j->exit_code = 127;
-                        emit_job_done(j);
+                    } else {
+                        int64_t d = j->spawn_at_ms - now;
+                        if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
                         continue;
                     }
-                    free(dpl);
-                } else {
-                    int64_t d = j->spawn_at_ms - now;
-                    if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
-                    continue;
                 }
-            }
 
-            if (!j->reaped) {
-                if (j->kill_at_ms > 0) {
-                    if (now >= j->kill_at_ms) {
-                        kill(-j->pid, SIGKILL);
-                        sweep_orphan_children(0);
-                        j->kill_at_ms = 0;
-                    } else {
-                        int64_t d = j->kill_at_ms - now;
-                        if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
-                    }
-                } else if (j->deadline_ms > 0 && !j->timed_out) {
-                    if (now >= j->deadline_ms) {
-                        j->timed_out = 1;
-                        kill(-j->pid, SIGTERM);
-                        j->kill_at_ms = now + (int64_t)j->grace_ms;
-                        int64_t d = j->kill_at_ms - now;
-                        if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
-                    } else {
-                        int64_t d = j->deadline_ms - now;
-                        if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
+                if (!j->reaped) {
+                    if (j->kill_at_ms > 0) {
+                        if (now >= j->kill_at_ms) {
+                            kill(-j->pid, SIGKILL);
+                            sweep_orphan_children(0);
+                            j->kill_at_ms = 0;
+                        } else {
+                            int64_t d = j->kill_at_ms - now;
+                            if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
+                        }
+                    } else if (j->deadline_ms > 0 && !j->timed_out) {
+                        if (now >= j->deadline_ms) {
+                            j->timed_out = 1;
+                            kill(-j->pid, SIGTERM);
+                            j->kill_at_ms = now + (int64_t)j->grace_ms;
+                            int64_t d = j->kill_at_ms - now;
+                            if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
+                        } else {
+                            int64_t d = j->deadline_ms - now;
+                            if (timeout_ms < 0 || d < timeout_ms) timeout_ms = (int)d;
+                        }
                     }
                 }
             }
         }
 
-        enum {
-            K_SIGCHLD = 0, K_CLIENT = 1,
-            K_JOB_OUT = 2, K_JOB_ERR = 3, K_JOB_IN = 4,
-        };
-        enum { MAX_CORE_FDS = 1 + PSHD_MAX_CLIENTS + PSHD_MAX_JOBS * 3 };
-        enum { MAX_ALL_FDS = MAX_CORE_FDS + PSHD_MAX_SOCKS + 128 + 2 };
-        struct pollfd pfds[MAX_ALL_FDS];
-        int pkind[MAX_CORE_FDS];
-        int pidx[MAX_CORE_FDS];
-        int sock_tags[PSHD_MAX_SOCKS];
-        int http_tags[128];
-        int ncore = 0;
-
-        pfds[ncore].fd = sigchld_pipe[0];
-        pfds[ncore].events = POLLIN;
-        pkind[ncore] = K_SIGCHLD; pidx[ncore] = 0; ncore++;
-
-        for (int i = 0; i < PSHD_MAX_CLIENTS; i++) {
-            if (!clients[i].active) continue;
-            pfds[ncore].fd = clients[i].fd;
-            pfds[ncore].events = POLLIN | (pshd_bq_len(&clients[i].outq) > 0 ? POLLOUT : 0);
-            pkind[ncore] = K_CLIENT; pidx[ncore] = i; ncore++;
-        }
-
-        for (int i = 0; i < PSHD_MAX_JOBS; i++) {
-            job_t *j = &jobs[i];
-            if (!j->active || j->debouncing) continue;
-            if (j->out_fd >= 0) {
-                short ev = 0;
-                if (!j->is_bidir || (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->out_line.len >= j->max_chunk))) {
-                    ev |= POLLIN;
+        /* Flush any pending outbound frames (e.g. timer/timeout notifications) before sleeping */
+        for (int i = 0; i < clients_cap; i++) {
+            if (clients[i] && pshd_bq_len(&clients[i]->outq) > 0) {
+                if (client_flush_outq(i) < 0) {
+                    if (clients[i]->is_primary) teardown_all_and_exit();
+                    close_client(i);
                 }
-                if (j->is_pty && pshd_bq_len(&j->stdin_q) > 0) ev |= POLLOUT;
-                if (ev) {
-                    pfds[ncore].fd = j->out_fd; pfds[ncore].events = ev;
-                    pkind[ncore] = K_JOB_OUT; pidx[ncore] = i; ncore++;
-                }
-            }
-            if (j->err_fd >= 0) {
-                if (!j->is_bidir || (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->err_line.len >= j->max_chunk))) {
-                    pfds[ncore].fd = j->err_fd; pfds[ncore].events = POLLIN;
-                    pkind[ncore] = K_JOB_ERR; pidx[ncore] = i; ncore++;
-                }
-            }
-            if (!j->is_pty && j->in_fd >= 0 && pshd_bq_len(&j->stdin_q) > 0) {
-                pfds[ncore].fd = j->in_fd; pfds[ncore].events = POLLOUT;
-                pkind[ncore] = K_JOB_IN; pidx[ncore] = i; ncore++;
             }
         }
 
-        int nsock = pshd_sock_fill_poll(pfds + ncore, sock_tags, PSHD_MAX_SOCKS);
-        int nhttp = pshd_http_fill_poll(pfds + ncore + nsock, http_tags, 128);
-        int ntw   = pshd_tw_fill_poll(pfds + ncore + nsock + nhttp, 2);
-        int nfds  = ncore + nsock + nhttp + ntw;
-
-        int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
-        if (pr < 0) {
+        int nev = pshd_io_wait(evs, 128, timeout_ms);
+        if (nev < 0) {
             if (errno == EINTR) continue;
             teardown_all_and_exit();
         }
 
         now = pshd_now_ms();
 
-        for (int k = 0; k < ncore; k++) {
-            short rev = pfds[k].revents;
-            if (!rev) continue;
-            int idx = pidx[k];
-            switch (pkind[k]) {
-            case K_SIGCHLD:
+        for (int k = 0; k < nev; k++) {
+            uint32_t rev = evs[k].revents;
+            uint32_t idx = evs[k].idx;
+            switch (evs[k].kind) {
+            case PSHD_IO_SIGCHLD:
                 drain_sigchld_and_reap();
                 break;
-            case K_JOB_OUT:
-                if (jobs[idx].active) {
-                    if ((rev & POLLOUT) && jobs[idx].is_pty && pshd_bq_len(&jobs[idx].stdin_q) > 0) {
-                        job_flush_stdin(&jobs[idx]);
+            case PSHD_IO_JOB_OUT:
+                if ((int)idx < jobs_cap && jobs[idx]) {
+                    job_t *j = jobs[idx];
+                    if ((rev & PSHD_IO_OUT) && j->is_pty && pshd_bq_len(&j->stdin_q) > 0) {
+                        job_flush_stdin(j);
                     }
-                    if ((rev & (POLLIN | POLLHUP | POLLERR)) && jobs[idx].out_fd >= 0) {
-                        drain_job_fd(&jobs[idx], &jobs[idx].out_fd, &jobs[idx].out, &jobs[idx].out_line, 0, now);
+                    if ((int)idx < jobs_cap && jobs[idx] == j &&
+                        (rev & (PSHD_IO_IN | PSHD_IO_HUP | PSHD_IO_ERR)) && j->out_fd >= 0) {
+                        drain_job_fd(j, &j->out_fd, &j->out, &j->out_line, 0, now);
                     }
                 }
                 break;
-            case K_JOB_ERR:
-                if (jobs[idx].active && jobs[idx].err_fd >= 0) {
-                    drain_job_fd(&jobs[idx], &jobs[idx].err_fd, &jobs[idx].err, &jobs[idx].err_line, 1, now);
+            case PSHD_IO_JOB_ERR:
+                if ((int)idx < jobs_cap && jobs[idx] && jobs[idx]->err_fd >= 0) {
+                    drain_job_fd(jobs[idx], &jobs[idx]->err_fd, &jobs[idx]->err, &jobs[idx]->err_line, 1, now);
                 }
                 break;
-            case K_JOB_IN:
-                if (jobs[idx].active) job_flush_stdin(&jobs[idx]);
+            case PSHD_IO_JOB_IN:
+                if ((int)idx < jobs_cap && jobs[idx]) job_flush_stdin(jobs[idx]);
                 break;
-            case K_CLIENT:
-                if (!clients[idx].active) break;
-                if (rev & (POLLIN | POLLHUP | POLLERR)) {
-                    if (pump_client_read(idx) < 0) {
-                        if (clients[idx].is_primary) teardown_all_and_exit();
-                        close_client(idx);
+            case PSHD_IO_CLIENT: {
+                int ci = (int)idx;
+                if (!pshd_client_active(ci)) break;
+                if (rev & (PSHD_IO_IN | PSHD_IO_HUP | PSHD_IO_ERR)) {
+                    if (pump_client_read(ci) < 0) {
+                        if (clients[ci]->is_primary) teardown_all_and_exit();
+                        close_client(ci);
                         break;
                     }
                 }
-                if (clients[idx].active && pshd_bq_len(&clients[idx].outq) > 0) {
-                    if (client_flush_outq(idx) < 0) {
-                        if (clients[idx].is_primary) teardown_all_and_exit();
-                        close_client(idx);
+                if (pshd_client_active(ci) && pshd_bq_len(&clients[ci]->outq) > 0) {
+                    if (client_flush_outq(ci) < 0) {
+                        if (clients[ci]->is_primary) teardown_all_and_exit();
+                        close_client(ci);
                     }
                 }
                 break;
             }
+            case PSHD_IO_SOCK:
+                pshd_sock_on_io(idx, rev);
+                break;
+            case PSHD_IO_HTTP:
+                pshd_http_on_io(evs[k].fd, rev);
+                break;
+            case PSHD_IO_WS:
+                pshd_ws_on_io(idx, rev);
+                break;
+            case PSHD_IO_WATCH:
+                pshd_tw_on_io(now);
+                break;
+            default:
+                break;
+            }
         }
 
-        if (nsock > 0) pshd_sock_handle_poll(pfds + ncore, sock_tags, nsock);
-        pshd_http_handle_poll(pfds + ncore + nsock, http_tags, nhttp, now);
-        if (ntw > 0) pshd_tw_handle_poll(pfds + ncore + nsock + nhttp, ntw, now);
+        pshd_http_tick(now);
         pshd_tw_tick(now);
 
-        for (int i = 0; i < PSHD_MAX_CLIENTS; i++) {
-            if (clients[i].active && pshd_bq_len(&clients[i].outq) > 0) {
+        for (int i = 0; i < clients_cap; i++) {
+            if (clients[i] && pshd_bq_len(&clients[i]->outq) > 0) {
                 if (client_flush_outq(i) < 0) {
-                    if (clients[i].is_primary) teardown_all_and_exit();
+                    if (clients[i]->is_primary) teardown_all_and_exit();
                     close_client(i);
                 }
             }

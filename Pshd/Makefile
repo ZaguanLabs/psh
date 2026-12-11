@@ -10,7 +10,7 @@ else
   PSHD_LIBS :=
 endif
 
-PSHD_SRCS := src/pshd.c src/pshd_sock.c src/pshd_http.c src/pshd_watch.c
+PSHD_SRCS := src/pshd.c src/pshd_io.c src/pshd_sock.c src/pshd_http.c src/pshd_watch.c
 PSHD_HDRS := include/pshd_proto.h src/pshd_internal.h src/utf8_ansi.h
 
 .PHONY: all pshd module fuzz test clean

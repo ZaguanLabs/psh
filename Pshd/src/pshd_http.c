@@ -1,17 +1,15 @@
 /*
- * pshd_http.c — Lazy-dlopen libcurl (curl_multi_socket_action) async HTTP/SSE engine.
+ * pshd_http.c — Lazy-dlopen libcurl async HTTP/SSE & WebSocket engine on pshd_io (epoll/poll).
  *
  * Key properties:
  * - Zero link-time libcurl dependency and 0 bytes PSS overhead if unused.
- * - On first PSHD_MSG_HTTP_REQ, lazily dlopen()s libcurl.so.4 (or libcurl.so /
- *   libcurl.4.dylib on macOS) and integrates curl sockets directly into pshd's
- *   single-threaded poll(2) loop via CURLMOPT_SOCKETFUNCTION + TIMERFUNCTION.
- * - Credential hygiene: request headers (Authorization, API keys) and body are
- *   never placed in environ and are wiped with pshd_secure_wipe() immediately
- *   when the transfer finishes, cancels, or errors.
- * - Supports buffered responses, raw streaming chunks, line-delimited SSE streams
- *   with true TCP backpressure (CURL_WRITEFUNC_PAUSE / curl_easy_pause), custom
- *   CA bundles, Unix-socket HTTP, and instant mid-stream cancellation.
+ * - Dynamic pointer tables (up to 256 concurrent HTTP + 256 concurrent WebSocket
+ *   connections) with 0 bytes allocated when idle and 100% pointer stability.
+ * - Direct epoll/poll registration inside libcurl's CURLMOPT_SOCKETFUNCTION.
+ * - Full async WebSockets via CURLOPT_CONNECT_ONLY=2L + curl_ws_recv/curl_ws_send
+ *   (ws://, wss:// with --cacert, --unix-socket, auto-PONG, fragment reassembly,
+ *   non-blocking send queue, credit backpressure, and RFC 6455 close codes).
+ * - Credential hygiene: headers & request bodies wiped via pshd_secure_wipe().
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -29,7 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Frozen libcurl ABI constants (verified against libcurl 8.23.0; stable since 7.x). */
+/* Frozen libcurl ABI constants (verified against libcurl 8.23.0). */
 #define C_GLOBAL_DEFAULT          3L
 #define C_OPT_URL                 10002
 #define C_OPT_CUSTOMREQUEST       10036
@@ -46,6 +44,7 @@
 #define C_OPT_UPLOAD              46
 #define C_OPT_POST                47
 #define C_OPT_INFILESIZE_LARGE    30115
+#define C_OPT_CONNECT_ONLY        141
 #define C_OPT_TIMEOUT_MS          155
 #define C_OPT_CONNECTTIMEOUT_MS   156
 #define C_OPT_NOSIGNAL            99
@@ -55,9 +54,9 @@
 #define C_OPT_CAINFO              10065
 #define C_OPT_UNIX_SOCKET_PATH    10231
 #define C_OPT_ERRORBUFFER         10010
-#define C_OPT_PRIVATE             10103
 #define C_OPT_ACCEPT_ENCODING     10102
 #define C_INFO_RESPONSE_CODE      2097154
+#define C_INFO_ACTIVESOCKET       5242924
 
 #define C_MOPT_SOCKETFUNCTION     20001
 #define C_MOPT_SOCKETDATA         10002
@@ -76,11 +75,20 @@
 #define C_SOCKET_TIMEOUT          (-1)
 #define C_MSG_DONE                1
 #define C_ERR_OPERATION_TIMEDOUT  28
+#define C_ERR_AGAIN               81
 #define C_WRITEFUNC_PAUSE         0x10000001UL
 #define C_PAUSE_CONT              0
 
-#define MAX_CURL_SOCKS            128
+/* libcurl WebSocket flags (verified against <curl/websockets.h>) */
+#define C_WS_TEXT                 1u
+#define C_WS_BINARY               2u
+#define C_WS_CONT                 4u
+#define C_WS_CLOSE                8u
+#define C_WS_PING                 16u
+#define C_WS_PONG                 64u
+
 #define MAX_RESP_HDRS             (32u * 1024u)
+#define MAX_WS_QUEUE_BYTES        (2u * 1024u * 1024u)
 
 typedef void CURL_h;
 typedef void CURLM_h;
@@ -95,6 +103,13 @@ struct curl_msg_s {
         void *whatever;
         int result;
     } data;
+};
+struct curl_ws_frame_s {
+    int age;
+    int flags;
+    long long offset;
+    long long bytesleft;
+    size_t len;
 };
 
 typedef int (*fn_global_init)(long);
@@ -114,11 +129,14 @@ typedef int (*fn_multi_add_handle)(CURLM_h *, CURL_h *);
 typedef int (*fn_multi_remove_handle)(CURLM_h *, CURL_h *);
 typedef int (*fn_multi_socket_action)(CURLM_h *, int, int, int *);
 typedef struct curl_msg_s *(*fn_multi_info_read)(CURLM_h *, int *);
+typedef int (*fn_ws_recv)(CURL_h *, void *, size_t, size_t *, const struct curl_ws_frame_s **);
+typedef int (*fn_ws_send)(CURL_h *, const void *, size_t, size_t *, long long, unsigned int);
 
 typedef struct {
     void *dl;
     int loaded;
     int load_failed;
+    int has_ws;
     CURLM_h *multi;
     fn_global_init         global_init;
     fn_global_cleanup      global_cleanup;
@@ -137,16 +155,12 @@ typedef struct {
     fn_multi_remove_handle multi_remove_handle;
     fn_multi_socket_action multi_socket_action;
     fn_multi_info_read     multi_info_read;
+    fn_ws_recv             ws_recv;
+    fn_ws_send             ws_send;
 } curl_api_t;
 
 typedef struct {
-    int active;
-    int fd;
-    int what; /* C_POLL_IN / OUT / INOUT */
-} curl_sock_t;
-
-typedef struct {
-    int active;
+    int slot;
     int owner;
     uint32_t id;
     uint32_t flags;
@@ -157,56 +171,82 @@ typedef struct {
     size_t req_body_len;
     char errbuf[256];
 
-    /* Response header capture */
     uint8_t *resp_hdrs;
     size_t resp_hdrs_len;
     size_t resp_hdrs_cap;
     int head_emitted;
 
-    /* Buffered body OR line/chunk streaming accumulation buffer */
     uint8_t *buf;
     size_t buf_len;
     size_t buf_cap;
     uint64_t total_bytes;
     int truncated;
 
-    /* Optional direct file upload (-f) and download (-o) descriptors */
     int in_fd;
     int out_fd;
     int file_err;
 
-    /* Streaming credit window & TCP pause state */
     uint32_t credits;
     int paused;
 } http_req_t;
 
-static curl_api_t curl;
-static curl_sock_t csocks[MAX_CURL_SOCKS];
-static http_req_t hreqs[PSHD_MAX_HTTP];
-static int64_t curl_timer_at_ms = 0; /* 0 = no timer armed */
+typedef struct ws_frame_node {
+    uint8_t *data;
+    size_t len;
+    size_t sent;
+    unsigned int cflags;
+    struct ws_frame_node *next;
+} ws_frame_node_t;
 
-/* --- curl_multi callbacks --- */
+typedef struct {
+    int slot;
+    int owner;
+    uint32_t id;
+    uint32_t max_bytes;
+    CURL_h *easy;
+    struct curl_slist_s *req_hdrs;
+    char errbuf[256];
+    int connecting; /* 1 while handshake in progress */
+    int in_multi;   /* 1 while easy handle is attached to curl.multi */
+    int fd;         /* live socket FD once connected */
+
+    /* Inbound message assembly */
+    uint8_t *in_buf;
+    size_t in_len;
+    size_t in_cap;
+    uint32_t in_type_flags;
+    int in_truncated;
+    uint32_t credits;
+
+    /* Outbound non-blocking frame queue */
+    ws_frame_node_t *qhead;
+    ws_frame_node_t *qtail;
+    size_t qbytes;
+} ws_conn_t;
+
+static curl_api_t curl;
+static http_req_t **hreqs = NULL;
+static int hreqs_cap = 0;
+static int hreqs_count = 0;
+
+static ws_conn_t **wsconns = NULL;
+static int wsconns_cap = 0;
+static int wsconns_count = 0;
+
+static int64_t curl_timer_at_ms = 0;
+
+/* --- curl_multi callbacks directly wired to pshd_io (epoll/poll) --- */
 
 static int cb_socket(CURL_h *easy, int s, int what, void *userp, void *socketp) {
     (void)easy; (void)userp; (void)socketp;
-    int slot = -1;
-    for (int i = 0; i < MAX_CURL_SOCKS; i++) {
-        if (csocks[i].active && csocks[i].fd == s) { slot = i; break; }
-    }
     if (what == C_POLL_REMOVE) {
-        if (slot >= 0) { csocks[slot].active = 0; csocks[slot].fd = -1; csocks[slot].what = 0; }
+        pshd_io_del(s);
         return 0;
     }
-    if (slot < 0) {
-        for (int i = 0; i < MAX_CURL_SOCKS; i++) {
-            if (!csocks[i].active) { slot = i; break; }
-        }
-    }
-    if (slot >= 0) {
-        csocks[slot].active = 1;
-        csocks[slot].fd = s;
-        csocks[slot].what = what;
-    }
+    uint32_t mask = 0;
+    if (what == C_POLL_IN || what == C_POLL_INOUT) mask |= PSHD_IO_IN;
+    if (what == C_POLL_OUT || what == C_POLL_INOUT) mask |= PSHD_IO_OUT;
+    pshd_io_set(s, mask, PSHD_IO_HTTP, (uint32_t)s);
     return 0;
 }
 
@@ -260,6 +300,14 @@ static int ensure_curl_loaded(void) {
     LOAD_SYM(multi_info_read,     "curl_multi_info_read");
 #undef LOAD_SYM
 
+    /* Optional WebSocket API (libcurl >= 7.86+) */
+    *(void **)(&curl.ws_recv) = dlsym(curl.dl, "curl_ws_recv");
+    *(void **)(&curl.ws_send) = dlsym(curl.dl, "curl_ws_send");
+    if (curl.ws_recv && curl.ws_send) {
+        curl.has_ws = 1;
+        pshd_set_cap_bit(PSHD_CAP_WS);
+    }
+
     if (curl.global_init(C_GLOBAL_DEFAULT) != 0) goto fail;
     curl.multi = curl.multi_init();
     if (!curl.multi) goto fail;
@@ -288,8 +336,31 @@ static void wipe_and_free_slist(struct curl_slist_s *list) {
     if (list && curl.slist_free_all) curl.slist_free_all(list);
 }
 
+/* --- HTTP table helpers --- */
+
+static int alloc_http_slot(void) {
+    for (int i = 0; i < hreqs_cap; i++) {
+        if (!hreqs[i]) return i;
+    }
+    if (hreqs_cap >= PSHD_MAX_HTTP) return -1;
+    int nc = hreqs_cap ? hreqs_cap * 2 : 8;
+    if (nc > PSHD_MAX_HTTP) nc = PSHD_MAX_HTTP;
+    http_req_t **arr = (http_req_t **)realloc(hreqs, (size_t)nc * sizeof(*arr));
+    if (!arr) return -1;
+    memset(arr + hreqs_cap, 0, (size_t)(nc - hreqs_cap) * sizeof(*arr));
+    int idx = hreqs_cap;
+    hreqs = arr;
+    hreqs_cap = nc;
+    return idx;
+}
+
 static void free_http_req(http_req_t *r) {
-    if (!r->active) return;
+    if (!r) return;
+    int slot = r->slot;
+    if (slot >= 0 && slot < hreqs_cap && hreqs[slot] == r) {
+        hreqs[slot] = NULL;
+        if (hreqs_count > 0) hreqs_count--;
+    }
     if (r->easy) {
         curl.multi_remove_handle(curl.multi, r->easy);
         curl.easy_cleanup(r->easy);
@@ -303,10 +374,223 @@ static void free_http_req(http_req_t *r) {
     if (r->out_fd >= 0) close(r->out_fd);
     free(r->resp_hdrs);
     free(r->buf);
-    memset(r, 0, sizeof(*r));
-    r->in_fd = -1;
-    r->out_fd = -1;
+    free(r);
 }
+
+/* --- WebSocket table & I/O helpers --- */
+
+static int alloc_ws_slot(void) {
+    for (int i = 0; i < wsconns_cap; i++) {
+        if (!wsconns[i]) return i;
+    }
+    if (wsconns_cap >= PSHD_MAX_WS) return -1;
+    int nc = wsconns_cap ? wsconns_cap * 2 : 8;
+    if (nc > PSHD_MAX_WS) nc = PSHD_MAX_WS;
+    ws_conn_t **arr = (ws_conn_t **)realloc(wsconns, (size_t)nc * sizeof(*arr));
+    if (!arr) return -1;
+    memset(arr + wsconns_cap, 0, (size_t)(nc - wsconns_cap) * sizeof(*arr));
+    int idx = wsconns_cap;
+    wsconns = arr;
+    wsconns_cap = nc;
+    return idx;
+}
+
+static void ws_sync_io(ws_conn_t *ws) {
+    if (!ws || ws->connecting || ws->fd < 0) return;
+    uint32_t mask = 0;
+    if (ws->credits > 0) mask |= PSHD_IO_IN;
+    if (ws->qhead) mask |= PSHD_IO_OUT;
+    pshd_io_set(ws->fd, mask, PSHD_IO_WS, (uint32_t)ws->slot);
+}
+
+static void ws_queue_free(ws_conn_t *ws) {
+    while (ws->qhead) {
+        ws_frame_node_t *n = ws->qhead;
+        ws->qhead = n->next;
+        free(n->data);
+        free(n);
+    }
+    ws->qtail = NULL;
+    ws->qbytes = 0;
+}
+
+static int ws_queue_push(ws_conn_t *ws, unsigned int cflags, const uint8_t *data, size_t len) {
+    if (ws->qbytes + len > MAX_WS_QUEUE_BYTES) return -1;
+    ws_frame_node_t *n = (ws_frame_node_t *)calloc(1, sizeof(*n));
+    if (!n) return -1;
+    if (len > 0) {
+        n->data = (uint8_t *)malloc(len);
+        if (!n->data) { free(n); return -1; }
+        memcpy(n->data, data, len);
+    }
+    n->len = len;
+    n->cflags = cflags;
+    if (ws->qtail) ws->qtail->next = n;
+    else ws->qhead = n;
+    ws->qtail = n;
+    ws->qbytes += len;
+    return 0;
+}
+
+static void free_ws_conn(ws_conn_t *ws, int notify_closed, uint32_t close_code, const char *err) {
+    if (!ws) return;
+    int slot = ws->slot;
+    if (slot >= 0 && slot < wsconns_cap && wsconns[slot] == ws) {
+        wsconns[slot] = NULL;
+        if (wsconns_count > 0) wsconns_count--;
+    }
+    if (notify_closed && pshd_client_active(ws->owner)) {
+        size_t elen = err ? strlen(err) : 0;
+        uint8_t hdr[12];
+        pshd_put_u32(hdr + 0, ws->id);
+        pshd_put_u32(hdr + 4, close_code);
+        pshd_put_u32(hdr + 8, (uint32_t)elen);
+        struct iovec iov[2];
+        iov[0].iov_base = hdr; iov[0].iov_len = sizeof(hdr);
+        int n = 1;
+        if (elen > 0) { iov[1].iov_base = (void *)err; iov[1].iov_len = elen; n = 2; }
+        pshd_client_push_framev(ws->owner, PSHD_MSG_WS_CLOSED, ws->id, iov, n);
+    }
+    if (ws->fd >= 0) pshd_io_del(ws->fd);
+    if (ws->easy) {
+        if (ws->in_multi) curl.multi_remove_handle(curl.multi, ws->easy);
+        curl.easy_cleanup(ws->easy);
+    }
+    if (ws->req_hdrs) wipe_and_free_slist(ws->req_hdrs);
+    ws_queue_free(ws);
+    free(ws->in_buf);
+    free(ws);
+}
+
+static void emit_ws_msg(ws_conn_t *ws, uint32_t wflags, const uint8_t *data, size_t len) {
+    if (!pshd_client_active(ws->owner)) return;
+    uint8_t hdr[12];
+    pshd_put_u32(hdr + 0, ws->id);
+    pshd_put_u32(hdr + 4, wflags);
+    pshd_put_u32(hdr + 8, (uint32_t)len);
+    struct iovec iov[2];
+    iov[0].iov_base = hdr; iov[0].iov_len = sizeof(hdr);
+    int n = 1;
+    if (len > 0 && data) { iov[1].iov_base = (void *)data; iov[1].iov_len = len; n = 2; }
+    if (pshd_client_push_framev(ws->owner, PSHD_MSG_WS_MSG, ws->id, iov, n) == 0) {
+        ws->credits = (len >= ws->credits) ? 0 : (ws->credits - (uint32_t)len);
+    }
+}
+
+/* Returns 1 if ws was freed */
+static int ws_flush_outq(ws_conn_t *ws) {
+    if (!ws || ws->connecting || !ws->easy) return 0;
+    while (ws->qhead) {
+        ws_frame_node_t *n = ws->qhead;
+        size_t sent = 0;
+        const uint8_t *ptr = n->data ? (n->data + n->sent) : (const uint8_t *)"";
+        size_t rem = n->len - n->sent;
+        int rc = curl.ws_send(ws->easy, ptr, rem, &sent, 0, n->cflags);
+        if (rc == C_ERR_AGAIN) {
+            ws_sync_io(ws);
+            return 0;
+        }
+        if (rc != 0) {
+            free_ws_conn(ws, 1, 1006u, curl.easy_strerror(rc));
+            return 1;
+        }
+        n->sent += sent;
+        if (sent <= ws->qbytes) ws->qbytes -= sent;
+        else ws->qbytes = 0;
+        if (n->sent >= n->len) {
+            ws->qhead = n->next;
+            if (!ws->qhead) ws->qtail = NULL;
+            free(n->data);
+            free(n);
+        } else {
+            ws_sync_io(ws);
+            return 0;
+        }
+    }
+    ws_sync_io(ws);
+    return 0;
+}
+
+static void ws_drain_read(ws_conn_t *ws) {
+    uint8_t tmp[32768];
+    while (ws->credits > 0) {
+        size_t rlen = 0;
+        const struct curl_ws_frame_s *meta = NULL;
+        int rc = curl.ws_recv(ws->easy, tmp, sizeof(tmp), &rlen, &meta);
+        if (rc == C_ERR_AGAIN) {
+            ws_sync_io(ws);
+            return;
+        }
+        if (rc != 0) {
+            free_ws_conn(ws, 1, 1006u, curl.easy_strerror(rc));
+            return;
+        }
+        if (!meta) {
+            free_ws_conn(ws, 1, 1000u, "");
+            return;
+        }
+        unsigned int fl = (unsigned int)meta->flags;
+        if (fl & C_WS_CLOSE) {
+            uint32_t code = 1000u;
+            if (rlen >= 2) code = (uint32_t)pshd_get_u16(tmp);
+            /* Best-effort RFC 6455 reciprocal close frame */
+            size_t dummy = 0;
+            uint8_t cbuf[2];
+            pshd_put_u16(cbuf, (uint16_t)code);
+            curl.ws_send(ws->easy, cbuf, 2, &dummy, 0, C_WS_CLOSE);
+            free_ws_conn(ws, 1, code, "");
+            return;
+        }
+        if (fl & C_WS_PING) {
+            /* Auto-reply PONG with identical payload */
+            if (ws_queue_push(ws, C_WS_PONG, tmp, rlen) == 0) {
+                if (ws_flush_outq(ws)) return;
+            }
+            continue;
+        }
+        if (fl & C_WS_PONG) {
+            emit_ws_msg(ws, PSHD_WS_PONG, tmp, rlen);
+            continue;
+        }
+
+        /* Text / Binary / Continuation message assembly */
+        if (ws->in_len == 0 && !ws->in_truncated) {
+            ws->in_type_flags = (fl & C_WS_BINARY) ? PSHD_WS_BINARY : PSHD_WS_TEXT;
+        }
+        if (rlen > 0 && ws->in_len < ws->max_bytes) {
+            size_t take = rlen;
+            if (ws->in_len + take > ws->max_bytes) {
+                take = ws->max_bytes - ws->in_len;
+                ws->in_truncated = 1;
+            }
+            if (ws->in_len + take > ws->in_cap) {
+                size_t nc = ws->in_cap ? ws->in_cap * 2 : 2048;
+                while (nc < ws->in_len + take) nc *= 2;
+                if (nc > ws->max_bytes) nc = ws->max_bytes;
+                uint8_t *nb = (uint8_t *)realloc(ws->in_buf, nc);
+                if (!nb) { free_ws_conn(ws, 1, 1011u, "oom"); return; }
+                ws->in_buf = nb;
+                ws->in_cap = nc;
+            }
+            memcpy(ws->in_buf + ws->in_len, tmp, take);
+            ws->in_len += take;
+        } else if (rlen > 0) {
+            ws->in_truncated = 1;
+        }
+
+        /* Emit once the final fragment has no bytesleft */
+        if (meta->bytesleft == 0 && !(fl & C_WS_CONT)) {
+            uint32_t wf = ws->in_type_flags | (ws->in_truncated ? PSHD_WS_TRUNCATED : 0u);
+            emit_ws_msg(ws, wf, ws->in_buf, ws->in_len);
+            ws->in_len = 0;
+            ws->in_truncated = 0;
+            ws->in_type_flags = 0;
+        }
+    }
+    ws_sync_io(ws);
+}
+
+/* --- HTTP streaming & completion --- */
 
 static int is_streaming(const http_req_t *r) {
     return (r->flags & (PSHD_HTTP_STREAM_CHUNKS | PSHD_HTTP_STREAM_LINES)) != 0;
@@ -354,22 +638,6 @@ static void flush_http_chunks(http_req_t *r, int force_flush) {
     }
 }
 
-static size_t cb_read_file(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    http_req_t *r = (http_req_t *)userdata;
-    if (!r || !r->active || r->in_fd < 0) return 0;
-    size_t cap = size * nmemb;
-    if (cap == 0) return 0;
-    for (;;) {
-        ssize_t n = read(r->in_fd, ptr, cap);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            r->file_err = errno;
-            return 0x10000000UL; /* CURL_READFUNC_ABORT */
-        }
-        return (size_t)n;
-    }
-}
-
 static void flush_http_lines(http_req_t *r, int force_flush) {
     while (r->buf_len > 0 && (r->credits > 0 || force_flush)) {
         uint8_t *nl = (uint8_t *)memchr(r->buf, '\n', r->buf_len);
@@ -388,15 +656,28 @@ static void flush_http_lines(http_req_t *r, int force_flush) {
     }
 }
 
+static size_t cb_read_file(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    http_req_t *r = (http_req_t *)userdata;
+    if (!r || r->in_fd < 0) return 0;
+    size_t cap = size * nmemb;
+    if (cap == 0) return 0;
+    for (;;) {
+        ssize_t n = read(r->in_fd, ptr, cap);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            r->file_err = errno;
+            return 0x10000000UL;
+        }
+        return (size_t)n;
+    }
+}
+
 static size_t cb_header(char *ptr, size_t size, size_t nmemb, void *userdata) {
     http_req_t *r = (http_req_t *)userdata;
     size_t total = size * nmemb;
-    if (!r || !r->active) return 0;
+    if (!r) return 0;
 
-    /* Reset accumulated headers if a redirect produced a new HTTP/ status line */
-    if (total >= 5 && memcmp(ptr, "HTTP/", 5) == 0) {
-        r->resp_hdrs_len = 0;
-    }
+    if (total >= 5 && memcmp(ptr, "HTTP/", 5) == 0) r->resp_hdrs_len = 0;
 
     if (r->resp_hdrs_len + total <= MAX_RESP_HDRS) {
         if (r->resp_hdrs_len + total > r->resp_hdrs_cap) {
@@ -412,7 +693,6 @@ static size_t cb_header(char *ptr, size_t size, size_t nmemb, void *userdata) {
         }
     }
 
-    /* End of final headers (\r\n) in streaming mode -> emit HTTP_HEAD immediately */
     if (is_streaming(r) && total == 2 && ptr[0] == '\r' && ptr[1] == '\n') {
         long code = 0;
         curl.easy_getinfo(r->easy, C_INFO_RESPONSE_CODE, &code);
@@ -426,7 +706,7 @@ static size_t cb_header(char *ptr, size_t size, size_t nmemb, void *userdata) {
 static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
     http_req_t *r = (http_req_t *)userdata;
     size_t total = size * nmemb;
-    if (!r || !r->active) return 0;
+    if (!r) return 0;
 
     if (r->out_fd >= 0) {
         size_t off = 0;
@@ -463,7 +743,6 @@ static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
             r->buf_len += total;
             flush_http_lines(r, 0);
         } else {
-            /* Exact byte-accurate chunk backpressure: emit up to credits, buffer remainder */
             size_t off = 0;
             while (off < total && r->credits > 0) {
                 size_t take = total - off;
@@ -489,7 +768,6 @@ static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
         return total;
     }
 
-    /* Buffered mode: collect up to max_bytes */
     r->total_bytes += (uint64_t)total;
     if (r->buf_len >= r->max_bytes) {
         r->truncated = 1;
@@ -560,29 +838,112 @@ static void drain_curl_completions(void) {
     struct curl_msg_s *m;
     while ((m = curl.multi_info_read(curl.multi, &msgs)) != NULL) {
         if (m->msg != C_MSG_DONE) continue;
+
+        /* 1. Check HTTP requests */
         http_req_t *r = NULL;
-        for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-            if (hreqs[i].active && hreqs[i].easy == m->easy_handle) {
-                r = &hreqs[i];
+        for (int i = 0; i < hreqs_cap; i++) {
+            if (hreqs[i] && hreqs[i]->easy == m->easy_handle) {
+                r = hreqs[i];
                 break;
             }
         }
-        if (!r) continue;
-        long status = 0;
-        curl.easy_getinfo(r->easy, C_INFO_RESPONSE_CODE, &status);
-        uint32_t dflags = r->truncated ? PSHD_DONE_TRUNCATED : 0u;
-        const char *err = "";
-        if (m->data.result != 0) {
-            if (m->data.result == C_ERR_OPERATION_TIMEDOUT) dflags |= PSHD_DONE_TIMED_OUT;
-            else dflags |= PSHD_DONE_HTTP_ERR;
-            err = r->errbuf[0] ? r->errbuf : curl.easy_strerror(m->data.result);
+        if (r) {
+            long status = 0;
+            curl.easy_getinfo(r->easy, C_INFO_RESPONSE_CODE, &status);
+            uint32_t dflags = r->truncated ? PSHD_DONE_TRUNCATED : 0u;
+            const char *err = "";
+            if (m->data.result != 0) {
+                if (m->data.result == C_ERR_OPERATION_TIMEDOUT) dflags |= PSHD_DONE_TIMED_OUT;
+                else dflags |= PSHD_DONE_HTTP_ERR;
+                err = r->errbuf[0] ? r->errbuf : curl.easy_strerror(m->data.result);
+            }
+            emit_http_done(r, (uint32_t)status, dflags, err);
+            continue;
         }
-        emit_http_done(r, (uint32_t)status, dflags, err);
+
+        /* 2. Check WebSocket handshakes */
+        ws_conn_t *ws = NULL;
+        for (int i = 0; i < wsconns_cap; i++) {
+            if (wsconns[i] && wsconns[i]->connecting && wsconns[i]->easy == m->easy_handle) {
+                ws = wsconns[i];
+                break;
+            }
+        }
+        if (ws) {
+            int res = m->data.result;
+            ws->connecting = 0;
+            /* Wipe handshake headers (e.g. Authorization) immediately after upgrade */
+            if (ws->req_hdrs) { wipe_and_free_slist(ws->req_hdrs); ws->req_hdrs = NULL; }
+            if (res != 0) {
+                const char *err = ws->errbuf[0] ? ws->errbuf : curl.easy_strerror(res);
+                free_ws_conn(ws, 1, 1006u, err);
+                continue;
+            }
+            int sfd = -1;
+            curl.easy_getinfo(ws->easy, C_INFO_ACTIVESOCKET, &sfd);
+            if (sfd < 0) {
+                free_ws_conn(ws, 1, 1006u, "no active websocket fd");
+                continue;
+            }
+            ws->fd = sfd;
+            pshd_set_nonblock(ws->fd);
+            uint8_t msg[4];
+            pshd_put_u32(msg, ws->id);
+            pshd_client_push_frame(ws->owner, PSHD_MSG_WS_OPENED, ws->id, msg, 4);
+            ws_sync_io(ws);
+            if (ws->qhead) {
+                if (ws_flush_outq(ws)) continue;
+            }
+            /* Drain any frame bytes already piggybacked with the 101 response */
+            ws_drain_read(ws);
+        }
     }
 }
 
 void pshd_http_init(void) {
-    /* Static .bss curl/csocks/hreqs start zeroed (active==0) on shared zero page. */
+}
+
+static int apply_common_tls_and_headers(CURL_h *eh, const pshd_http_spec_t *sp,
+                                        struct curl_slist_s **out_hdrs) {
+    char *url = (char *)malloc(sp->url_len + 1);
+    if (!url) return -1;
+    memcpy(url, sp->url, sp->url_len);
+    url[sp->url_len] = '\0';
+    curl.easy_setopt(eh, C_OPT_URL, url);
+    free(url);
+
+    curl.easy_setopt(eh, C_OPT_NOSIGNAL, 1L);
+    if (sp->flags & PSHD_HTTP_INSECURE_TLS) {
+        curl.easy_setopt(eh, C_OPT_SSL_VERIFYPEER, 0L);
+        curl.easy_setopt(eh, C_OPT_SSL_VERIFYHOST, 0L);
+    }
+    if (sp->cainfo_len > 0) {
+        char *ca = (char *)malloc(sp->cainfo_len + 1);
+        if (!ca) return -1;
+        memcpy(ca, sp->cainfo, sp->cainfo_len);
+        ca[sp->cainfo_len] = '\0';
+        curl.easy_setopt(eh, C_OPT_CAINFO, ca);
+        free(ca);
+    }
+    if (sp->unix_sock_len > 0) {
+        char us[PSHD_MAX_SOCK_PATH + 1];
+        memcpy(us, sp->unix_sock, sp->unix_sock_len);
+        us[sp->unix_sock_len] = '\0';
+        curl.easy_setopt(eh, C_OPT_UNIX_SOCKET_PATH, us);
+    }
+    for (uint32_t i = 0; i < sp->hdr_count; i++) {
+        char *h = (char *)malloc(sp->hdr_lens[i] + 1);
+        if (!h) return -1;
+        memcpy(h, sp->hdr_ptrs[i], sp->hdr_lens[i]);
+        h[sp->hdr_lens[i]] = '\0';
+        struct curl_slist_s *next = curl.slist_append(*out_hdrs, h);
+        pshd_secure_wipe(h, sp->hdr_lens[i]);
+        free(h);
+        if (!next) return -1;
+        *out_hdrs = next;
+    }
+    if (*out_hdrs) curl.easy_setopt(eh, C_OPT_HTTPHEADER, *out_hdrs);
+    return 0;
 }
 
 void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
@@ -596,11 +957,8 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         return;
     }
 
-    http_req_t *r = NULL;
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-        if (!hreqs[i].active) { r = &hreqs[i]; break; }
-    }
-    if (!r) {
+    int slot = alloc_http_slot();
+    if (slot < 0) {
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "http table full", 15);
         return;
     }
@@ -611,8 +969,13 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         return;
     }
 
-    memset(r, 0, sizeof(*r));
-    r->active = 1;
+    http_req_t *r = (http_req_t *)calloc(1, sizeof(*r));
+    if (!r) {
+        curl.easy_cleanup(eh);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
+    r->slot = slot;
     r->owner = ci;
     r->id = pshd_alloc_id();
     r->flags = sp.flags;
@@ -621,8 +984,9 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     r->in_fd = -1;
     r->out_fd = -1;
     r->credits = sp.max_bytes;
+    hreqs[slot] = r;
+    hreqs_count++;
 
-    /* Optional streaming upload file (-f) */
     if (sp.in_file_len > 0) {
         char *ifp = (char *)malloc(sp.in_file_len + 1);
         if (!ifp) { free_http_req(r); pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3); return; }
@@ -653,7 +1017,6 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         curl.easy_setopt(eh, C_OPT_INFILESIZE_LARGE, (long long)st.st_size);
     }
 
-    /* Optional streaming download file (-o) */
     if (sp.out_file_len > 0) {
         char *ofp = (char *)malloc(sp.out_file_len + 1);
         if (!ofp) { free_http_req(r); pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3); return; }
@@ -671,19 +1034,15 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         r->out_fd = fd;
     }
 
-    /* Copy null-terminated strings safely */
+    if (apply_common_tls_and_headers(eh, &sp, &r->req_hdrs) < 0) {
+        free_http_req(r);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
+
     char method[PSHD_MAX_METHOD_LEN + 1];
     memcpy(method, sp.method, sp.method_len);
     method[sp.method_len] = '\0';
-
-    char *url = (char *)malloc(sp.url_len + 1);
-    if (!url) { free_http_req(r); pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3); return; }
-    memcpy(url, sp.url, sp.url_len);
-    url[sp.url_len] = '\0';
-
-    curl.easy_setopt(eh, C_OPT_URL, url);
-    free(url);
-
     if (sp.flags & PSHD_HTTP_NOBODY) {
         curl.easy_setopt(eh, C_OPT_NOBODY, 1L);
         if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
@@ -694,7 +1053,7 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     } else {
         curl.easy_setopt(eh, C_OPT_CUSTOMREQUEST, method);
     }
-    curl.easy_setopt(eh, C_OPT_NOSIGNAL, 1L);
+
     curl.easy_setopt(eh, C_OPT_ERRORBUFFER, r->errbuf);
     curl.easy_setopt(eh, C_OPT_WRITEFUNCTION, cb_write);
     curl.easy_setopt(eh, C_OPT_WRITEDATA, r);
@@ -705,38 +1064,6 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     if (sp.timeout_ms > 0) curl.easy_setopt(eh, C_OPT_TIMEOUT_MS, (long)sp.timeout_ms);
     if (sp.connect_timeout_ms > 0) curl.easy_setopt(eh, C_OPT_CONNECTTIMEOUT_MS, (long)sp.connect_timeout_ms);
     if (sp.flags & PSHD_HTTP_FOLLOW_REDIR) curl.easy_setopt(eh, C_OPT_FOLLOWLOCATION, 1L);
-    if (sp.flags & PSHD_HTTP_INSECURE_TLS) {
-        curl.easy_setopt(eh, C_OPT_SSL_VERIFYPEER, 0L);
-        curl.easy_setopt(eh, C_OPT_SSL_VERIFYHOST, 0L);
-    }
-    if (sp.cainfo_len > 0) {
-        char *ca = (char *)malloc(sp.cainfo_len + 1);
-        if (ca) {
-            memcpy(ca, sp.cainfo, sp.cainfo_len);
-            ca[sp.cainfo_len] = '\0';
-            curl.easy_setopt(eh, C_OPT_CAINFO, ca);
-            free(ca);
-        }
-    }
-    if (sp.unix_sock_len > 0) {
-        char us[PSHD_MAX_SOCK_PATH + 1];
-        memcpy(us, sp.unix_sock, sp.unix_sock_len);
-        us[sp.unix_sock_len] = '\0';
-        curl.easy_setopt(eh, C_OPT_UNIX_SOCKET_PATH, us);
-    }
-
-    for (uint32_t i = 0; i < sp.hdr_count; i++) {
-        char *h = (char *)malloc(sp.hdr_lens[i] + 1);
-        if (!h) { free_http_req(r); pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3); return; }
-        memcpy(h, sp.hdr_ptrs[i], sp.hdr_lens[i]);
-        h[sp.hdr_lens[i]] = '\0';
-        struct curl_slist_s *next = curl.slist_append(r->req_hdrs, h);
-        pshd_secure_wipe(h, sp.hdr_lens[i]);
-        free(h);
-        if (!next) { free_http_req(r); pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3); return; }
-        r->req_hdrs = next;
-    }
-    if (r->req_hdrs) curl.easy_setopt(eh, C_OPT_HTTPHEADER, r->req_hdrs);
 
     if (r->in_fd < 0 && sp.body_len > 0) {
         r->req_body = (uint8_t *)malloc(sp.body_len);
@@ -757,16 +1084,142 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     pshd_put_u32(ack, r->id);
     pshd_client_push_frame(ci, PSHD_MSG_ACK, req_id, ack, 4);
 
-    /* Kick off transfer immediately */
     int running = 0;
     curl.multi_socket_action(curl.multi, C_SOCKET_TIMEOUT, 0, &running);
     drain_curl_completions();
 }
 
+/* --- WebSocket handlers --- */
+
+void pshd_ws_handle_open(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
+    pshd_http_spec_t sp;
+    if (pshd_parse_http(pl, plen, &sp) < 0) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "invalid ws payload", 18);
+        return;
+    }
+    if (ensure_curl_loaded() < 0) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "libcurl unavailable", 19);
+        return;
+    }
+    if (!curl.has_ws) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "libcurl websocket API unavailable", 33);
+        return;
+    }
+
+    int slot = alloc_ws_slot();
+    if (slot < 0) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "ws table full", 13);
+        return;
+    }
+
+    CURL_h *eh = curl.easy_init();
+    if (!eh) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "curl_easy_init failed", 21);
+        return;
+    }
+
+    ws_conn_t *ws = (ws_conn_t *)calloc(1, sizeof(*ws));
+    if (!ws) {
+        curl.easy_cleanup(eh);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
+    ws->slot = slot;
+    ws->owner = ci;
+    ws->id = pshd_alloc_id();
+    ws->max_bytes = sp.max_bytes;
+    ws->easy = eh;
+    ws->connecting = 1;
+    ws->fd = -1;
+    ws->credits = sp.max_bytes;
+    wsconns[slot] = ws;
+    wsconns_count++;
+
+    if (apply_common_tls_and_headers(eh, &sp, &ws->req_hdrs) < 0) {
+        free_ws_conn(ws, 0, 0, NULL);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
+    }
+    curl.easy_setopt(eh, C_OPT_ERRORBUFFER, ws->errbuf);
+    curl.easy_setopt(eh, C_OPT_CONNECT_ONLY, 2L); /* WebSocket upgrade mode */
+    if (sp.timeout_ms > 0) curl.easy_setopt(eh, C_OPT_TIMEOUT_MS, (long)sp.timeout_ms);
+    if (sp.connect_timeout_ms > 0) curl.easy_setopt(eh, C_OPT_CONNECTTIMEOUT_MS, (long)sp.connect_timeout_ms);
+
+    if (curl.multi_add_handle(curl.multi, eh) != 0) {
+        free_ws_conn(ws, 0, 0, NULL);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "curl_multi_add_handle failed", 28);
+        return;
+    }
+    ws->in_multi = 1;
+
+    uint8_t ack[4];
+    pshd_put_u32(ack, ws->id);
+    pshd_client_push_frame(ci, PSHD_MSG_ACK, req_id, ack, 4);
+
+    int running = 0;
+    curl.multi_socket_action(curl.multi, C_SOCKET_TIMEOUT, 0, &running);
+    drain_curl_completions();
+}
+
+void pshd_ws_handle_send(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
+    if (plen < 8u) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "invalid ws_send", 15);
+        return;
+    }
+    uint32_t id = pshd_get_u32(pl + 0);
+    uint32_t wflags = pshd_get_u32(pl + 4);
+    ws_conn_t *ws = NULL;
+    for (int i = 0; i < wsconns_cap; i++) {
+        if (wsconns[i] && wsconns[i]->id == id && wsconns[i]->owner == ci) {
+            ws = wsconns[i];
+            break;
+        }
+    }
+    if (!ws) return;
+    unsigned int cf = C_WS_TEXT;
+    if (wflags & PSHD_WS_BINARY) cf = C_WS_BINARY;
+    else if (wflags & PSHD_WS_PING) cf = C_WS_PING;
+    else if (wflags & PSHD_WS_PONG) cf = C_WS_PONG;
+
+    if (ws_queue_push(ws, cf, pl + 8, plen - 8u) < 0) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "ws send queue full", 18);
+        return;
+    }
+    if (!ws->connecting) ws_flush_outq(ws);
+}
+
+void pshd_ws_handle_close(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
+    (void)req_id;
+    if (plen < 4u) return;
+    uint32_t id = pshd_get_u32(pl + 0);
+    uint16_t code = (plen >= 6u) ? pshd_get_u16(pl + 4) : 1000u;
+    for (int i = 0; i < wsconns_cap; i++) {
+        ws_conn_t *ws = wsconns[i];
+        if (ws && ws->id == id && ws->owner == ci) {
+            if (!ws->connecting && ws->easy && curl.ws_send) {
+                size_t dummy = 0;
+                uint8_t cbuf[2];
+                pshd_put_u16(cbuf, code);
+                curl.ws_send(ws->easy, cbuf, 2, &dummy, 0, C_WS_CLOSE);
+            }
+            free_ws_conn(ws, 0, code, NULL);
+            return;
+        }
+    }
+}
+
+/* --- Cancel, credits, cleanup, and event-loop hooks --- */
+
 int pshd_http_cancel(int ci, uint32_t id) {
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-        if (hreqs[i].active && hreqs[i].id == id && hreqs[i].owner == ci) {
-            emit_http_done(&hreqs[i], 0, PSHD_DONE_CANCELLED, "");
+    for (int i = 0; i < hreqs_cap; i++) {
+        if (hreqs[i] && hreqs[i]->id == id && hreqs[i]->owner == ci) {
+            emit_http_done(hreqs[i], 0, PSHD_DONE_CANCELLED, "");
+            return 1;
+        }
+    }
+    for (int i = 0; i < wsconns_cap; i++) {
+        if (wsconns[i] && wsconns[i]->id == id && wsconns[i]->owner == ci) {
+            free_ws_conn(wsconns[i], 1, 1000u, "cancelled");
             return 1;
         }
     }
@@ -774,9 +1227,9 @@ int pshd_http_cancel(int ci, uint32_t id) {
 }
 
 int pshd_http_add_credits(int ci, uint32_t id, uint32_t add) {
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-        http_req_t *r = &hreqs[i];
-        if (r->active && r->id == id && r->owner == ci) {
+    for (int i = 0; i < hreqs_cap; i++) {
+        http_req_t *r = hreqs[i];
+        if (r && r->id == id && r->owner == ci) {
             uint64_t next = (uint64_t)r->credits + (uint64_t)add;
             r->credits = next > PSHD_MAX_CAPTURE ? PSHD_MAX_CAPTURE : (uint32_t)next;
             if (r->flags & PSHD_HTTP_STREAM_LINES) flush_http_lines(r, 0);
@@ -793,34 +1246,49 @@ int pshd_http_add_credits(int ci, uint32_t id, uint32_t add) {
             return 1;
         }
     }
+    for (int i = 0; i < wsconns_cap; i++) {
+        ws_conn_t *ws = wsconns[i];
+        if (ws && ws->id == id && ws->owner == ci) {
+            uint64_t next = (uint64_t)ws->credits + (uint64_t)add;
+            ws->credits = next > PSHD_MAX_CAPTURE ? PSHD_MAX_CAPTURE : (uint32_t)next;
+            if (!ws->connecting) {
+                ws_drain_read(ws);
+            }
+            return 1;
+        }
+    }
     return 0;
 }
 
 void pshd_http_close_client(int ci) {
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-        if (hreqs[i].active && hreqs[i].owner == ci) {
-            free_http_req(&hreqs[i]);
-        }
+    for (int i = 0; i < hreqs_cap; i++) {
+        if (hreqs[i] && hreqs[i]->owner == ci) free_http_req(hreqs[i]);
+    }
+    for (int i = 0; i < wsconns_cap; i++) {
+        if (wsconns[i] && wsconns[i]->owner == ci) free_ws_conn(wsconns[i], 0, 0, NULL);
     }
 }
 
 void pshd_http_teardown_all(void) {
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) {
-        if (hreqs[i].active) free_http_req(&hreqs[i]);
+    for (int i = 0; i < hreqs_cap; i++) {
+        if (hreqs[i]) free_http_req(hreqs[i]);
     }
+    free(hreqs); hreqs = NULL; hreqs_cap = 0; hreqs_count = 0;
+    for (int i = 0; i < wsconns_cap; i++) {
+        if (wsconns[i]) free_ws_conn(wsconns[i], 0, 0, NULL);
+    }
+    free(wsconns); wsconns = NULL; wsconns_cap = 0; wsconns_count = 0;
     if (curl.loaded) {
         if (curl.multi) curl.multi_cleanup(curl.multi);
         if (curl.global_cleanup) curl.global_cleanup();
         if (curl.dl) dlclose(curl.dl);
         memset(&curl, 0, sizeof(curl));
     }
+    curl_timer_at_ms = 0;
 }
 
-int pshd_http_active_count(void) {
-    int c = 0;
-    for (int i = 0; i < PSHD_MAX_HTTP; i++) if (hreqs[i].active) c++;
-    return c;
-}
+int pshd_http_active_count(void) { return hreqs_count; }
+int pshd_ws_active_count(void)   { return wsconns_count; }
 
 int pshd_http_next_timeout_ms(int64_t now) {
     if (!curl.loaded || curl_timer_at_ms == 0) return -1;
@@ -828,39 +1296,36 @@ int pshd_http_next_timeout_ms(int64_t now) {
     return d < 0 ? 0 : (int)d;
 }
 
-int pshd_http_fill_poll(struct pollfd *pfds, int *tags, int max_n) {
-    if (!curl.loaded) return 0;
-    int n = 0;
-    for (int i = 0; i < MAX_CURL_SOCKS && n < max_n; i++) {
-        if (!csocks[i].active || csocks[i].fd < 0) continue;
-        short ev = 0;
-        if (csocks[i].what == C_POLL_IN || csocks[i].what == C_POLL_INOUT) ev |= POLLIN;
-        if (csocks[i].what == C_POLL_OUT || csocks[i].what == C_POLL_INOUT) ev |= POLLOUT;
-        if (!ev) continue;
-        pfds[n].fd = csocks[i].fd;
-        pfds[n].events = ev;
-        pfds[n].revents = 0;
-        tags[n] = csocks[i].fd;
-        n++;
-    }
-    return n;
+void pshd_http_on_io(int fd, uint32_t revents) {
+    if (!curl.loaded) return;
+    int ev_bitmask = 0;
+    if (revents & (PSHD_IO_IN | PSHD_IO_HUP)) ev_bitmask |= C_CSELECT_IN;
+    if (revents & PSHD_IO_OUT) ev_bitmask |= C_CSELECT_OUT;
+    if (revents & PSHD_IO_ERR) ev_bitmask |= C_CSELECT_ERR;
+    int running = 0;
+    curl.multi_socket_action(curl.multi, fd, ev_bitmask, &running);
+    drain_curl_completions();
 }
 
-void pshd_http_handle_poll(const struct pollfd *pfds, const int *tags, int n, int64_t now) {
-    if (!curl.loaded) return;
-    int running = 0;
-    for (int k = 0; k < n; k++) {
-        short rev = pfds[k].revents;
-        if (!rev) continue;
-        int ev_bitmask = 0;
-        if (rev & (POLLIN | POLLHUP)) ev_bitmask |= C_CSELECT_IN;
-        if (rev & POLLOUT) ev_bitmask |= C_CSELECT_OUT;
-        if (rev & POLLERR) ev_bitmask |= C_CSELECT_ERR;
-        curl.multi_socket_action(curl.multi, tags[k], ev_bitmask, &running);
+void pshd_ws_on_io(uint32_t slot, uint32_t revents) {
+    if ((int)slot >= wsconns_cap || !wsconns[slot]) return;
+    ws_conn_t *ws = wsconns[slot];
+    if (ws->connecting) return;
+    if ((revents & PSHD_IO_OUT) && ws->qhead) {
+        if (ws_flush_outq(ws)) return;
     }
+    if ((int)slot < wsconns_cap && wsconns[slot] == ws &&
+        (revents & (PSHD_IO_IN | PSHD_IO_HUP | PSHD_IO_ERR))) {
+        ws_drain_read(ws);
+    }
+}
+
+void pshd_http_tick(int64_t now) {
+    if (!curl.loaded) return;
     if (curl_timer_at_ms > 0 && now >= curl_timer_at_ms) {
         curl_timer_at_ms = 0;
+        int running = 0;
         curl.multi_socket_action(curl.multi, C_SOCKET_TIMEOUT, 0, &running);
+        drain_curl_completions();
     }
-    drain_curl_completions();
 }

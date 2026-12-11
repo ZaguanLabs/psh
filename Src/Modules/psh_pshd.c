@@ -124,7 +124,10 @@ static int is_async_msg(uint32_t type) {
            type == PSHD_MSG_HTTP_DATA ||
            type == PSHD_MSG_HTTP_DONE ||
            type == PSHD_MSG_TIMER_FIRE ||
-           type == PSHD_MSG_WATCH_EV;
+           type == PSHD_MSG_WATCH_EV ||
+           type == PSHD_MSG_WS_OPENED ||
+           type == PSHD_MSG_WS_MSG ||
+           type == PSHD_MSG_WS_CLOSED;
 }
 
 static int is_terminal_for_id(const ev_node_t *n, uint32_t id) {
@@ -132,6 +135,7 @@ static int is_terminal_for_id(const ev_node_t *n, uint32_t id) {
     if (n->type == PSHD_MSG_DONE ||
         n->type == PSHD_MSG_HTTP_DONE ||
         n->type == PSHD_MSG_SOCK_CLOSED ||
+        n->type == PSHD_MSG_WS_CLOSED ||
         n->type == PSHD_MSG_TIMER_FIRE) {
         return pshd_get_u32(n->pl) == id;
     }
@@ -712,6 +716,49 @@ static int deliver_async_event(ev_node_t *ev) {
         free(pl);
         return 0;
     }
+    if (type == PSHD_MSG_WS_OPENED && plen == 4u) {
+        uint32_t wid = pshd_get_u32(pl + 0);
+        setsparam("PSHD_EVENT", ztrdup("ws_open"));
+        setiparam("PSHD_ID", (zlong)wid);
+        setiparam("PSHD_WS_ID", (zlong)wid);
+        setsparam("PSHD_OUTPUT", ztrdup(""));
+        clear_err_if_dirty();
+        free(pl);
+        return 0;
+    }
+    if (type == PSHD_MSG_WS_MSG && plen >= 12u) {
+        uint32_t wid    = pshd_get_u32(pl + 0);
+        uint32_t wflags = pshd_get_u32(pl + 4);
+        uint32_t dlen   = pshd_get_u32(pl + 8);
+        if (12u + dlen > plen) { free(pl); return 1; }
+        const char *wtype = (wflags & PSHD_WS_BINARY) ? "binary" :
+                            ((wflags & PSHD_WS_PONG) ? "pong" : "text");
+        setsparam("PSHD_EVENT", ztrdup("ws_msg"));
+        setiparam("PSHD_ID", (zlong)wid);
+        setiparam("PSHD_WS_ID", (zlong)wid);
+        setsparam("PSHD_WS_TYPE", ztrdup(wtype));
+        setiparam("PSHD_TRUNCATED", (zlong)((wflags & PSHD_WS_TRUNCATED) ? 1 : 0));
+        setiparam("PSHD_BYTES", (zlong)dlen);
+        setsparam("PSHD_OUTPUT", metafy((char *)(pl + 12), (int)dlen, META_DUP));
+        clear_err_if_dirty();
+        free(pl);
+        return 0;
+    }
+    if (type == PSHD_MSG_WS_CLOSED && plen >= 12u) {
+        uint32_t wid  = pshd_get_u32(pl + 0);
+        uint32_t code = pshd_get_u32(pl + 4);
+        uint32_t elen = pshd_get_u32(pl + 8);
+        if (12u + elen > plen) { free(pl); return 1; }
+        setsparam("PSHD_EVENT", ztrdup("ws_closed"));
+        setiparam("PSHD_ID", (zlong)wid);
+        setiparam("PSHD_WS_ID", (zlong)wid);
+        setiparam("PSHD_WS_CODE", (zlong)code);
+        setsparam("PSHD_OUTPUT", ztrdup(""));
+        setsparam("PSHD_ERROR", metafy((char *)(pl + 12), (int)elen, META_DUP));
+        err_param_dirty = (elen > 0);
+        free(pl);
+        return 0;
+    }
 
     setsparam("PSHD_EVENT", ztrdup("error"));
     setsparam("PSHD_ERROR", metafy(pl ? (char *)pl : "", (int)plen, META_DUP));
@@ -1057,12 +1104,8 @@ static int bin_pshd_sock_close(char *nam, char **args, UNUSED(Options ops), UNUS
     return send_frame_nb(PSHD_MSG_SOCK_CLOSE, next_req_id++, pl, 4u, -1, 0) < 0 ? 2 : 0;
 }
 
-/*
- * pshd_http [-X METHOD] [-H 'Name: Val']... [-d body] [-f|--data-file path] [-o path]
- *           [-t timeout_ms] [--connect-timeout ms] [-m max_bytes]
- *           [-s] [-l] [-I] [-k] [-L] [--cacert path] [--unix-socket path] <url>
- */
-static int bin_pshd_http(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+/* Shared HTTP / WebSocket request serializer (msg_type = PSHD_MSG_HTTP_REQ or PSHD_MSG_WS_OPEN) */
+static int http_or_ws_common(char *nam, char **args, uint32_t msg_type) {
     if (ensure_connected() < 0) return 2;
     uint32_t flags = 0, timeout_ms = 0, conn_timeout_ms = 0, max_bytes = PSHD_DEFAULT_CHUNK;
     const char *method = NULL;
@@ -1153,7 +1196,7 @@ static int bin_pshd_http(char *nam, char **args, UNUSED(Options ops), UNUSED(int
             if (blen > 0 && body_u) { memcpy(buf + off, body_u, (size_t)blen); off += (size_t)blen; }
 
             uint32_t req = next_req_id++;
-            int sr = send_frame_nb(PSHD_MSG_HTTP_REQ, req, buf, (uint32_t)off, -1, 1);
+            int sr = send_frame_nb(msg_type, req, buf, (uint32_t)off, -1, 1);
             pshd_secure_wipe(buf, total);
             free(buf);
             if (sr < 0) {
@@ -1170,6 +1213,7 @@ static int bin_pshd_http(char *nam, char **args, UNUSED(Options ops), UNUSED(int
                     rc = 0;
                 } else {
                     setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+                    err_param_dirty = 1;
                 }
                 free(rpl);
             }
@@ -1180,6 +1224,55 @@ static int bin_pshd_http(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     if (body_u) { pshd_secure_wipe(body_u, (size_t)blen); zsfree(body_u); }
     for (uint32_t i = 0; i < hc; i++) { pshd_secure_wipe(hdr_u[i], (size_t)hdr_l[i]); zsfree(hdr_u[i]); }
     return rc;
+}
+
+static int bin_pshd_http(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    return http_or_ws_common(nam, args, PSHD_MSG_HTTP_REQ);
+}
+
+static int bin_pshd_ws_open(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    return http_or_ws_common(nam, args, PSHD_MSG_WS_OPEN);
+}
+
+/* pshd_ws_send <ws_id> [-b] [-p] [data] */
+static int bin_pshd_ws_send(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    if (ensure_connected() < 0) return 2;
+    if (!args[0]) { zwarnnam(nam, "usage: pshd_ws_send <ws_id> [-b] [-p] [data]"); return 1; }
+    uint32_t wid = (uint32_t)strtoul(args[0], NULL, 10);
+    args++;
+    uint32_t wflags = PSHD_WS_TEXT;
+    while (*args && **args == '-') {
+        if (!strcmp(*args, "--")) { args++; break; }
+        if (!strcmp(*args, "-b")) { wflags = PSHD_WS_BINARY; args++; }
+        else if (!strcmp(*args, "-p")) { wflags = PSHD_WS_PING; args++; }
+        else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
+    }
+    int dlen_i = 0;
+    char *data_u = NULL;
+    if (*args) { data_u = ztrdup(*args); unmetafy(data_u, &dlen_i); }
+    size_t plen = 8u + (size_t)dlen_i;
+    if (plen > PSHD_MAX_FRAME) { if (data_u) zsfree(data_u); return 1; }
+    uint8_t *pl = (uint8_t *)malloc(plen);
+    if (!pl) { if (data_u) zsfree(data_u); return 1; }
+    pshd_put_u32(pl + 0, wid);
+    pshd_put_u32(pl + 4, wflags);
+    if (dlen_i > 0) memcpy(pl + 8, data_u, (size_t)dlen_i);
+    int sr = send_frame_nb(PSHD_MSG_WS_SEND, next_req_id++, pl, (uint32_t)plen, -1, 0);
+    free(pl);
+    if (data_u) zsfree(data_u);
+    return sr < 0 ? 2 : 0;
+}
+
+/* pshd_ws_close <ws_id> [code] */
+static int bin_pshd_ws_close(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    if (ensure_connected() < 0) return 2;
+    if (!args[0]) { zwarnnam(nam, "usage: pshd_ws_close <ws_id> [code]"); return 1; }
+    uint32_t wid = (uint32_t)strtoul(args[0], NULL, 10);
+    uint16_t code = args[1] ? (uint16_t)strtoul(args[1], NULL, 10) : 1000u;
+    uint8_t pl[6];
+    pshd_put_u32(pl + 0, wid);
+    pshd_put_u16(pl + 4, code);
+    return send_frame_nb(PSHD_MSG_WS_CLOSE, next_req_id++, pl, 6u, -1, 0) < 0 ? 2 : 0;
 }
 
 static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
@@ -1538,6 +1631,9 @@ static struct builtin bintab[] = {
     BUILTIN("pshd_sock_send",  BINF_HANDLES_OPTS, bin_pshd_sock_send,  1,  3, 0, NULL, NULL),
     BUILTIN("pshd_sock_close", 0,                 bin_pshd_sock_close, 1,  1, 0, NULL, NULL),
     BUILTIN("pshd_http",       BINF_HANDLES_OPTS, bin_pshd_http,       1, -1, 0, NULL, NULL),
+    BUILTIN("pshd_ws_open",    BINF_HANDLES_OPTS, bin_pshd_ws_open,    1, -1, 0, NULL, NULL),
+    BUILTIN("pshd_ws_send",    BINF_HANDLES_OPTS, bin_pshd_ws_send,    1,  4, 0, NULL, NULL),
+    BUILTIN("pshd_ws_close",   0,                 bin_pshd_ws_close,   1,  2, 0, NULL, NULL),
     BUILTIN("pshd_timer",      BINF_HANDLES_OPTS, bin_pshd_timer,      1, -1, 0, NULL, NULL),
     BUILTIN("pshd_watch",      BINF_HANDLES_OPTS, bin_pshd_watch,      1, -1, 0, NULL, NULL),
     BUILTIN("pshd_unwatch",    0,                 bin_pshd_unwatch,    1,  1, 0, NULL, NULL),

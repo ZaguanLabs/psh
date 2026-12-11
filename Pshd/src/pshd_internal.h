@@ -6,7 +6,6 @@
 
 #include "pshd_proto.h"
 
-#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/uio.h>
@@ -21,6 +20,38 @@ typedef struct {
 static inline size_t pshd_bq_len(const byte_queue_t *q) {
     return q->tail - q->head;
 }
+
+/* Portable I/O readiness multiplexer (Linux epoll(7) / POSIX poll(2) fallback) */
+#define PSHD_IO_IN   (1u << 0)
+#define PSHD_IO_OUT  (1u << 1)
+#define PSHD_IO_ERR  (1u << 2)
+#define PSHD_IO_HUP  (1u << 3)
+
+enum pshd_io_kind {
+    PSHD_IO_NONE = 0,
+    PSHD_IO_SIGCHLD,
+    PSHD_IO_CLIENT,
+    PSHD_IO_JOB_OUT,
+    PSHD_IO_JOB_ERR,
+    PSHD_IO_JOB_IN,
+    PSHD_IO_SOCK,
+    PSHD_IO_HTTP,
+    PSHD_IO_WS,
+    PSHD_IO_WATCH,
+};
+
+typedef struct {
+    int fd;
+    uint32_t kind;
+    uint32_t idx;
+    uint32_t revents;
+} pshd_io_ev_t;
+
+void pshd_io_init(void);
+void pshd_io_teardown(void);
+void pshd_io_set(int fd, uint32_t mask, uint32_t kind, uint32_t idx);
+void pshd_io_del(int fd);
+int  pshd_io_wait(pshd_io_ev_t *out, int max_out, int timeout_ms);
 
 /* Core daemon helpers exported by pshd.c */
 int64_t pshd_now_ms(void);
@@ -48,20 +79,24 @@ int  pshd_sock_add_credits(int ci, uint32_t id, uint32_t add);
 void pshd_sock_close_client(int ci);
 void pshd_sock_teardown_all(void);
 int  pshd_sock_active_count(void);
-int  pshd_sock_fill_poll(struct pollfd *pfds, int *tags, int max_n);
-void pshd_sock_handle_poll(const struct pollfd *pfds, const int *tags, int n);
+void pshd_sock_on_io(uint32_t slot, uint32_t revents);
 
-/* Lazy-dlopen libcurl HTTP/SSE subsystem (pshd_http.c) */
+/* Lazy-dlopen libcurl HTTP/SSE & WebSocket subsystem (pshd_http.c) */
 void pshd_http_init(void);
 void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_ws_handle_open(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_ws_handle_send(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_ws_handle_close(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 int  pshd_http_cancel(int ci, uint32_t id);
 int  pshd_http_add_credits(int ci, uint32_t id, uint32_t add);
 void pshd_http_close_client(int ci);
 void pshd_http_teardown_all(void);
 int  pshd_http_active_count(void);
+int  pshd_ws_active_count(void);
 int  pshd_http_next_timeout_ms(int64_t now);
-int  pshd_http_fill_poll(struct pollfd *pfds, int *tags, int max_n);
-void pshd_http_handle_poll(const struct pollfd *pfds, const int *tags, int n, int64_t now);
+void pshd_http_on_io(int fd, uint32_t revents);
+void pshd_ws_on_io(uint32_t slot, uint32_t revents);
+void pshd_http_tick(int64_t now);
 
 /* Native monotonic timers & Linux inotify file watcher subsystem (pshd_watch.c) */
 void pshd_tw_init(void);
@@ -75,7 +110,6 @@ int  pshd_timer_active_count(void);
 int  pshd_watch_active_count(void);
 int  pshd_tw_next_timeout_ms(int64_t now);
 void pshd_tw_tick(int64_t now);
-int  pshd_tw_fill_poll(struct pollfd *pfds, int max_n);
-void pshd_tw_handle_poll(const struct pollfd *pfds, int n, int64_t now);
+void pshd_tw_on_io(int64_t now);
 
 #endif /* PSHD_INTERNAL_H */

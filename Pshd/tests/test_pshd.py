@@ -1033,6 +1033,456 @@ def test_signal_wait_out_file_and_peercred():
         assert m and int(m.group(1)) > 0 and int(m.group(2)) == os.geteuid(), r.stdout
 
 
+def _ws_read_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(sock):
+    hdr = _ws_read_exact(sock, 2)
+    if not hdr:
+        return None
+    fin = (hdr[0] >> 7) & 1
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] >> 7) & 1
+    length = hdr[1] & 0x7F
+    if length == 126:
+        ext = _ws_read_exact(sock, 2)
+        if not ext:
+            return None
+        length = int.from_bytes(ext, "big")
+    elif length == 127:
+        ext = _ws_read_exact(sock, 8)
+        if not ext:
+            return None
+        length = int.from_bytes(ext, "big")
+    mask = _ws_read_exact(sock, 4) if masked else b""
+    payload = _ws_read_exact(sock, length) if length > 0 else b""
+    if payload is None:
+        return None
+    if masked:
+        payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return fin, opcode, payload
+
+
+def _ws_send_frame(sock, opcode, payload=b"", fin=1):
+    b0 = ((1 if fin else 0) << 7) | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        hdr = bytes([b0, n])
+    elif n < 65536:
+        hdr = bytes([b0, 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([b0, 127]) + n.to_bytes(8, "big")
+    sock.sendall(hdr + payload)
+
+
+def _start_ws_server(tls_ctx=None):
+    import base64
+    import hashlib
+    import socket as pysock
+
+    stats = {"auths": [], "pongs": []}
+    lsock = pysock.socket(pysock.AF_INET, pysock.SOCK_STREAM)
+    lsock.setsockopt(pysock.SOL_SOCKET, pysock.SO_REUSEADDR, 1)
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(32)
+    port = lsock.getsockname()[1]
+    stop = threading.Event()
+
+    def handle_conn(raw_conn):
+        conn = raw_conn
+        try:
+            conn.setsockopt(pysock.IPPROTO_TCP, pysock.TCP_NODELAY, 1)
+            if tls_ctx is not None:
+                conn = tls_ctx.wrap_socket(raw_conn, server_side=True)
+            req = b""
+            while b"\r\n\r\n" not in req:
+                c = conn.recv(4096)
+                if not c:
+                    return
+                req += c
+            lines = req.decode("latin1").split("\r\n")
+            path = lines[0].split(" ")[1] if len(lines[0].split(" ")) > 1 else "/"
+            hdrs = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    k, v = ln.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            if "authorization" in hdrs:
+                stats["auths"].append(hdrs["authorization"])
+            key = hdrs["sec-websocket-key"]
+            acc = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {acc}\r\n\r\n"
+            )
+            conn.sendall(resp.encode())
+
+            if path == "/frag-ping-close":
+                # 1. Send PING and verify pshd auto-replies PONG
+                _ws_send_frame(conn, 0x9, b"hb-ping")
+                # 2. Send 3-fragment text message
+                _ws_send_frame(conn, 0x1, b"part1-", fin=0)
+                _ws_send_frame(conn, 0x0, b"part2-", fin=0)
+                _ws_send_frame(conn, 0x0, b"part3", fin=1)
+                # Read PONG + echo loop until client sends "bye"
+                while True:
+                    fr = _ws_read_frame(conn)
+                    if fr is None:
+                        break
+                    _, op, pl = fr
+                    if op == 0xA:
+                        stats["pongs"].append(pl)
+                    elif op == 0x8:
+                        _ws_send_frame(conn, 0x8, (1000).to_bytes(2, "big"))
+                        break
+                    elif op in (0x1, 0x2):
+                        if pl == b"bye":
+                            _ws_send_frame(conn, 0x8, (1000).to_bytes(2, "big"))
+                            break
+                        _ws_send_frame(conn, op, pl)
+            else:
+                # Pure echo server
+                while True:
+                    fr = _ws_read_frame(conn)
+                    if fr is None:
+                        break
+                    _, op, pl = fr
+                    if op == 0x8:
+                        _ws_send_frame(conn, 0x8, (1000).to_bytes(2, "big"))
+                        break
+                    elif op == 0x9:
+                        _ws_send_frame(conn, 0xA, pl)
+                    elif op in (0x1, 0x2):
+                        _ws_send_frame(conn, op, pl)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def accept_loop():
+        lsock.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                c, _ = lsock.accept()
+            except OSError:
+                continue
+            threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+
+    t = threading.Thread(target=accept_loop, daemon=True)
+    t.start()
+
+    def shutdown():
+        stop.set()
+        try:
+            lsock.close()
+        except OSError:
+            pass
+        t.join(timeout=2.0)
+
+    return port, stats, shutdown
+
+
+def test_websocket_text_binary_fragment_ping_tls_and_close():
+    """Lazy-dlopen libcurl WebSockets: ws:// & wss:// (--cacert), Authorization header,
+    text + binary NUL-safe frames, fragment reassembly, auto-PONG, and RFC 6455 close code."""
+    with tempfile.TemporaryDirectory(prefix="pshd-ws-") as td:
+        cert = Path(td) / "cert.pem"
+        key = Path(td) / "key.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+             "-keyout", str(key), "-out", str(cert), "-days", "1",
+             "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(cert), str(key))
+
+        ws_port, ws_stats, ws_stop = _start_ws_server(None)
+        wss_port, wss_stats, wss_stop = _start_ws_server(ctx)
+        try:
+            r = run_psh(f'''
+                pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+                pshd_stats; print -r -- "BEFORE: $REPLY"
+
+                # 1. ws:// with Authorization, fragmented message, auto-PONG, text & binary NUL echo, close code 1000
+                pshd_ws_open -H "Authorization: Bearer ws-secret-xyz" -t 5000 "ws://127.0.0.1:{ws_port}/frag-ping-close" || exit 2
+                w1=$REPLY
+                pshd_poll -t 5000 || exit 3
+                print -r -- "OPEN1: ev=$PSHD_EVENT id=$PSHD_WS_ID"
+
+                # Receive 3-part fragmented message reassembled into one ws_msg
+                pshd_poll -t 5000 || exit 4
+                print -r -- "FRAG: ev=$PSHD_EVENT type=$PSHD_WS_TYPE out=[$PSHD_OUTPUT]"
+
+                # Text echo
+                pshd_ws_send "$w1" "hello-ws" || exit 5
+                pshd_poll -t 5000 || exit 6
+                print -r -- "TEXT: ev=$PSHD_EVENT type=$PSHD_WS_TYPE out=[$PSHD_OUTPUT]"
+
+                # Binary with embedded NUL bytes
+                pshd_ws_send "$w1" -b $'bin\\0mid\\0end' || exit 7
+                pshd_poll -t 5000 || exit 8
+                local bin_hex
+                bin_hex=$(printf '%s' "$PSHD_OUTPUT" | od -An -tx1 | tr -d ' \\n')
+                print -r -- "BIN: ev=$PSHD_EVENT type=$PSHD_WS_TYPE bytes=$PSHD_BYTES hex=$bin_hex"
+
+                # Trigger server close(1000)
+                pshd_ws_send "$w1" "bye" || exit 9
+                pshd_wait "$w1" -t 5000 || exit 10
+                print -r -- "CLOSE1: ev=$PSHD_EVENT code=$PSHD_WS_CODE err=[$PSHD_ERROR]"
+
+                # 2. wss:// with --cacert
+                pshd_ws_open --cacert "{cert}" -t 5000 "wss://127.0.0.1:{wss_port}/echo" || exit 11
+                w2=$REPLY
+                pshd_poll -t 5000 || exit 12
+                pshd_ws_send "$w2" "tls-ws-ok" || exit 13
+                pshd_poll -t 5000 || exit 14
+                print -r -- "WSS: ev=$PSHD_EVENT type=$PSHD_WS_TYPE out=[$PSHD_OUTPUT]"
+                pshd_ws_close "$w2" 1000
+
+                pshd_stats; print -r -- "AFTER: $REPLY"
+                pshd_close
+            ''')
+            assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+            mb = re.search(r"BEFORE: .*caps=(\d+)", r.stdout)
+            ma = re.search(r"AFTER: .*caps=(\d+)", r.stdout)
+            assert mb and ma, r.stdout
+            assert (int(mb.group(1)) & 32) == 0, "PSHD_CAP_WS should be 0 before lazy dlopen"
+            assert (int(ma.group(1)) & 32) == 32, "PSHD_CAP_WS should be set after WebSocket"
+            assert "OPEN1: ev=ws_open" in r.stdout, r.stdout
+            assert "FRAG: ev=ws_msg type=text out=[part1-part2-part3]" in r.stdout, r.stdout
+            assert "TEXT: ev=ws_msg type=text out=[hello-ws]" in r.stdout, r.stdout
+            assert "BIN: ev=ws_msg type=binary bytes=11 hex=62696e006d696400656e64" in r.stdout, r.stdout
+            assert "CLOSE1: ev=ws_closed code=1000 err=[]" in r.stdout, r.stdout
+            assert "WSS: ev=ws_msg type=text out=[tls-ws-ok]" in r.stdout, r.stdout
+            assert "Bearer ws-secret-xyz" in ws_stats["auths"], ws_stats
+            assert b"hb-ping" in ws_stats["pongs"], f"Auto-PONG not received by server: {ws_stats}"
+        finally:
+            ws_stop()
+            wss_stop()
+
+
+def test_high_scale_dynamic_tables_beyond_legacy_limits():
+    """Verify dynamic tables scale past old 64-entry limits under Linux epoll:
+    80 simultaneous AF_UNIX pairs (161 active sockets), 100 timers, and 80 concurrent jobs."""
+    with tempfile.TemporaryDirectory(prefix="pshd-scale-") as td:
+        sp = Path(td) / "scale.sock"
+        r = run_psh(f'''
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+            pshd_stats; print -r -- "S0: $REPLY"
+
+            # 1. 100 simultaneous timers (> old 64 limit)
+            local i
+            for (( i=1; i<=100; i++ )); do
+                pshd_timer 10 "t$i" || exit 2
+            done
+            local tfires=0
+            while (( tfires < 100 )); do
+                pshd_poll -t 5000 || exit 3
+                [[ $PSHD_EVENT == timer ]] && (( tfires++ ))
+            done
+
+            # 2. 80 simultaneous AF_UNIX connections = 161 active sockets (> old 64 limit)
+            pshd_listen -l -r -m 0600 "{sp}" || exit 4
+            lid=$REPLY
+            local -a cids=() sids=()
+            for (( i=1; i<=80; i++ )); do
+                pshd_connect -l "{sp}" || exit 5
+                cids+=("$REPLY")
+            done
+            while (( ${{#sids}} < 80 )); do
+                pshd_poll -t 5000 || exit 6
+                [[ $PSHD_EVENT == sock_accept ]] && sids+=("$PSHD_CONN_ID")
+            done
+            pshd_stats; print -r -- "S_PEAK_SOCKS: $REPLY"
+            for id in "${{cids[@]}}" "${{sids[@]}}"; do
+                pshd_sock_close "$id"
+            done
+            pshd_sock_close "$lid"
+
+            # 3. 80 concurrent jobs (> old 64 limit)
+            for (( i=1; i<=80; i++ )); do
+                pshd_submit -t 10000 -- /bin/sh -c 'sleep 0.05; echo ok' || exit 7
+            done
+            local jdone=0
+            while (( jdone < 80 )); do
+                pshd_poll -t 10000 || exit 8
+                [[ $PSHD_EVENT == done ]] && (( jdone++ ))
+            done
+
+            pshd_stats; print -r -- "S1: $REPLY"
+            print -r -- "SCALE_OK timers=$tfires socks=${{#sids}} jobs=$jdone"
+            pshd_close
+        ''')
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "SCALE_OK timers=100 socks=80 jobs=80" in r.stdout, r.stdout
+        m0 = re.search(r"S0: .*open_fds=(\d+) caps=(\d+)", r.stdout)
+        mp = re.search(r"S_PEAK_SOCKS: .*socks=(\d+)", r.stdout)
+        m1 = re.search(r"S1: .*active=(\d+).*socks=(\d+).*timers=(\d+).*open_fds=(\d+)", r.stdout)
+        assert m0 and mp and m1, r.stdout
+        if sys.platform == "linux":
+            assert (int(m0.group(2)) & 16) == 16, f"PSHD_CAP_EPOLL not set on Linux: {r.stdout}"
+        assert int(mp.group(1)) == 161, f"Expected 161 peak sockets, got {mp.group(1)}"
+        assert int(m1.group(1)) == 0 and int(m1.group(2)) == 0 and int(m1.group(3)) == 0, r.stdout
+        assert int(m0.group(1)) == int(m1.group(4)), f"FD leak after high-scale burst: {m0.group(1)} -> {m1.group(4)}"
+
+
+def test_all_subsystems_concurrent_stress_soak():
+    """Concurrent all-subsystem soak inside ONE single pshd:
+    jobs + bidir streams + AF_UNIX sockets + HTTP/SSE + WebSockets + timers + inotify watches."""
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if self.path == "/sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for k in range(4):
+                    self.wfile.write(f"data: sse-{k}\n".encode())
+                    self.wfile.flush()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+    class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    hsrv = S(("127.0.0.1", 0), H)
+    hport = hsrv.server_address[1]
+    threading.Thread(target=hsrv.serve_forever, daemon=True).start()
+    wport, _, wstop = _start_ws_server(None)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="pshd-soak-") as td:
+            sp = Path(td) / "soak.sock"
+            wdir = Path(td) / "wdir"
+            wdir.mkdir()
+            r = run_psh(f'''
+                pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+
+                # 1. Watch directory (Linux)
+                local want_watch=0 wid=0
+                if [[ $(uname -s) == Linux ]]; then
+                    pshd_watch -d 15 "{wdir}" || exit 2
+                    wid=$REPLY
+                    want_watch=1
+                fi
+
+                # 2. AF_UNIX listener + 6 client connections
+                pshd_listen -l -r -m 0600 "{sp}" || exit 3
+                lid=$REPLY
+                local -a sock_cids=()
+                local i
+                for (( i=1; i<=6; i++ )); do
+                    pshd_connect -l "{sp}" || exit 4
+                    sock_cids+=("$REPLY")
+                    pshd_sock_send "$REPLY" -e $'hello\\n' || exit 5
+                done
+
+                # 3. 2 bidirectional streams (100 lines each = 200 lines)
+                local -a str_ids=()
+                for (( i=1; i<=2; i++ )); do
+                    pshd_stream -l -m 32768 -t 15000 -- python3 -u -c '
+for k in range(100): print(f"s-{{k}}")
+' || exit 6
+                    str_ids+=("$REPLY")
+                done
+
+                # 4. 20 concurrent subprocess jobs
+                for (( i=1; i<=20; i++ )); do
+                    pshd_submit -t 10000 -- /bin/echo "job-$i" || exit 7
+                done
+
+                # 5. 10 HTTP requests (8 GET + 2 SSE)
+                for (( i=1; i<=8; i++ )); do
+                    pshd_http -t 10000 "http://127.0.0.1:{hport}/ok" || exit 8
+                done
+                for (( i=1; i<=2; i++ )); do
+                    pshd_http -l -t 10000 "http://127.0.0.1:{hport}/sse" || exit 9
+                done
+
+                # 6. 2 WebSocket echo connections (5 msgs each = 10 msgs)
+                local -a ws_ids=()
+                for (( i=1; i<=2; i++ )); do
+                    pshd_ws_open -t 10000 "ws://127.0.0.1:{wport}/echo" || exit 10
+                    ws_ids+=("$REPLY")
+                done
+
+                # 7. 6 timers
+                for (( i=1; i<=6; i++ )); do
+                    pshd_timer $(( 10 * i )) "tm-$i" || exit 11
+                done
+
+                # Trigger watch event
+                print -r -- "soak" > "{wdir}/ev.txt"
+
+                local jobs_done=0 str_lines=0 sock_closed=0 http_done=0 sse_lines=0
+                local ws_msgs=0 ws_open=0 timers_done=0 watch_got=0
+                typeset -A ws_sent=()
+                while (( jobs_done < 22 || str_lines < 200 || sock_closed < 12 || http_done < 10 || sse_lines < 8 || ws_msgs < 10 || timers_done < 6 || watch_got < want_watch )); do
+                    pshd_poll -t 10000 || exit 12
+                    case "$PSHD_EVENT" in
+                        done) (( jobs_done++ )) ;;
+                        stream_data)
+                            (( str_lines++ ))
+                            (( str_lines % 32 == 0 )) && pshd_credit "$PSHD_JOB_ID" 32768 ;;
+                        sock_eof)
+                            pshd_sock_send "$PSHD_CONN_ID" -e $'ack\\n' ;;
+                        sock_closed) (( sock_closed++ )) ;;
+                        http_data)
+                            (( sse_lines++ ))
+                            pshd_credit "$PSHD_HTTP_ID" 16384 ;;
+                        http_done) (( http_done++ )) ;;
+                        ws_open)
+                            (( ws_open++ ))
+                            for k in 1 2 3 4 5; do
+                                pshd_ws_send "$PSHD_WS_ID" "m-$k" || exit 13
+                            done ;;
+                        ws_msg) (( ws_msgs++ )) ;;
+                        timer) (( timers_done++ )) ;;
+                        watch) (( watch_got++ )) ;;
+                    esac
+                done
+
+                for id in "${{ws_ids[@]}}"; do pshd_ws_close "$id" 1000; done
+                pshd_sock_close "$lid"
+                (( wid > 0 )) && pshd_unwatch "$wid"
+                pshd_stats; print -r -- "SOAK_STATS: $REPLY"
+                print -r -- "SOAK_OK jobs=$jobs_done slines=$str_lines sclosed=$sock_closed http=$http_done sse=$sse_lines ws=$ws_msgs timers=$timers_done watch=$watch_got"
+                pshd_close
+            ''')
+            assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+            assert "SOAK_OK jobs=22 slines=200 sclosed=12 http=10 sse=8 ws=10 timers=6" in r.stdout, r.stdout
+            ms = re.search(
+                r"SOAK_STATS: .*active=(\d+).*socks=(\d+).*http=(\d+).*ws=(\d+).*timers=(\d+).*watches=(\d+)",
+                r.stdout,
+            )
+            assert ms and all(int(ms.group(g)) == 0 for g in range(1, 7)), r.stdout
+    finally:
+        hsrv.shutdown()
+        wstop()
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1050,6 +1500,9 @@ def main():
         test_watch_inotify_file_dir_debounce_and_unwatch,
         test_http_head_upload_download_connect_timeout_and_reuse,
         test_signal_wait_out_file_and_peercred,
+        test_websocket_text_binary_fragment_ping_tls_and_close,
+        test_high_scale_dynamic_tables_beyond_legacy_limits,
+        test_all_subsystems_concurrent_stress_soak,
         test_pty_interactive_and_resize,
         test_slot_supersede_and_monotonic_debounce,
         test_utf8_and_ansi_safe_truncation,

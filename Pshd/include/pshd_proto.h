@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PSHD_PROTO_VER       3u
+#define PSHD_PROTO_VER       4u
 #define PSHD_HDR_LEN         12u
 #define PSHD_MAX_FRAME       (1024u * 1024u)
 #define PSHD_MAX_CAPTURE     (512u * 1024u)
@@ -34,12 +34,13 @@
 #define PSHD_MAX_HTTP_HLEN   (16u * 1024u)
 #define PSHD_MAX_URL_LEN     (16u * 1024u)
 #define PSHD_MAX_METHOD_LEN  31u
-#define PSHD_MAX_JOBS        64
-#define PSHD_MAX_SOCKS       64
-#define PSHD_MAX_HTTP        32
-#define PSHD_MAX_TIMERS      64
-#define PSHD_MAX_WATCHES     64
-#define PSHD_MAX_CLIENTS     16
+#define PSHD_MAX_JOBS        1024
+#define PSHD_MAX_SOCKS       1024
+#define PSHD_MAX_HTTP        256
+#define PSHD_MAX_WS          256
+#define PSHD_MAX_TIMERS      1024
+#define PSHD_MAX_WATCHES     1024
+#define PSHD_MAX_CLIENTS     128
 #define PSHD_MAX_POLL_FDS    64
 #define PSHD_DEFAULT_GRACE   200u
 #define PSHD_DEFAULT_CHUNK   65536u
@@ -90,6 +91,14 @@ enum pshd_msg_type {
     PSHD_MSG_WATCH_ADD    = 45,  /* [u32 flags][u32 debounce_ms][u32 path_len][path] */
     PSHD_MSG_WATCH_DEL    = 46,  /* [u32 watch_id] */
     PSHD_MSG_WATCH_EV     = 47,  /* [u32 watch_id][u32 mask][u32 path_len][path][u32 name_len][name] */
+
+    /* Async WebSockets (lazy-dlopen libcurl curl_ws_*) */
+    PSHD_MSG_WS_OPEN      = 50,  /* Same wire spec as pshd_parse_http (method="GET", url=ws/wss) */
+    PSHD_MSG_WS_SEND      = 51,  /* [u32 ws_id][u32 ws_flags][bytes] */
+    PSHD_MSG_WS_CLOSE     = 52,  /* [u32 ws_id][u16 close_code] */
+    PSHD_MSG_WS_OPENED    = 53,  /* [u32 ws_id] */
+    PSHD_MSG_WS_MSG       = 54,  /* [u32 ws_id][u32 ws_flags][u32 len][bytes] */
+    PSHD_MSG_WS_CLOSED    = 55,  /* [u32 ws_id][u32 close_code][u32 err_len][err] */
 };
 
 /* Daemon capability bits reported in MSG_READY & STATS */
@@ -98,6 +107,8 @@ enum pshd_caps {
     PSHD_CAP_DUMPABLE    = 1u << 1,
     PSHD_CAP_HTTP_LOADED = 1u << 2,
     PSHD_CAP_WATCH       = 1u << 3,
+    PSHD_CAP_EPOLL       = 1u << 4,
+    PSHD_CAP_WS          = 1u << 5,
 };
 
 /* Job / stream submission flags */
@@ -136,6 +147,15 @@ enum pshd_http_flags {
     PSHD_HTTP_INSECURE_TLS  = 1u << 2,
     PSHD_HTTP_FOLLOW_REDIR  = 1u << 3,
     PSHD_HTTP_NOBODY        = 1u << 4, /* HEAD request (CURLOPT_NOBODY=1) */
+};
+
+/* WebSocket frame/message flags */
+enum pshd_ws_flags {
+    PSHD_WS_TEXT      = 1u << 0,
+    PSHD_WS_BINARY    = 1u << 1,
+    PSHD_WS_PING      = 1u << 2,
+    PSHD_WS_PONG      = 1u << 3,
+    PSHD_WS_TRUNCATED = 1u << 4,
 };
 
 /* Timer flags */
