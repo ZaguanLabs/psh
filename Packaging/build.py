@@ -11,7 +11,7 @@ import subprocess
 
 from elf import split_symbols
 from version import versions
-from compiler import compile_core, compiler_flags, compiler_identity
+from compiler import compile_core, compiler_flags, compiler_identity, hardening_flags
 
 ROOT = Path(__file__).resolve().parent.parent
 PROJECT_VERSION, VERSION = versions(ROOT)
@@ -115,7 +115,9 @@ def main():
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}, text=True).splitlines()
     enable_gdbm = any((Path(folder) / "zsh/db/gdbm.so").is_file() for folder in stock_paths)
     configured_cflags, configured_ldflags = compiler_flags(args.optimization)
-    settings = {"symbols": args.symbols, "cflags": configured_cflags, "ldflags": configured_ldflags, "profile": args.profile,
+    h_cflags, h_ldflags, h_exeldflags = hardening_flags()
+    settings = {"symbols": args.symbols, "cflags": configured_cflags, "ldflags": configured_ldflags,
+                "exeldflags": h_exeldflags, "profile": args.profile,
                 "debug_assertions": debug_assertions, "optimization": args.optimization,
                 "gdbm": enable_gdbm,
                 "compiler": compiler_identity()}
@@ -196,13 +198,16 @@ def main():
     libexec.mkdir(parents=True, exist_ok=True)
     pshd_bin = libexec / "pshd"
     pshd_libs = ["-lutil", "-ldl"] if os.uname().sysname == "Linux" else []
-    run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
+    pshd_harden_c = h_cflags.split() if h_cflags else []
+    pshd_harden_ld = (h_ldflags.split() if h_ldflags else []) + (h_exeldflags.split() if h_exeldflags else [])
+    run(["cc", "-O2", "-g", "-Wall", "-Wextra", "-Werror", *pshd_harden_c,
          f"-I{core / 'Pshd/include'}", f"-I{core / 'Pshd/src'}",
          str(core / "Pshd/src/pshd.c"),
          str(core / "Pshd/src/pshd_io.c"),
          str(core / "Pshd/src/pshd_sock.c"),
          str(core / "Pshd/src/pshd_http.c"),
          str(core / "Pshd/src/pshd_watch.c"),
+         *pshd_harden_ld,
          "-o", str(pshd_bin), *pshd_libs],
         core, logs / "pshd-build.log")
     pshd_bin.chmod(0o755)
@@ -212,8 +217,12 @@ def main():
         if name == "Makefile" or name.startswith("src/"):
             copy(ROOT / "Vendor/zcurl" / name, curl_source / name)
     apply_vendor_patches(sources["zcurl"], {"src/zcurl.c": curl_source / "src/zcurl.c"})
-    run(["make", "all", f"ZSH_SRC={core}", "CFLAGS=-O2 -g"],
-        curl_source, logs / "zcurl-build.log")
+    zcurl_c_extra = [f for f in h_cflags.split() if f != "-fPIE"]
+    zcurl_cflags = " ".join(["-O2", "-g", *zcurl_c_extra])
+    zcurl_make = ["make", "all", f"ZSH_SRC={core}", "CFLAGS=" + zcurl_cflags]
+    if h_ldflags:
+        zcurl_make.append("LDFLAGS=" + h_ldflags)
+    run(zcurl_make, curl_source, logs / "zcurl-build.log")
     copy(curl_source / "build/zcurl.so", modules / "zcurl.so")
     runtime = {"zjson": ["zjson.zsh", "lib"], "zhtml2md": ["zhtml2md.zsh", "lib", "data"],
                "zoup": ["functions", "bin"], "ztoml": ["ztoml.zsh"],

@@ -75,52 +75,82 @@
 
 #define MAX_QUEUE_SIZE 128
 
+#if defined(__GNUC__) || defined(__clang__)
+extern void run_queued_signals_slow(void) __attribute__((cold, noinline));
+# define PSH_SIGNAL_BARRIER() __asm__ volatile("" ::: "memory")
+# define PSH_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+extern void run_queued_signals_slow(void);
+# define PSH_SIGNAL_BARRIER() ((void)0)
+# define PSH_UNLIKELY(x) (x)
+#endif
+
 #define run_queued_signals() do { \
-    while (queue_front != queue_rear) {      /* while signals in queue */ \
-	sigset_t oset; \
-	queue_front = (queue_front + 1) % MAX_QUEUE_SIZE; \
-	oset = signal_setmask(signal_mask_queue[queue_front]); \
-	zhandler(signal_queue[queue_front]);  /* handle queued signal   */ \
-	signal_setmask(oset); \
-    } \
+    if (PSH_UNLIKELY(queue_front != queue_rear)) \
+	run_queued_signals_slow(); \
 } while (0)
 
 #ifdef DEBUG
 
-#define queue_signals()    (queue_in++, queueing_enabled++)
+#define queue_signals() do { \
+    queue_in++; \
+    queueing_enabled++; \
+    PSH_SIGNAL_BARRIER(); \
+} while (0)
 
-#define unqueue_signals()  do { \
+#define unqueue_signals() do { \
+    PSH_SIGNAL_BARRIER(); \
     DPUTS(!queueing_enabled, "BUG: unqueue_signals called but not queueing"); \
     --queue_in; \
-    if (!--queueing_enabled) run_queued_signals(); \
+    if (!--queueing_enabled) { \
+	PSH_SIGNAL_BARRIER(); \
+	run_queued_signals(); \
+    } \
 } while (0)
 
 #define dont_queue_signals() do { \
+    PSH_SIGNAL_BARRIER(); \
     queue_in = queueing_enabled; \
     queueing_enabled = 0; \
+    PSH_SIGNAL_BARRIER(); \
     run_queued_signals(); \
 } while (0)
 
 #define restore_queue_signals(q) do { \
+    PSH_SIGNAL_BARRIER(); \
     DPUTS2(queueing_enabled && queue_in != q, \
          "BUG: q = %d != queue_in = %d", q, queue_in); \
     queue_in = (queueing_enabled = (q)); \
+    PSH_SIGNAL_BARRIER(); \
 } while (0)
 
 #else /* !DEBUG */
 
-#define queue_signals()    (queueing_enabled++)
+#define queue_signals() do { \
+    queueing_enabled++; \
+    PSH_SIGNAL_BARRIER(); \
+} while (0)
 
-#define unqueue_signals()  do { \
-    if (!--queueing_enabled) run_queued_signals(); \
+#define unqueue_signals() do { \
+    PSH_SIGNAL_BARRIER(); \
+    if (!--queueing_enabled) { \
+	PSH_SIGNAL_BARRIER(); \
+	run_queued_signals(); \
+    } \
 } while (0)
 
 #define dont_queue_signals() do { \
+    PSH_SIGNAL_BARRIER(); \
     queueing_enabled = 0; \
+    PSH_SIGNAL_BARRIER(); \
     run_queued_signals(); \
 } while (0)
 
-#define restore_queue_signals(q) (queueing_enabled = (q))
+#define restore_queue_signals(q) do { \
+    PSH_SIGNAL_BARRIER(); \
+    queueing_enabled = (q); \
+    PSH_SIGNAL_BARRIER(); \
+} while (0)
 
 #endif /* DEBUG */
 

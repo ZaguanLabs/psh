@@ -6008,7 +6008,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 	}
     }
     laststart = ptr;
-    if (*ptr && !(eptr && ptr >= eptr)) {
+    if (!(eptr && ptr >= eptr) && *ptr) {
 	if (is_utf8 < 0)
 	    is_utf8 = psh_ctype_is_utf8();
 	if (is_utf8) {
@@ -6017,7 +6017,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		unsigned char b0;
 		wchar_t uwc;
 
-		if (!*p || (eptr && p >= eptr))
+		if ((eptr && p >= eptr) || !*p)
 		    return num;
 		if ((unsigned char)*p - 1U < 127U)
 		    goto count_ascii;
@@ -6035,7 +6035,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		}
 		if (b0 >= 0xC2 && b0 <= 0xDF) {
 		    unsigned char b1;
-		    if (!*p || (eptr && p >= eptr))
+		    if ((eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6047,7 +6047,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		    uwc = (wchar_t)(((b0 & 0x1F) << 6) | (b1 & 0x3F));
 		} else if (b0 >= 0xE0 && b0 <= 0xEF) {
 		    unsigned char b1, b2;
-		    if (!*p || (eptr && p >= eptr))
+		    if ((eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6057,7 +6057,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		    if ((b1 & 0xC0) != 0x80 ||
 			(b0 == 0xE0 && b1 < 0xA0) ||
 			(b0 == 0xED && b1 > 0x9F) ||
-			!*p || (eptr && p >= eptr))
+			(eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6071,7 +6071,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 				    (b2 & 0x3F));
 		} else if (b0 >= 0xF0 && b0 <= 0xF4) {
 		    unsigned char b1, b2, b3;
-		    if (!*p || (eptr && p >= eptr))
+		    if ((eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6081,7 +6081,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		    if ((b1 & 0xC0) != 0x80 ||
 			(b0 == 0xF0 && b1 < 0x90) ||
 			(b0 == 0xF4 && b1 > 0x8F) ||
-			!*p || (eptr && p >= eptr))
+			(eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6089,7 +6089,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 		    } else
 			b2 = (unsigned char)*p++;
 		    if ((b2 & 0xC0) != 0x80 ||
-			!*p || (eptr && p >= eptr))
+			(eptr && p >= eptr) || !*p)
 			break;
 		    if (*p == Meta) {
 			if (++p == eptr || !*p) break;
@@ -6116,7 +6116,7 @@ mb_metastrlenend(char *ptr, int width, char *eptr)
 	    }
 	}
     }
-    while (*ptr && !(eptr && ptr >= eptr)) {
+    while (!(eptr && ptr >= eptr) && *ptr) {
 	if (*ptr == Meta)
 	    inchar = *++ptr ^ 32;
 	else

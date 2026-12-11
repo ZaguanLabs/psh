@@ -1521,7 +1521,7 @@ mbc_is_writable_int(Param pm)
 	(!isset(WARNNESTEDVAR) || pm->level >= locallevel);
 }
 
-static inline int
+static int PSH_COLD_NOINLINE
 mbc_read_var(const struct mbc_view *vw, Param *pms, unsigned vi, zlong *out)
 {
     Param pm = pms[vi];
@@ -1565,7 +1565,7 @@ mbc_read_var(const struct mbc_view *vw, Param *pms, unsigned vi, zlong *out)
     return 0;
 }
 
-static inline Param
+static Param PSH_COLD_NOINLINE
 mbc_get_writable_int(const struct mbc_view *vw, Param *pms, unsigned vi)
 {
     Param pm = pms[vi];
@@ -1714,7 +1714,7 @@ mbc_read_var_num(const struct mbc_view *vw, Param *pms, unsigned vi,
     return 0;
 }
 
-static inline Param
+static Param PSH_COLD_NOINLINE
 mbc_get_writable_num(const struct mbc_view *vw, Param *pms, unsigned vi,
 		     int *kind_out)
 {
@@ -1759,7 +1759,7 @@ mbc_bop_truthy(mnumber v, int *truth_out)
     return 0;
 }
 
-static inline Param
+static Param PSH_COLD_NOINLINE
 mbc_get_readable_arr(const struct mbc_view *vw, Param *pms, unsigned vi)
 {
     Param pm = pms[vi];
@@ -2303,6 +2303,9 @@ fallback:
     return 0;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-crossjumping")))
+#endif
 static int
 mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 {

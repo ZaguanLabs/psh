@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import subprocess
 import sys
@@ -14,9 +15,30 @@ def compiler_identity():
     return {"command": command, "version": version.splitlines()[0]}
 
 
+def hardening_flags():
+    """Return (cflags, ldflags, exeldflags) for Linux ELF binary hardening."""
+    if not sys.platform.startswith("linux"):
+        return "", "", ""
+    cflags = ["-fPIE", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"]
+    if platform.machine() in ("x86_64", "AMD64", "i686"):
+        cflags.extend(["-fcf-protection=full", "-fno-plt"])
+    ldflags = ["-Wl,-z,relro,-z,now"]
+    exeldflags = ["-pie"]
+    return " ".join(cflags), " ".join(ldflags), " ".join(exeldflags)
+
+
 def compiler_flags(optimization, profiles="@PROFILE_DIR@", generate=False):
-    base = "-O2 -g -ffunction-sections -fdata-sections" + (" -flto" if "lto" in optimization else "")
-    link = "-g -Wl,--gc-sections" + (" -flto" if "lto" in optimization else "")
+    h_cflags, h_ldflags, _ = hardening_flags()
+    base = "-O2 -g -ffunction-sections -fdata-sections"
+    if h_cflags:
+        base += " " + h_cflags
+    if "lto" in optimization:
+        base += " -flto"
+    link = "-g -Wl,--gc-sections"
+    if h_ldflags:
+        link += " " + h_ldflags
+    if "lto" in optimization:
+        link += " -flto"
     if optimization.startswith("pgo"):
         flag = shlex.quote(("-fprofile-generate=" if generate else "-fprofile-use=") + str(profiles))
         base += " " + flag
@@ -29,6 +51,7 @@ def compiler_flags(optimization, profiles="@PROFILE_DIR@", generate=False):
 def compile_core(root, core, work, configure, jobs, optimization):
     logs = work / "logs"
     profiles = work / "profiles"
+    _, _, exeldflags = hardening_flags()
     base, base_link = compiler_flags("lto" if "lto" in optimization else "standard")
     env = dict(os.environ, LC_ALL="C.UTF-8")
     # Exported gcov relocation settings must not redirect this build's evidence.
@@ -37,9 +60,12 @@ def compile_core(root, core, work, configure, jobs, optimization):
 
     def run(name, command, cflags=base, ldflags=base_link):
         print("Running:", " ".join(map(str, command)), flush=True)
+        run_env = dict(env, CFLAGS=cflags, LDFLAGS=ldflags)
+        if exeldflags:
+            run_env["EXELDFLAGS"] = exeldflags
         with (logs / (name + ".log")).open("wb") as out:
             subprocess.run(list(map(str, command)), cwd=core,
-                           env=dict(env, CFLAGS=cflags, LDFLAGS=ldflags),
+                           env=run_env,
                            stdout=out, stderr=subprocess.STDOUT, check=True)
 
     training = None
@@ -54,6 +80,8 @@ def compile_core(root, core, work, configure, jobs, optimization):
         profiles.mkdir()
         generate, generate_link = compiler_flags(optimization, profiles, generate=True)
         overrides = ["CFLAGS=" + generate, "LDFLAGS=" + generate_link]
+        if exeldflags:
+            overrides.append("EXELDFLAGS=" + exeldflags)
         run("training-build", ["make", f"-j{jobs}", *overrides], generate, generate_link)
         modules = work / "training-modules"
         run("training-modules", ["make", f"MODDIR={modules}", "install.modules", *overrides], generate, generate_link)
@@ -72,7 +100,10 @@ def compile_core(root, core, work, configure, jobs, optimization):
         cflags, ldflags = compiler_flags(optimization, profiles)
     else:
         cflags, ldflags = base, base_link
-    run("core-build", ["make", f"-j{jobs}", "CFLAGS=" + cflags, "LDFLAGS=" + ldflags], cflags, ldflags)
+    core_overrides = ["CFLAGS=" + cflags, "LDFLAGS=" + ldflags]
+    if exeldflags:
+        core_overrides.append("EXELDFLAGS=" + exeldflags)
+    run("core-build", ["make", f"-j{jobs}", *core_overrides], cflags, ldflags)
     if training:
         # Unloaded optional modules have no training data. GCC uses its ordinary
         # heuristics for them; preserve and identify every such warning.

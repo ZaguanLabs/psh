@@ -84,6 +84,19 @@ mod_export sigset_t signal_mask_queue[MAX_QUEUE_SIZE];
 mod_export volatile int queue_in;
 #endif
 
+/**/
+mod_export void
+run_queued_signals_slow(void)
+{
+    while (queue_front != queue_rear) {      /* while signals in queue */
+	sigset_t oset;
+	queue_front = (int)((unsigned)(queue_front + 1) % MAX_QUEUE_SIZE);
+	oset = signal_setmask(signal_mask_queue[queue_front]);
+	zhandler(signal_queue[queue_front]);  /* handle queued signal   */
+	signal_setmask(oset);
+    }
+}
+
 /* Variables used by trap queueing */
 
 /**/
@@ -419,17 +432,16 @@ zhandler(int sig)
  
     /* Are we queueing signals now?      */
     if (queueing_enabled) {
-        int temp_rear = ++queue_rear % MAX_QUEUE_SIZE;
+        int temp_rear = (int)((unsigned)(queue_rear + 1) % MAX_QUEUE_SIZE);
 
 	DPUTS(temp_rear == queue_front, "BUG: signal queue full");
 	/* Make sure it's not full (extremely unlikely) */
         if (temp_rear != queue_front) {
-	    /* ok, not full, so add to queue   */
+	    /* save signal caught and mask before publishing rear */
+            signal_queue[temp_rear] = sig;
+            signal_mask_queue[temp_rear] = oldmask;
+            PSH_SIGNAL_BARRIER();
             queue_rear = temp_rear;
-	    /* save signal caught              */
-            signal_queue[queue_rear] = sig;
-	    /* save current signal mask        */
-            signal_mask_queue[queue_rear] = oldmask;
         }
         return;
     }
@@ -989,13 +1001,14 @@ handletrap(int sig)
     if (trap_queueing_enabled)
     {
 	/* Code borrowed from signal queueing */
-	int temp_rear = ++trap_queue_rear % MAX_QUEUE_SIZE;
+	int temp_rear = (int)((unsigned)(trap_queue_rear + 1) % MAX_QUEUE_SIZE);
 
 	DPUTS(temp_rear == trap_queue_front, "BUG: trap queue full");
 	/* If queue is not full... */
 	if (temp_rear != trap_queue_front) {
+	    trap_queue[temp_rear] = sig;
+	    PSH_SIGNAL_BARRIER();
 	    trap_queue_rear = temp_rear;
-	    trap_queue[trap_queue_rear] = sig;
 	}
 	return 1;
     }
