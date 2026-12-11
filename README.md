@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc8**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc9**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,15 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+rc9 bundles **`pshd`** (`libexec/pshd` + `zmodload psh/pshd`, protocol v4) for
+unified per-invocation job/PTY supervision, bidirectional streams, `AF_UNIX`
+sockets, lazy-`dlopen` async HTTP/SSE & WebSockets, monotonic timers, and
+`inotify` watches (~195 KiB idle PSS), enables full Linux ELF hardening (PIE,
+Full RELRO, `-fno-plt`, stack canaries, `_FORTIFY_SOURCE=2`, Intel CET), fixes
+signal barrier and queue-overflow bugs, outlines cold signal delivery
+(−9.2% `.text`), and optimizes Math VM machine code.
+[rc9 release notes](Releases/1.0.0-rc9.md) · [Pshd guide](Pshd/README.md)
 
 rc8 delivers fourteen optimization rounds (rounds 123–136) across startup,
 pipeline execution, command/local/function dispatch, the math VM, geometric
@@ -41,7 +50,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc8 (zsh 5.9.2)
+# psh 1.0.0-rc9 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

@@ -1,5 +1,15 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc9** adds the bundled per-invocation **`pshd`** runtime and
+`psh/pshd` native module (protocol v4: `epoll`, dynamic high-scale tables,
+supervised jobs/PTYs, bidirectional streams, `AF_UNIX` sockets, lazy-`dlopen`
+`libcurl` async HTTP/SSE & WebSockets, timers, and `inotify` watches), enables
+full Linux ELF hardening (PIE, Full RELRO, `-fno-plt`, stack canaries,
+`_FORTIFY_SOURCE=2`, Intel CET) across `psh`, `pshd`, and modules, fixes signal
+compiler-reordering and queue-overflow bugs, outlines cold signal delivery
+(−9.2% `.text`), and improves Math VM machine-code generation.
+[rc9 release notes](Releases/1.0.0-rc9.md) · [Pshd guide](Pshd/README.md)
+
 psh **1.0.0-rc8** delivers fourteen optimization rounds (rounds 123–136) across
 startup, zero-syscall pipeline execution, command inline caching, fast `local`
 and function-frame execution, math VM array/function/goto-threaded dispatch,
@@ -23,7 +33,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc8 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc9 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

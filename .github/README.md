@@ -5,23 +5,24 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc8**, with seven bundled companion projects.
+is **1.0.0-rc9**, with bundled `pshd` (`psh/pshd`) and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc8.md) ·
+[Release notes](../Releases/1.0.0-rc9.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
+[Pshd runtime](../Pshd/README.md) ·
 [Performance evidence](../Perf/README.md)
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc8.tar.xz` from
+Download the attached `psh-1.0.0-rc9.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc8.tar.xz
-cd psh-1.0.0-rc8
+tar -xf psh-1.0.0-rc9.tar.xz
+cd psh-1.0.0-rc9
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -36,6 +37,20 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc9
+
+Introduces **`pshd`** (`libexec/pshd` + `zmodload psh/pshd`, protocol v4) — a
+single-threaded, per-invocation C I/O and process supervision runtime with
+`epoll(7)` multiplexing, dynamic high-scale tables, supervised jobs/PTYs,
+bidirectional streams, `AF_UNIX` sockets, lazy-`dlopen` `libcurl` async
+HTTP/SSE and RFC 6455 WebSockets, monotonic timers, and Linux `inotify`
+watchers (~195 KiB idle PSS, linking only `libc`). rc9 also enables full Linux
+ELF binary hardening (PIE, Full RELRO, `-fno-plt`, stack canaries,
+`_FORTIFY_SOURCE=2`, Intel CET) across `psh`, `pshd`, and all modules, fixes
+signal compiler-reordering and queue-overflow bugs, outlines cold signal
+delivery (−9.2% `.text`), and restores dedicated per-opcode Math VM threaded
+dispatch. [rc9 release notes](../Releases/1.0.0-rc9.md) · [Pshd guide](../Pshd/README.md)
 
 ## New in rc8
 
@@ -114,7 +129,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc8
+## Help test rc9
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,
