@@ -19,7 +19,7 @@ from install import manifest
 from elf import allocated_sections, dynamic_exports
 
 ROOT = Path(__file__).resolve().parent.parent
-SUITES = ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
+SUITES = ["core", "pshd", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
 
 
 def sha(path):
@@ -218,7 +218,8 @@ def main():
         version_env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
         assert subprocess.check_output([str(shell), "--version"], env=version_env, text=True) == expected_version
         for option, expected_value in [("--version", b["project_version"]),
-                                       ("--zsh-version", b["zsh_version"])]:
+                                       ("--zsh-version", b["zsh_version"]),
+                                       ("--pshd", str(prefix / "libexec/pshd"))]:
             assert subprocess.check_output([str(prefix / "bin/psh-config"), option],
                                            env=version_env, text=True).strip() == expected_value
     for name, file in tested.items():
@@ -241,7 +242,12 @@ setopt errexit
 [[ $ZSH_VERSION == 5.9.2 ]]
 [[ $module_path == "$PSH_PREFIX/lib/psh/5.9.2" ]]
 [[ ${(j.:.)fpath} == "/usr/local/psh/site-functions:$PSH_PREFIX/share/psh/5.9.2/functions" ]]
-zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown
+zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/pshd
+pshd_submit -t 5000 -- /bin/echo pshd-verify-ok
+pshd_poll -t 5000
+[[ $PSHD_EVENT == done && $PSHD_EXIT == 0 && $PSHD_OUTPUT == $'pshd-verify-ok\n' ]]
+pshd_close
+"$PSH_PREFIX/libexec/pshd" run --psh "$PSH_PREFIX/bin/psh" -- -dfc 'zmodload psh/pshd; pshd_submit -t 5000 -- /bin/echo pshd-run-ok; pshd_poll -t 5000; [[ $PSHD_EVENT == done && $PSHD_OUTPUT == $'\''pshd-run-ok\n'\'' ]]'
 setopt rematchpcre
 [[ psh =~ '^p(sh)$' && $match[1] == sh ]]
 unsetopt rematchpcre

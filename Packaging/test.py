@@ -49,7 +49,7 @@ def stage_native_project(name, entry, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT / ".work/package/latest.json")
-    parser.add_argument("--suite", action="append", choices=["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"])
+    parser.add_argument("--suite", action="append", choices=["core", "pshd", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"])
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     b = json.loads(args.build.read_text())
@@ -68,7 +68,7 @@ def main():
     # An interactive parent can export its own system Zsh function path.
     # Let this candidate initialize fpath from its compiled private defaults.
     env.pop("FPATH", None)
-    selected = args.suite or ["core", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
+    selected = args.suite or ["core", "pshd", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
     native_roots = {}
     tested_modules = {}
     native_outputs = {
@@ -91,6 +91,12 @@ def main():
     suites = {
         "core": [(core, ["python3", str(ROOT / "Packaging/core-test.py"),
                          "--build", str(args.build.resolve())], {})],
+        "pshd": [(ROOT / "Pshd", ["make", "fuzz", f"BUILD_DIR={work / 'pshd-test'}"], {}),
+                 (ROOT / "Pshd", ["python3", "tests/test_pshd.py",
+                                  str(Path(b["prefix"]) / "libexec/pshd"),
+                                  str(Path(b["prefix"]) / "lib/psh" / b["zsh_version"]),
+                                  str(shell),
+                                  str(Path(b["prefix"]) / "bin/psh-config")], {})],
         "zdraw": [(native_roots.get("zdraw", ROOT / "Vendor/zdraw"),
                    ["make", "test", f"ZSH_BIN={shell}"], {})],
         "zmdown": [(native_roots.get("zmdown", ROOT / "Vendor/zmdown"),
