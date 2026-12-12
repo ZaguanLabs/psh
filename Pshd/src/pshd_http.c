@@ -180,6 +180,7 @@ typedef struct {
     size_t buf_len;
     size_t buf_cap;
     uint64_t total_bytes;
+    uint64_t delivered_bytes;
     int truncated;
 
     int in_fd;
@@ -188,6 +189,11 @@ typedef struct {
 
     uint32_t credits;
     int paused;
+
+    int curl_done;
+    uint32_t done_status;
+    uint32_t done_flags;
+    char done_err[256];
 } http_req_t;
 
 typedef struct ws_frame_node {
@@ -354,6 +360,34 @@ static int alloc_http_slot(void) {
     return idx;
 }
 
+static void detach_http_curl(http_req_t *r) {
+    if (!r) return;
+    if (r->easy) {
+        curl.multi_remove_handle(curl.multi, r->easy);
+        curl.easy_cleanup(r->easy);
+        r->easy = NULL;
+    }
+    if (r->req_hdrs) {
+        wipe_and_free_slist(r->req_hdrs);
+        r->req_hdrs = NULL;
+    }
+    if (r->req_body) {
+        pshd_secure_wipe(r->req_body, r->req_body_len);
+        free(r->req_body);
+        r->req_body = NULL;
+        r->req_body_len = 0;
+    }
+    if (r->in_fd >= 0) {
+        close(r->in_fd);
+        r->in_fd = -1;
+    }
+    if (r->out_fd >= 0) {
+        close(r->out_fd);
+        r->out_fd = -1;
+    }
+    r->paused = 0;
+}
+
 static void free_http_req(http_req_t *r) {
     if (!r) return;
     int slot = r->slot;
@@ -361,17 +395,7 @@ static void free_http_req(http_req_t *r) {
         hreqs[slot] = NULL;
         if (hreqs_count > 0) hreqs_count--;
     }
-    if (r->easy) {
-        curl.multi_remove_handle(curl.multi, r->easy);
-        curl.easy_cleanup(r->easy);
-    }
-    if (r->req_hdrs) wipe_and_free_slist(r->req_hdrs);
-    if (r->req_body) {
-        pshd_secure_wipe(r->req_body, r->req_body_len);
-        free(r->req_body);
-    }
-    if (r->in_fd >= 0) close(r->in_fd);
-    if (r->out_fd >= 0) close(r->out_fd);
+    detach_http_curl(r);
     free(r->resp_hdrs);
     free(r->buf);
     free(r);
@@ -613,8 +637,27 @@ static void emit_http_head(http_req_t *r) {
     pshd_client_push_framev(r->owner, PSHD_MSG_HTTP_HEAD, r->id, iov, n);
 }
 
-static void emit_http_data(http_req_t *r, const uint8_t *data, size_t len) {
-    if (len == 0 || !pshd_client_active(r->owner)) return;
+#define PSHD_MAX_HTTP_DATA (PSHD_MAX_FRAME - 8u)
+
+static size_t http_max_frame_chunk(const http_req_t *r) {
+    size_t lim = r->max_bytes;
+    if (lim == 0 || lim > PSHD_MAX_HTTP_DATA) lim = PSHD_MAX_HTTP_DATA;
+    return lim;
+}
+
+static int http_can_unpause(const http_req_t *r) {
+    if (!r || r->curl_done || !r->paused || !r->easy || r->credits == 0) return 0;
+    if (r->flags & PSHD_HTTP_STREAM_CHUNKS) return r->buf_len == 0;
+    if (r->flags & PSHD_HTTP_STREAM_LINES) {
+        size_t max_chunk = http_max_frame_chunk(r);
+        return r->buf_len < max_chunk && r->buf_len < r->credits;
+    }
+    return 1;
+}
+
+static int emit_http_data(http_req_t *r, const uint8_t *data, size_t len) {
+    if (len == 0) return 0;
+    if (!pshd_client_active(r->owner) || len > PSHD_MAX_HTTP_DATA) return -1;
     uint8_t hdr[8];
     pshd_put_u32(hdr + 0, r->id);
     pshd_put_u32(hdr + 4, (uint32_t)len);
@@ -622,38 +665,49 @@ static void emit_http_data(http_req_t *r, const uint8_t *data, size_t len) {
         { hdr, sizeof(hdr) },
         { (void *)data, len },
     };
-    if (pshd_client_push_framev(r->owner, PSHD_MSG_HTTP_DATA, r->id, iov, 2) == 0) {
-        r->credits = (len >= r->credits) ? 0 : (r->credits - (uint32_t)len);
-    }
+    if (pshd_client_push_framev(r->owner, PSHD_MSG_HTTP_DATA, r->id, iov, 2) < 0)
+        return -1;
+    r->credits = (len >= r->credits) ? 0 : (r->credits - (uint32_t)len);
+    r->delivered_bytes += (uint64_t)len;
+    return 0;
 }
 
-static void flush_http_chunks(http_req_t *r, int force_flush) {
+static int flush_http_chunks(http_req_t *r, int force_flush) {
+    size_t max_chunk = http_max_frame_chunk(r);
     while (r->buf_len > 0 && (r->credits > 0 || force_flush)) {
         size_t take = r->buf_len;
-        if (take > r->max_bytes) take = r->max_bytes;
+        if (take > max_chunk) take = max_chunk;
         if (!force_flush && take > r->credits) take = r->credits;
-        emit_http_data(r, r->buf, take);
+        if (take == 0) break;
+        if (emit_http_data(r, r->buf, take) < 0) return -1;
         if (take < r->buf_len) memmove(r->buf, r->buf + take, r->buf_len - take);
         r->buf_len -= take;
     }
+    return 0;
 }
 
-static void flush_http_lines(http_req_t *r, int force_flush) {
+static int flush_http_lines(http_req_t *r, int force_flush) {
+    size_t max_chunk = http_max_frame_chunk(r);
     while (r->buf_len > 0 && (r->credits > 0 || force_flush)) {
         uint8_t *nl = (uint8_t *)memchr(r->buf, '\n', r->buf_len);
         size_t emit = 0;
         if (nl) emit = (size_t)(nl - r->buf) + 1;
-        else if (force_flush || r->buf_len >= r->max_bytes) emit = r->buf_len;
+        else if (force_flush || r->buf_len >= max_chunk) emit = r->buf_len;
         else break;
 
-        if (!force_flush && emit > r->credits) {
-            if (r->credits < r->max_bytes) break;
-            emit = r->credits;
+        int oversized = (!nl && r->buf_len >= max_chunk) || (emit > max_chunk);
+        if (oversized) {
+            if (emit > max_chunk) emit = max_chunk;
+            if (!force_flush && emit > r->credits) emit = r->credits;
+        } else if (!force_flush && emit > r->credits) {
+            break;
         }
-        emit_http_data(r, r->buf, emit);
+        if (emit == 0) break;
+        if (emit_http_data(r, r->buf, emit) < 0) return -1;
         if (emit < r->buf_len) memmove(r->buf, r->buf + emit, r->buf_len - emit);
         r->buf_len -= emit;
     }
+    return 0;
 }
 
 static size_t cb_read_file(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -725,7 +779,11 @@ static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
 
     if (is_streaming(r)) {
         if (!r->head_emitted) emit_http_head(r);
-        if (r->credits == 0 || ((r->flags & PSHD_HTTP_STREAM_CHUNKS) && r->buf_len > 0)) {
+        size_t max_chunk = http_max_frame_chunk(r);
+        if (r->credits == 0 ||
+            ((r->flags & PSHD_HTTP_STREAM_CHUNKS) && r->buf_len > 0) ||
+            ((r->flags & PSHD_HTTP_STREAM_LINES) &&
+             (r->buf_len >= max_chunk || r->buf_len >= r->credits))) {
             r->paused = 1;
             return C_WRITEFUNC_PAUSE;
         }
@@ -746,9 +804,9 @@ static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
             size_t off = 0;
             while (off < total && r->credits > 0) {
                 size_t take = total - off;
-                if (take > r->max_bytes) take = r->max_bytes;
+                if (take > max_chunk) take = max_chunk;
                 if (take > r->credits) take = r->credits;
-                emit_http_data(r, (const uint8_t *)ptr + off, take);
+                if (emit_http_data(r, (const uint8_t *)ptr + off, take) < 0) break;
                 off += take;
             }
             if (off < total) {
@@ -792,29 +850,37 @@ static size_t cb_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return total;
 }
 
-static void emit_http_done(http_req_t *r, uint32_t status_code, uint32_t dflags, const char *err) {
-    if (is_streaming(r) && !(dflags & PSHD_DONE_CANCELLED)) {
-        if (r->flags & PSHD_HTTP_STREAM_LINES) flush_http_lines(r, 1);
-        else flush_http_chunks(r, 1);
-    }
+static void try_finish_http_done(http_req_t *r) {
+    if (!r) return;
     if (!pshd_client_active(r->owner)) {
         free_http_req(r);
         return;
     }
+    if (is_streaming(r) && !(r->done_flags & PSHD_DONE_CANCELLED) && r->buf_len > 0) {
+        if (r->flags & PSHD_HTTP_STREAM_LINES) flush_http_lines(r, 1);
+        else flush_http_chunks(r, 1);
+        if (r->buf_len > 0) return; /* Defer http_done until client outq drains. */
+    }
+    if (is_streaming(r) &&
+        !(r->done_flags & (PSHD_DONE_CANCELLED | PSHD_DONE_HTTP_ERR | PSHD_DONE_TIMED_OUT)) &&
+        r->delivered_bytes != r->total_bytes) {
+        r->done_flags |= PSHD_DONE_HTTP_ERR;
+        snprintf(r->done_err, sizeof(r->done_err), "incomplete streaming delivery");
+    }
 
     size_t blen = 0;
     const uint8_t *bptr = NULL;
-    if (!is_streaming(r) && r->out_fd < 0) {
+    if (!is_streaming(r) && !(r->done_flags & PSHD_DONE_CANCELLED) && r->buf_len > 0) {
         blen = r->truncated ? pshd_trim_head_safe(r->buf, r->buf_len) : r->buf_len;
         bptr = r->buf;
     }
     size_t hlen = r->resp_hdrs_len;
-    size_t elen = err ? strlen(err) : 0;
+    size_t elen = strlen(r->done_err);
 
     uint8_t h1[24], h2[4], h3[4];
     pshd_put_u32(h1 + 0, r->id);
-    pshd_put_u32(h1 + 4, status_code);
-    pshd_put_u32(h1 + 8, dflags);
+    pshd_put_u32(h1 + 4, r->done_status);
+    pshd_put_u32(h1 + 8, r->done_flags);
     pshd_put_u64(h1 + 12, r->total_bytes);
     pshd_put_u32(h1 + 20, (uint32_t)blen);
     pshd_put_u32(h2 + 0, (uint32_t)hlen);
@@ -827,9 +893,23 @@ static void emit_http_done(http_req_t *r, uint32_t status_code, uint32_t dflags,
     iov[n].iov_base = h2; iov[n].iov_len = sizeof(h2); n++;
     if (hlen > 0 && r->resp_hdrs) { iov[n].iov_base = r->resp_hdrs; iov[n].iov_len = hlen; n++; }
     iov[n].iov_base = h3; iov[n].iov_len = sizeof(h3); n++;
-    if (elen > 0 && err) { iov[n].iov_base = (void *)err; iov[n].iov_len = elen; n++; }
-    pshd_client_push_framev(r->owner, PSHD_MSG_HTTP_DONE, r->id, iov, n);
+    if (elen > 0) { iov[n].iov_base = (void *)r->done_err; iov[n].iov_len = elen; n++; }
+    if (pshd_client_push_framev(r->owner, PSHD_MSG_HTTP_DONE, r->id, iov, n) < 0)
+        return; /* Defer http_done until client outq drains. */
     free_http_req(r);
+}
+
+static void emit_http_done(http_req_t *r, uint32_t status_code, uint32_t dflags, const char *err) {
+    int had_out_fd = (r->out_fd >= 0);
+    detach_http_curl(r);
+    r->curl_done = 1;
+    r->done_status = status_code;
+    r->done_flags = dflags;
+    snprintf(r->done_err, sizeof(r->done_err), "%s", err ? err : "");
+    if ((dflags & PSHD_DONE_CANCELLED) || had_out_fd) {
+        r->buf_len = 0;
+    }
+    try_finish_http_done(r);
 }
 
 static void drain_curl_completions(void) {
@@ -1232,11 +1312,13 @@ int pshd_http_add_credits(int ci, uint32_t id, uint32_t add) {
         if (r && r->id == id && r->owner == ci) {
             uint64_t next = (uint64_t)r->credits + (uint64_t)add;
             r->credits = next > PSHD_MAX_CAPTURE ? PSHD_MAX_CAPTURE : (uint32_t)next;
+            if (r->curl_done) {
+                try_finish_http_done(r);
+                return 1;
+            }
             if (r->flags & PSHD_HTTP_STREAM_LINES) flush_http_lines(r, 0);
             else if (r->flags & PSHD_HTTP_STREAM_CHUNKS) flush_http_chunks(r, 0);
-            if (r->paused && r->credits > 0 &&
-                (!(r->flags & PSHD_HTTP_STREAM_CHUNKS) || r->buf_len == 0) &&
-                r->easy) {
+            if (http_can_unpause(r)) {
                 r->paused = 0;
                 curl.easy_pause(r->easy, C_PAUSE_CONT);
                 int running = 0;
@@ -1258,6 +1340,34 @@ int pshd_http_add_credits(int ci, uint32_t id, uint32_t add) {
         }
     }
     return 0;
+}
+
+void pshd_http_on_client_drain(int ci) {
+    if (!curl.loaded || hreqs_count == 0) return;
+    int resumed = 0;
+    for (int i = 0; i < hreqs_cap; i++) {
+        http_req_t *r = hreqs[i];
+        if (!r || r->owner != ci) continue;
+        if (r->curl_done) {
+            try_finish_http_done(r);
+            continue;
+        }
+        if (!is_streaming(r)) continue;
+        if (r->buf_len > 0) {
+            if (r->flags & PSHD_HTTP_STREAM_LINES) flush_http_lines(r, 0);
+            else if (r->flags & PSHD_HTTP_STREAM_CHUNKS) flush_http_chunks(r, 0);
+        }
+        if (http_can_unpause(r)) {
+            r->paused = 0;
+            curl.easy_pause(r->easy, C_PAUSE_CONT);
+            resumed = 1;
+        }
+    }
+    if (resumed) {
+        int running = 0;
+        curl.multi_socket_action(curl.multi, C_SOCKET_TIMEOUT, 0, &running);
+        drain_curl_completions();
+    }
 }
 
 void pshd_http_close_client(int ci) {

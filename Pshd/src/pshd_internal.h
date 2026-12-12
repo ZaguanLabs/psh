@@ -89,6 +89,7 @@ void pshd_ws_handle_send(int ci, uint32_t req_id, const uint8_t *pl, uint32_t pl
 void pshd_ws_handle_close(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 int  pshd_http_cancel(int ci, uint32_t id);
 int  pshd_http_add_credits(int ci, uint32_t id, uint32_t add);
+void pshd_http_on_client_drain(int ci);
 void pshd_http_close_client(int ci);
 void pshd_http_teardown_all(void);
 int  pshd_http_active_count(void);

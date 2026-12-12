@@ -1483,6 +1483,119 @@ for k in range(100): print(f"s-{{k}}")
         wstop()
 
 
+def test_http_oversized_lines_delayed_credits_and_no_lf():
+    """Regression for silent HTTP line-mode drop on oversized lines with delayed/partial credit."""
+    with tempfile.TemporaryDirectory(prefix="pshd-http-line-") as td:
+        sock_path = os.path.join(td, "http.sock")
+        # 1. Exact boundary sizes (1048556, 1048557, 1200000) in both -s and -l with 100ms delayed credit
+        # 2. Final oversized line WITHOUT trailing LF
+        # 3. Connection staying open across credit return (two-stage delivery with keep-open pause)
+        cases = [
+            ("boundary_1048556", b'{"n":1}\n{"text":"' + b'x' * 1048556 + b'"}\n{"done":true}\n', ("-s", "-l"), False),
+            ("boundary_1048557", b'{"n":1}\n{"text":"' + b'x' * 1048557 + b'"}\n{"done":true}\n', ("-s", "-l"), False),
+            ("oversized_1200000", b'{"n":1}\n{"text":"' + b'x' * 1200000 + b'"}\n{"done":true}\n', ("-s", "-l"), False),
+            ("no_trailing_lf", b'{"n":1}\n{"tail":"' + b'y' * 150000 + b'"}', ("-l",), False),
+            ("open_conn_streaming", b'{"n":1}\n{"part1":"' + b'a' * 100000 + b'"}\n{"part2":"' + b'b' * 100000 + b'"}\n{"done":true}\n', ("-l",), True),
+        ]
+
+        total_reqs = sum(len(modes) for _, _, modes, _ in cases)
+        queue_bodies = []
+        for name, body, modes, keep_open in cases:
+            for mode in modes:
+                queue_bodies.append((name, mode, body, keep_open))
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(8)
+        srv.settimeout(15.0)
+        srv_err = []
+
+        def server_loop():
+            try:
+                for _idx, (_name, _mode, body, keep_open) in enumerate(queue_bodies):
+                    conn, _ = srv.accept()
+                    conn.settimeout(15.0)
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        req += chunk
+                    hdr = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Connection: close\r\n"
+                        f"Content-Type: application/x-ndjson\r\n"
+                        f"Content-Length: {len(body)}\r\n\r\n"
+                    ).encode("ascii")
+                    conn.sendall(hdr)
+                    if keep_open:
+                        mid = len(body) // 2
+                        conn.sendall(body[:mid])
+                        time.sleep(0.15)
+                        conn.sendall(body[mid:])
+                    else:
+                        conn.sendall(body)
+                    conn.close()
+            except Exception as exc:
+                srv_err.append(exc)
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=server_loop, daemon=True)
+        th.start()
+
+        # Build zsh driver that runs every (mode, expected_len, sha256) check in one pshd session
+        case_lines = []
+        for idx, (name, mode, body, _keep_open) in enumerate(queue_bodies):
+            expect_path = os.path.join(td, f"expect_{idx}.bin")
+            with open(expect_path, "wb") as f:
+                f.write(body)
+            case_lines.append(f'run_case "{name}" "{mode}" "{expect_path}" {len(body)}')
+
+        script = f'''
+            setopt nomultibyte
+            zmodload zsh/zselect zsh/datetime || exit 98
+            export no_proxy='*' NO_PROXY='*'
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+            run_case() {{
+                local name=$1 mode=$2 expect_path=$3 expect_len=$4
+                pshd_http "$mode" -m 65536 -t 10000 --unix-socket "{sock_path}" http://localhost/ || return 10
+                local id=$REPLY
+                local data=''
+                typeset -F resume=$(( EPOCHREALTIME + 0.1 ))
+                while (( EPOCHREALTIME < resume )); do zselect -t 1; done
+                while pshd_poll -t 10000; do
+                    [[ $PSHD_ID == $id ]] || return 11
+                    case $PSHD_EVENT in
+                        http_head) ;;
+                        http_data)
+                            data+="$PSHD_OUTPUT"
+                            pshd_credit "$id" "${{#PSHD_OUTPUT}}" || return 12 ;;
+                        http_done) break ;;
+                        *) return 13 ;;
+                    esac
+                done
+                [[ $PSHD_EVENT == http_done ]] || return 14
+                local got_path="{td}/got_${{name}}_${{mode}}.bin"
+                print -rn -- "$data" > "$got_path"
+                if [[ $PSHD_HTTP_STATUS != 200 || -n $PSHD_ERROR ]] ||
+                   (( PSHD_BYTES != expect_len || ${{#data}} != expect_len || PSHD_TRUNCATED || PSHD_CANCELLED || PSHD_TIMED_OUT )); then
+                    print -r -- "FAIL $name $mode status=$PSHD_HTTP_STATUS bytes=$PSHD_BYTES got=${{#data}} expect=$expect_len trunc=$PSHD_TRUNCATED err=$PSHD_ERROR"
+                    return 15
+                fi
+                cmp -s "$expect_path" "$got_path" || {{ print -r -- "CONTENT_MISMATCH $name $mode"; return 16; }}
+                print -r -- "OK $name $mode bytes=$PSHD_BYTES"
+            }}
+            {chr(10).join(case_lines)}
+            pshd_close
+        '''
+        r = run_psh(script, timeout=60)
+        th.join(timeout=15)
+        assert not srv_err, f"server error: {srv_err}"
+        assert r.returncode == 0, f"rc={r.returncode}\nout={r.stdout}\nerr={r.stderr}"
+        assert len([l for l in r.stdout.splitlines() if l.startswith("OK ")]) == total_reqs, r.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1499,6 +1612,7 @@ def main():
         test_timers_oneshot_repeat_slot_and_cancel,
         test_watch_inotify_file_dir_debounce_and_unwatch,
         test_http_head_upload_download_connect_timeout_and_reuse,
+        test_http_oversized_lines_delayed_credits_and_no_lf,
         test_signal_wait_out_file_and_peercred,
         test_websocket_text_binary_fragment_ping_tls_and_close,
         test_high_scale_dynamic_tables_beyond_legacy_limits,

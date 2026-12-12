@@ -377,20 +377,22 @@ static void on_sigchld(int sig) {
 static int client_flush_outq(int ci) {
     if (!pshd_client_active(ci)) return -1;
     client_t *cl = clients[ci];
+    int drained = 0;
     while (pshd_bq_len(&cl->outq) > 0) {
         ssize_t w = send(cl->fd, cl->outq.data + cl->outq.head,
                          pshd_bq_len(&cl->outq), MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                client_sync_io(ci);
-                return 0;
+                break;
             }
             return -1;
         }
         if (w == 0) return -1;
         pshd_bq_consume(&cl->outq, (size_t)w);
+        drained = 1;
     }
+    if (drained) pshd_http_on_client_drain(ci);
     client_sync_io(ci);
     return 0;
 }
@@ -558,8 +560,11 @@ static uint8_t *capture_assemble(const capture_t *c, size_t *out_len) {
 
 /* --- Bidirectional child stream helpers --- */
 
-static void emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data, size_t len) {
-    if (len == 0 || j->silent_cancel || !pshd_client_active(j->owner)) return;
+#define PSHD_MAX_STREAM_DATA (PSHD_MAX_FRAME - 12u)
+
+static int emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data, size_t len) {
+    if (len == 0 || j->silent_cancel) return 0;
+    if (!pshd_client_active(j->owner) || len > PSHD_MAX_STREAM_DATA) return -1;
     uint8_t hdr[12];
     pshd_put_u32(hdr + 0, j->id);
     pshd_put_u32(hdr + 4, stream_idx);
@@ -568,26 +573,33 @@ static void emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data,
         { hdr, sizeof(hdr) },
         { (void *)data, len },
     };
-    if (pshd_client_push_framev(j->owner, PSHD_MSG_STREAM_DATA, j->id, iov, 2) == 0) {
-        j->stream_credits = (len >= j->stream_credits) ? 0 : (j->stream_credits - (uint32_t)len);
-        if (stream_idx == 0) j->out.total_bytes += (uint64_t)len;
-        else j->err.total_bytes += (uint64_t)len;
-    }
+    if (pshd_client_push_framev(j->owner, PSHD_MSG_STREAM_DATA, j->id, iov, 2) < 0)
+        return -1;
+    j->stream_credits = (len >= j->stream_credits) ? 0 : (j->stream_credits - (uint32_t)len);
+    if (stream_idx == 0) j->out.total_bytes += (uint64_t)len;
+    else j->err.total_bytes += (uint64_t)len;
+    return 0;
 }
 
 static void flush_bidir_lines(job_t *j, line_buf_t *lb, uint32_t stream_idx, int force_flush) {
+    size_t max_chunk = j->max_chunk;
+    if (max_chunk == 0 || max_chunk > PSHD_MAX_STREAM_DATA) max_chunk = PSHD_MAX_STREAM_DATA;
     while (lb->len > 0 && (j->stream_credits > 0 || force_flush)) {
         uint8_t *nl = (uint8_t *)memchr(lb->buf, '\n', lb->len);
         size_t emit = 0;
         if (nl) emit = (size_t)(nl - lb->buf) + 1;
-        else if (force_flush || lb->len >= j->max_chunk) emit = lb->len;
+        else if (force_flush || lb->len >= max_chunk) emit = lb->len;
         else break;
 
-        if (!force_flush && emit > j->stream_credits) {
-            if (j->stream_credits < j->max_chunk) break;
-            emit = j->stream_credits;
+        int oversized = (!nl && lb->len >= max_chunk) || (emit > max_chunk);
+        if (oversized) {
+            if (emit > max_chunk) emit = max_chunk;
+            if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
+        } else if (!force_flush && emit > j->stream_credits) {
+            break;
         }
-        emit_stream_data(j, stream_idx, lb->buf, emit);
+        if (emit == 0) break;
+        if (emit_stream_data(j, stream_idx, lb->buf, emit) < 0) break;
         if (emit < lb->len) memmove(lb->buf, lb->buf + emit, lb->len - emit);
         lb->len -= emit;
     }

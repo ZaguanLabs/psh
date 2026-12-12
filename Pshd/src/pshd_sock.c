@@ -118,8 +118,11 @@ static void free_sock(sock_ent_t *s, int notify_closed, const char *reason) {
     free(s);
 }
 
-static void emit_sock_data(sock_ent_t *s, const uint8_t *data, size_t len) {
-    if (len == 0 || !pshd_client_active(s->owner)) return;
+#define PSHD_MAX_SOCK_DATA (PSHD_MAX_FRAME - 8u)
+
+static int emit_sock_data(sock_ent_t *s, const uint8_t *data, size_t len) {
+    if (len == 0) return 0;
+    if (!pshd_client_active(s->owner) || len > PSHD_MAX_SOCK_DATA) return -1;
     uint8_t hdr[8];
     pshd_put_u32(hdr + 0, s->id);
     pshd_put_u32(hdr + 4, (uint32_t)len);
@@ -127,24 +130,32 @@ static void emit_sock_data(sock_ent_t *s, const uint8_t *data, size_t len) {
         { hdr, sizeof(hdr) },
         { (void *)data, len },
     };
-    if (pshd_client_push_framev(s->owner, PSHD_MSG_SOCK_DATA, s->id, iov, 2) == 0) {
-        s->credits = (len >= s->credits) ? 0 : (s->credits - (uint32_t)len);
-    }
+    if (pshd_client_push_framev(s->owner, PSHD_MSG_SOCK_DATA, s->id, iov, 2) < 0)
+        return -1;
+    s->credits = (len >= s->credits) ? 0 : (s->credits - (uint32_t)len);
+    return 0;
 }
 
 static void flush_sock_lines(sock_ent_t *s, int force_flush) {
+    size_t max_chunk = s->max_chunk;
+    if (max_chunk == 0 || max_chunk > PSHD_MAX_SOCK_DATA) max_chunk = PSHD_MAX_SOCK_DATA;
     while (s->llen > 0 && s->credits > 0) {
         uint8_t *nl = (uint8_t *)memchr(s->lbuf, '\n', s->llen);
         size_t emit = 0;
         if (nl) emit = (size_t)(nl - s->lbuf) + 1;
-        else if (force_flush || s->llen >= s->max_chunk) emit = s->llen;
+        else if (force_flush || s->llen >= max_chunk) emit = s->llen;
         else break;
 
-        if (emit > s->credits) {
-            if (!force_flush && s->credits < s->max_chunk) break;
+        int oversized = (!nl && s->llen >= max_chunk) || (emit > max_chunk);
+        if (oversized) {
+            if (emit > max_chunk) emit = max_chunk;
+            if (emit > s->credits) emit = s->credits;
+        } else if (emit > s->credits) {
+            if (!force_flush) break;
             emit = s->credits;
         }
-        emit_sock_data(s, s->lbuf, emit);
+        if (emit == 0) break;
+        if (emit_sock_data(s, s->lbuf, emit) < 0) break;
         if (emit < s->llen) memmove(s->lbuf, s->lbuf + emit, s->llen - emit);
         s->llen -= emit;
     }
