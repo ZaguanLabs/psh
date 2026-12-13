@@ -7,11 +7,11 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_S),Linux)
   PSHD_LIBS := -lutil -ldl
-  HARDEN_CFLAGS := -fstack-protector-strong -D_FORTIFY_SOURCE=2
+  HARDEN_CFLAGS := -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
   ifeq ($(filter x86_64 i686,$(UNAME_M)),$(UNAME_M))
     HARDEN_CFLAGS += -fcf-protection=full -fno-plt
   endif
-  HARDEN_LDFLAGS := -Wl,-z,relro,-z,now
+  HARDEN_LDFLAGS := -Wl,-z,relro,-z,now -Wl,--gc-sections
   HARDEN_EXE_CFLAGS := -fPIE
   HARDEN_EXE_LDFLAGS := -pie
 else

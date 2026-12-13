@@ -42,4 +42,39 @@ for ((psh_i=1;psh_i<=500;psh_i++)); do
 done
 typeset psh_fstr="$psh_float"
 [[ -n $psh_fstr && ${#psh_buf} -eq 2000 && $psh_j -eq 8 ]] || exit 1
-print -r -- "checked:$psh_sum:$psh_counter:${#psh_copy}:${#psh_map}:${#psh_buf}:$psh_j"
+# Exercise rc10 hot paths: IEEE-754 convfloat, composite associative keys, pattern matchers, posix_spawn, and Phase E loop VM
+typeset -A psh_grid=()
+typeset psh_pat='*needle*' psh_sample='alpha needle omega' psh_out=''
+integer psh_x psh_y psh_vm_sum=0
+for ((psh_x=1; psh_x<=30; psh_x++)); do
+  for ((psh_y=1; psh_y<=30; psh_y++)); do
+    psh_grid[$psh_x,$psh_y]="$psh_x:$psh_y"
+    [[ ${psh_grid[$psh_x,$psh_y]:-x} == *:* ]] || exit 1
+    [[ $psh_sample == ${~psh_pat} ]] || exit 1
+  done
+done
+for ((psh_i=1; psh_i<=2000; psh_i++)); do
+  (( psh_float = psh_i * 0.125 ))
+  psh_fstr="$psh_float"
+done
+psh-training-vm() {
+  emulate -L zsh
+  integer a b s=0
+  for ((a=0; a<120; a++)); do
+    for ((b=0; b<120; b++)); do
+      if (( (a + b) % 3 == 0 )); then
+        (( s += a * 5 + b ))
+      else
+        (( s ^= (a << 1) + b ))
+      fi
+    done
+  done
+  psh_vm_sum=$s
+}
+psh-training-vm
+for ((psh_i=1; psh_i<=15; psh_i++)); do
+  psh_out=$(/bin/echo "spawn-$psh_i")
+  [[ $psh_out == "spawn-$psh_i" ]] || exit 1
+done
+(( ${#psh_grid} == 900 && psh_vm_sum != 0 )) || exit 1
+print -r -- "checked:$psh_sum:$psh_counter:${#psh_copy}:${#psh_map}:${#psh_buf}:$psh_j:$psh_vm_sum"

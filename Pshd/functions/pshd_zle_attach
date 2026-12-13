@@ -1,0 +1,49 @@
+#autoload
+# Attach the pshd daemon file descriptor to ZLE (zle -F) so async jobs,
+# timers, file watches, HTTP requests, and sockets invoke a shell callback
+# automatically while the user is editing a prompt.
+#
+# Usage: pshd_zle_attach <callback_function>
+# The callback runs once per delivered event with PSHD_EVENT, PSHD_ID,
+# PSHD_OUTPUT, PSHD_EXIT, etc. already populated.
+
+emulate -L zsh
+
+local cb="${1:-}"
+if [[ -z "$cb" ]]; then
+    print -u2 "usage: pshd_zle_attach <callback_function>"
+    return 1
+fi
+
+zmodload psh/pshd || return $?
+if [[ -z "${PSHD_FD:-}" || "$PSHD_FD" -lt 3 ]]; then
+    pshd_open || return $?
+fi
+
+typeset -g _PSHD_ZLE_CALLBACK="$cb"
+typeset -gi _PSHD_ZLE_FD="$PSHD_FD"
+
+_pshd_zle_dispatch() {
+    emulate -L zsh
+    local fd="$1"
+    local rc
+    while true; do
+        pshd_poll -t 0
+        rc=$?
+        if (( rc == 4 )); then
+            break
+        elif (( rc == 2 )); then
+            zle -F "$fd" 2>/dev/null
+            unset _PSHD_ZLE_FD
+            if (( $+functions[$_PSHD_ZLE_CALLBACK] )); then
+                "$_PSHD_ZLE_CALLBACK"
+            fi
+            break
+        fi
+        if (( $+functions[$_PSHD_ZLE_CALLBACK] )); then
+            "$_PSHD_ZLE_CALLBACK"
+        fi
+    done
+}
+
+zle -F "$_PSHD_ZLE_FD" _pshd_zle_dispatch

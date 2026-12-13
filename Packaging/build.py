@@ -93,6 +93,12 @@ def main():
         "Src/Modules/psh_json.mdd",
         "Src/Modules/psh_pshd.c",
         "Src/Modules/psh_pshd.mdd",
+        "Src/Modules/psh_util.c",
+        "Src/Modules/psh_util.mdd",
+        "Src/Modules/psh_prof.c",
+        "Src/Modules/psh_prof.mdd",
+        "Pshd/functions/pshd_zle_attach",
+        "Pshd/functions/pshd_zle_detach",
         "Pshd/include/pshd_proto.h",
         "Pshd/src/pshd_internal.h",
         "Pshd/src/pshd.c",
@@ -200,17 +206,24 @@ def main():
     pshd_libs = ["-lutil", "-ldl"] if os.uname().sysname == "Linux" else []
     pshd_harden_c = h_cflags.split() if h_cflags else []
     pshd_harden_ld = (h_ldflags.split() if h_ldflags else []) + (h_exeldflags.split() if h_exeldflags else [])
-    run(["cc", "-O2", "-g", "-Wall", "-Wextra", "-Werror", *pshd_harden_c,
+    pshd_opt_c = ["-ffunction-sections", "-fdata-sections", "-fno-asynchronous-unwind-tables"]
+    pshd_opt_ld = ["-Wl,--gc-sections"]
+    if "lto" in args.optimization:
+        pshd_opt_c.append("-flto")
+        pshd_opt_ld.append("-flto")
+    run(["cc", "-O2", "-g", "-Wall", "-Wextra", "-Werror", *pshd_opt_c, *pshd_harden_c,
          f"-I{core / 'Pshd/include'}", f"-I{core / 'Pshd/src'}",
          str(core / "Pshd/src/pshd.c"),
          str(core / "Pshd/src/pshd_io.c"),
          str(core / "Pshd/src/pshd_sock.c"),
          str(core / "Pshd/src/pshd_http.c"),
          str(core / "Pshd/src/pshd_watch.c"),
-         *pshd_harden_ld,
+         *pshd_opt_ld, *pshd_harden_ld,
          "-o", str(pshd_bin), *pshd_libs],
         core, logs / "pshd-build.log")
     pshd_bin.chmod(0o755)
+    if args.symbols == "split":
+        split_symbols(pshd_bin, payload / "libexec/.debug/pshd.debug")
     # Compiler experiments must not replace another host's native-module cache.
     curl_source = work / "zcurl-source"
     for name in sources["zcurl"]["files"]:
@@ -252,6 +265,8 @@ def main():
     for source in (ROOT / "Vendor/zoup/functions").iterdir():
         copy(source, functions / source.name)
     for source in (ROOT / "Vendor/zcurl/completions").iterdir():
+        copy(source, functions / source.name)
+    for source in (ROOT / "Pshd/functions").iterdir():
         copy(source, functions / source.name)
 
     def loader(name, entry, invoke=False):

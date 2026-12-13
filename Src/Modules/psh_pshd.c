@@ -840,8 +840,8 @@ static int bin_pshd_attach(char *nam, char **args, UNUSED(Options ops), UNUSED(i
     return 0;
 }
 
-/* Shared helper for pshd_submit and pshd_stream */
-static int submit_common(char *nam, char **args, uint32_t base_flags) {
+/* Shared helper for pshd_submit, pshd_stream, and pshd_exec */
+static int submit_common_id(char *nam, char **args, uint32_t base_flags, uint32_t *out_id) {
     if (ensure_connected() < 0) return 2;
     uint32_t flags = base_flags, timeout_ms = 0, grace_ms = PSHD_DEFAULT_GRACE;
     uint32_t debounce_ms = 0, max_bytes = PSHD_DEFAULT_CHUNK;
@@ -946,9 +946,14 @@ static int submit_common(char *nam, char **args, uint32_t base_flags) {
                 int rr = wait_sync_reply(req, &rtype, &rpl, &rlen);
                 if (rr <= 0) rc = 2;
                 else if (rtype == PSHD_MSG_ACK && rlen == 4u) {
-                    char idbuf[32];
-                    snprintf(idbuf, sizeof(idbuf), "%u", pshd_get_u32(rpl));
-                    setsparam("REPLY", ztrdup(idbuf));
+                    uint32_t jid = pshd_get_u32(rpl);
+                    if (out_id) {
+                        *out_id = jid;
+                    } else {
+                        char idbuf[32];
+                        snprintf(idbuf, sizeof(idbuf), "%u", jid);
+                        setsparam("REPLY", ztrdup(idbuf));
+                    }
                     rc = 0;
                 } else {
                     setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
@@ -967,11 +972,11 @@ static int submit_common(char *nam, char **args, uint32_t base_flags) {
 }
 
 static int bin_pshd_submit(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
-    return submit_common(nam, args, 0u);
+    return submit_common_id(nam, args, 0u, NULL);
 }
 
 static int bin_pshd_stream(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
-    return submit_common(nam, args, PSHD_JOB_STREAM_BIDIR | PSHD_JOB_STDIN_PIPE);
+    return submit_common_id(nam, args, PSHD_JOB_STREAM_BIDIR | PSHD_JOB_STDIN_PIPE, NULL);
 }
 
 /* pshd_listen [-m mode] [-l] [-r] [-c max_chunk] <path> */
@@ -1363,21 +1368,8 @@ static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     }
 }
 
-/* pshd_wait <id> [-t timeout_ms] — wait for terminal event of <id>, preserving other queued events */
-static int bin_pshd_wait(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
-    if (ensure_connected() < 0) {
-        setsparam("PSHD_EVENT", ztrdup("dead"));
-        return 2;
-    }
-    if (!args[0]) { zwarnnam(nam, "usage: pshd_wait <id> [-t timeout_ms]"); return 1; }
-    uint32_t want_id = (uint32_t)strtoul(args[0], NULL, 10);
-    args++;
-    int timeout_ms = -1;
-    while (*args && **args == '-') {
-        if (!strcmp(*args, "-t") && args[1]) { timeout_ms = atoi(args[1]); args += 2; }
-        else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
-    }
-
+/* Wait for terminal event of want_id, preserving other queued events. */
+static int wait_for_id(uint32_t want_id, int timeout_ms) {
     ev_node_t *hit = evq_pop_wait_target(want_id);
     if (hit) return deliver_async_event(hit);
 
@@ -1401,6 +1393,47 @@ static int bin_pshd_wait(char *nam, char **args, UNUSED(Options ops), UNUSED(int
         hit = evq_pop_wait_target(want_id);
         if (hit) return deliver_async_event(hit);
     }
+}
+
+/* pshd_wait <id> [-t timeout_ms] — wait for terminal event of <id>, preserving other queued events */
+static int bin_pshd_wait(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    if (ensure_connected() < 0) {
+        setsparam("PSHD_EVENT", ztrdup("dead"));
+        return 2;
+    }
+    if (!args[0]) { zwarnnam(nam, "usage: pshd_wait <id> [-t timeout_ms]"); return 1; }
+    uint32_t want_id = (uint32_t)strtoul(args[0], NULL, 10);
+    args++;
+    int timeout_ms = -1;
+    while (*args && **args == '-') {
+        if (!strcmp(*args, "-t") && args[1]) { timeout_ms = atoi(args[1]); args += 2; }
+        else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
+    }
+    return wait_for_id(want_id, timeout_ms);
+}
+
+/* pshd_exec [pshd_submit options] -- argv... — one-shot submit + wait; sets REPLY=$PSHD_OUTPUT */
+static int bin_pshd_exec(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
+    uint32_t jid = 0;
+    int sr = submit_common_id(nam, args, 0u, &jid);
+    if (sr != 0)
+        return sr;
+    int wr = wait_for_id(jid, -1);
+    if (wr != 0) {
+        setsparam("REPLY", ztrdup(""));
+        return wr == 4 ? 124 : wr;
+    }
+    char *out = getsparam("PSHD_OUTPUT");
+    setsparam("REPLY", ztrdup(out ? out : ""));
+    char *ev = getsparam("PSHD_EVENT");
+    if (ev && strcmp(ev, "done") == 0) {
+        zlong ex = getiparam("PSHD_EXIT");
+        zlong sig = getiparam("PSHD_SIGNAL");
+        if (sig > 0)
+            return (int)(128 + (sig & 0x7f));
+        return (int)(ex & 0xff);
+    }
+    return 1;
 }
 
 static int parse_signo(const char *s) {
@@ -1625,6 +1658,7 @@ static struct builtin bintab[] = {
     BUILTIN("pshd_lease",      0,                 bin_pshd_lease,      0,  0, 0, NULL, NULL),
     BUILTIN("pshd_attach",     0,                 bin_pshd_attach,     1,  1, 0, NULL, NULL),
     BUILTIN("pshd_submit",     BINF_HANDLES_OPTS, bin_pshd_submit,     1, -1, 0, NULL, NULL),
+    BUILTIN("pshd_exec",       BINF_HANDLES_OPTS, bin_pshd_exec,       1, -1, 0, NULL, NULL),
     BUILTIN("pshd_stream",     BINF_HANDLES_OPTS, bin_pshd_stream,     1, -1, 0, NULL, NULL),
     BUILTIN("pshd_listen",     BINF_HANDLES_OPTS, bin_pshd_listen,     1, -1, 0, NULL, NULL),
     BUILTIN("pshd_connect",    BINF_HANDLES_OPTS, bin_pshd_connect,    1, -1, 0, NULL, NULL),

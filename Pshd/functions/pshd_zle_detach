@@ -1,0 +1,12 @@
+#autoload
+# Detach the pshd daemon file descriptor from ZLE.
+
+emulate -L zsh
+
+if [[ -n "${_PSHD_ZLE_FD:-}" ]]; then
+    zle -F "$_PSHD_ZLE_FD" 2>/dev/null
+    unset _PSHD_ZLE_FD
+elif [[ -n "${PSHD_FD:-}" && "$PSHD_FD" -ge 3 ]]; then
+    zle -F "$PSHD_FD" 2>/dev/null
+fi
+unset _PSHD_ZLE_CALLBACK

@@ -1596,6 +1596,30 @@ def test_http_oversized_lines_delayed_credits_and_no_lf():
         assert len([l for l in r.stdout.splitlines() if l.startswith("OK ")]) == total_reqs, r.stdout
 
 
+def test_pshd_exec_oneshot_and_interleaved_queue():
+    """pshd_exec submits+waits in one call, sets REPLY, propagates exit codes, and preserves queued events."""
+    r = run_psh('''
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+        # Queue a background timer first to verify pshd_exec preserves unrelated events
+        pshd_timer 40 bg-ping || exit 2
+        # One-shot success
+        pshd_exec -t 5000 -- /bin/echo one-shot-ok || exit 3
+        print -r -- "OK:[$REPLY]:ev=${PSHD_EVENT}:ex=${PSHD_EXIT}"
+        # One-shot non-zero exit code propagation
+        pshd_exec -t 5000 -- /bin/sh -c 'echo fail-body; exit 42'
+        rc=$?
+        print -r -- "FAIL:rc=$rc:[$REPLY]:ex=${PSHD_EXIT}"
+        # Verify the timer event is still delivered cleanly
+        pshd_poll -t 3000 || exit 4
+        print -r -- "TIMER:ev=${PSHD_EVENT}:tag=${PSHD_TAG}"
+        pshd_close
+    ''')
+    assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+    assert "OK:[one-shot-ok\n]:ev=done:ex=0" in r.stdout, r.stdout
+    assert "FAIL:rc=42:[fail-body\n]:ex=42" in r.stdout, r.stdout
+    assert "TIMER:ev=timer:tag=bg-ping" in r.stdout, r.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1624,6 +1648,7 @@ def main():
         test_detached_job_policy,
         test_chaos_sigkill_orphan_blocked_backpressure_dual,
         test_500_job_soak_and_flight_recorder,
+        test_pshd_exec_oneshot_and_interleaved_queue,
     ]
     for fn in tests:
         t0 = time.monotonic()

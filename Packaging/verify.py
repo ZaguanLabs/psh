@@ -242,11 +242,23 @@ setopt errexit
 [[ $ZSH_VERSION == 5.9.2 ]]
 [[ $module_path == "$PSH_PREFIX/lib/psh/5.9.2" ]]
 [[ ${(j.:.)fpath} == "/usr/local/psh/site-functions:$PSH_PREFIX/share/psh/5.9.2/functions" ]]
-zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/pshd
+zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/pshd psh/util psh/prof
 pshd_submit -t 5000 -- /bin/echo pshd-verify-ok
 pshd_poll -t 5000
 [[ $PSHD_EVENT == done && $PSHD_EXIT == 0 && $PSHD_OUTPUT == $'pshd-verify-ok\n' ]]
+pshd_exec -t 5000 -- /bin/echo pshd-exec-ok
+[[ $? == 0 && $REPLY == $'pshd-exec-ok\n' && $PSHD_EVENT == done ]]
 pshd_close
+psh_b64enc "hello psh" && [[ $REPLY == "aGVsbG8gcHNo" ]]
+psh_b64dec "$REPLY" && [[ $REPLY == "hello psh" ]]
+psh_urlencode "a b/c?d=1" && [[ $REPLY == "a%20b%2Fc%3Fd%3D1" ]]
+psh_urldecode "$REPLY" && [[ $REPLY == "a b/c?d=1" ]]
+psh_sha256 "abc" && [[ $REPLY == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ]]
+psh_monons && (( REPLY > 0 ))
+psh_strwidth -a $'\e[31mhi界\e[0m' && (( REPLY == 4 ))
+psh_memstat && (( PSH_MEMSTAT[maxrss_kb] > 0 )) && [[ -n $REPLY ]]
+autoload -Uz pshd_zle_attach pshd_zle_detach
+(( $+functions[pshd_zle_attach] && $+functions[pshd_zle_detach] ))
 "$PSH_PREFIX/libexec/pshd" run --psh "$PSH_PREFIX/bin/psh" -- -dfc 'zmodload psh/pshd; pshd_submit -t 5000 -- /bin/echo pshd-run-ok; pshd_poll -t 5000; [[ $PSHD_EVENT == done && $PSHD_OUTPUT == $'\''pshd-run-ok\n'\'' ]]'
 setopt rematchpcre
 [[ psh =~ '^p(sh)$' && $match[1] == sh ]]
