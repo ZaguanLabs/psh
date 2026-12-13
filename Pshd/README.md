@@ -43,6 +43,7 @@ Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP
 | `pshd_lease` | Mint a scoped child socket via `SCM_RIGHTS`; sets inheritable `PSHD_LEASE_FD`. |
 | `pshd_attach <fd>` | Attach a child/delegate shell to an inherited `PSHD_LEASE_FD`. |
 | `pshd_submit [opts] -- argv...` | Submit supervised job or PTY (`-c -o -t -g -d -m -f -s -e -u -p -D -S -P -I -F`); sets `REPLY`. |
+| `pshd_exec [opts] -- argv...` | One-shot submit + wait (`pshd_submit` options); sets `REPLY=$PSHD_OUTPUT`, propagates decoded exit/signal/timeout code, preserves other queued events. |
 | `pshd_stream [opts] -- argv...` | Start long-lived bidirectional child stream (`-c -t -g -m -f -e -u -S -l`); sets `REPLY`. |
 | `pshd_listen [-m mode] [-l] [-r] [-U] [-c max_chunk] <path>` | Bind & listen on an `AF_UNIX` stream socket; sets `REPLY`. |
 | `pshd_connect [-l] [-c max_chunk] <path>` | Non-blocking `AF_UNIX` client connection; sets `REPLY`. |
@@ -64,6 +65,10 @@ Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP
 | `pshd_cancel <id> [-g]` | Cancel job, stream, HTTP request, WebSocket, timer, or watch (`-g`: graceful `SIGTERM` → `grace_ms` → `SIGKILL` for jobs). |
 | `pshd_stats` | Flight-recorder stats (`clients`, `active`, `socks`, `http`, `ws`, `timers`, `watches`, `open_fds`, `caps`, `pss_kb`, `priv_dirty_kb`, recent traces) in `REPLY`. |
 | `pshd_close` | Close connection and (for primary client) cleanly reap `pshd`. |
+
+Autoloadable ZLE helpers (`autoload -Uz pshd_zle_attach pshd_zle_detach`):
+- `pshd_zle_attach <callback_fn>` attaches `$PSHD_FD` to `zle -F` so async `pshd` events invoke `<callback_fn>` automatically while editing a prompt.
+- `pshd_zle_detach` removes the `zle -F` handler cleanly.
 
 ## Hardening & same-UID threat model
 

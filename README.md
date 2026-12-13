@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc9**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc10**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,17 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+rc10 delivers ten optimization, footprint, and ergonomics rounds (**Rounds 137–146**):
+pure-C IEEE-754 `convfloat()`, ELF `--dynamic-list` & `.eh_frame` slimming (`−8.5%`
+`bin/psh`, `−52%` `.dynsym`, `−78%` `libexec/pshd`, leaner idle PSS than stock Zsh),
+PC-keyed word/assign inline caches, geometric array appends, composite hash keys &
+`prefork`/`globlist` bypass, 2-tier pattern caching, `posix_spawn()` simple/`$(cmd)`
+fast paths, deferred startup `getpwuid()` & 64 KiB history buffering, the Phase E
+hot-loop super-bytecode VM (**3.5×–7.0×** vs rc9, **19×–35×** vs Zsh), `pshd_exec`
+& ZLE async helpers, and zero-bloat opt-in `psh/util` and `psh/prof` modules — running
+up to **1.73×** faster than rc9 (**17.54×** vs pristine Zsh 5.9.2) across customer
+workloads. [rc10 release notes](Releases/1.0.0-rc10.md) · [Rounds 137–146 summary](Perf/summary-r137-r146.md)
 
 rc9 bundles **`pshd`** (`libexec/pshd` + `zmodload psh/pshd`, protocol v4) for
 unified per-invocation job/PTY supervision, bidirectional streams, `AF_UNIX`
@@ -50,7 +61,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc9 (zsh 5.9.2)
+# psh 1.0.0-rc10 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

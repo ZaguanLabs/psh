@@ -5,9 +5,10 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc9**, with bundled `pshd` (`psh/pshd`) and seven companion projects.
+is **1.0.0-rc10**, with bundled `pshd` (`psh/pshd`), opt-in `psh/util` and `psh/prof`
+modules, and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc9.md) ·
+[Release notes](../Releases/1.0.0-rc10.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Pshd runtime](../Pshd/README.md) ·
@@ -15,14 +16,14 @@ is **1.0.0-rc9**, with bundled `pshd` (`psh/pshd`) and seven companion projects.
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc9.tar.xz` from
+Download the attached `psh-1.0.0-rc10.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc9.tar.xz
-cd psh-1.0.0-rc9
+tar -xf psh-1.0.0-rc10.tar.xz
+cd psh-1.0.0-rc10
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -37,6 +38,20 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc10
+
+Ten performance, footprint, and ergonomics rounds (**Rounds 137–146**) add pure-C
+IEEE-754 `convfloat()`, ELF `--dynamic-list` export filtering (`−52%` `.dynsym`,
+`−9.4%` `.text`, `−78%` `libexec/pshd`), PC-keyed word/assign inline caches,
+geometric whole-array appends, composite associative-array keys & `prefork`/`globlist`
+bypass, 2-tier pattern caching, `posix_spawn()` for simple external commands & `$(cmd)`,
+deferred startup passwd lookup, the Phase E register-unboxed hot-loop super-bytecode VM
+(**3.5×–7.0×** faster loops vs rc9; **19×–35×** vs Zsh), `pshd_exec` & ZLE async
+helpers (`pshd_zle_attach`/`pshd_zle_detach`), and zero-core-bloat opt-in `psh/util`
+and `psh/prof` modules. Customer workloads run up to **1.73×** faster than rc9
+(**17.54×** vs pristine Zsh) with lower idle RSS/PSS than both rc9 and stock Zsh.
+[rc10 release notes](../Releases/1.0.0-rc10.md) · [Rounds 137–146 summary](../Perf/summary-r137-r146.md)
 
 ## New in rc9
 
@@ -129,7 +144,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc9
+## Help test rc10
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

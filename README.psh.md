@@ -1,5 +1,15 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc10** delivers ten optimization, footprint, and ergonomics rounds
+(**Rounds 137–146**) — pure-C IEEE-754 `convfloat()`, ELF `--dynamic-list` and
+`pshd` slimming (`−9.4%` `.text`, `−52%` `.dynsym`, `−78%` `libexec/pshd`),
+PC-keyed word/assign inline caches, geometric array appends, composite hash keys
+and `prefork`/`globlist` bypass, 2-tier pattern caching, `posix_spawn()` for
+simple commands and `$(cmd)`, deferred startup `getpwuid()` and 64 KiB history
+buffering, the Phase E register-unboxed hot-loop super-bytecode VM, `pshd_exec`
+and ZLE async helpers, and zero-core-bloat opt-in `psh/util` and `psh/prof`
+modules. [rc10 release notes](Releases/1.0.0-rc10.md) · [campaign summary](Perf/summary-r137-r146.md)
+
 psh **1.0.0-rc9** adds the bundled per-invocation **`pshd`** runtime and
 `psh/pshd` native module (protocol v4: `epoll`, dynamic high-scale tables,
 supervised jobs/PTYs, bidirectional streams, `AF_UNIX` sockets, lazy-`dlopen`
@@ -33,7 +43,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc9 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc10 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including
