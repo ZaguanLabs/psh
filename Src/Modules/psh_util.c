@@ -36,6 +36,27 @@ psh_util_valid_var(const char *nam, const char *var)
     return 1;
 }
 
+/* Store an integer result without converting an unset/scalar default REPLY
+ * into PM_INTEGER (which would coerce subsequent string writes into arithmetic).
+ * Preserves PM_INTEGER when an explicit -v target is already declared integer. */
+static void
+psh_util_set_int(const char *varname, zlong val, int explicit_var)
+{
+    if (explicit_var) {
+        Param pm = (Param)paramtab->getnode(paramtab, varname);
+        if (pm && !(pm->node.flags & PM_UNSET) &&
+            PM_TYPE(pm->node.flags) == PM_INTEGER) {
+            setiparam((char *)varname, val);
+            return;
+        }
+    }
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%lld", (long long)val);
+        setsparam((char *)varname, ztrdup(buf));
+    }
+}
+
 /* --- Base64 --- */
 
 static const char b64_std[65] =
@@ -126,9 +147,9 @@ bin_psh_b64dec(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
     char *raw;
     unsigned char *out;
     int rawlen = 0;
-    size_t i, j = 0, cap;
+    size_t i, j = 0, cap, data_count = 0, pad_count = 0;
     uint32_t acc = 0;
-    int bits = 0, seen_pad = 0;
+    int bits = 0;
 
     while (*args && **args == '-') {
         if (!strcmp(*args, "--")) { args++; break; }
@@ -157,10 +178,10 @@ bin_psh_b64dec(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
             continue;
         if (c == '=') {
-            seen_pad = 1;
+            pad_count++;
             continue;
         }
-        if (seen_pad) {
+        if (pad_count > 0) {
             free(out);
             zsfree(raw);
             zwarnnam(nam, "invalid base64 padding");
@@ -173,6 +194,7 @@ bin_psh_b64dec(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
             zwarnnam(nam, "invalid base64 character");
             return 1;
         }
+        data_count++;
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;
         if (bits >= 8) {
@@ -180,11 +202,20 @@ bin_psh_b64dec(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
             out[j++] = (unsigned char)((acc >> bits) & 0xffu);
         }
     }
-    if (bits == 6) {
+    if ((data_count & 3u) == 1u) {
         free(out);
         zsfree(raw);
         zwarnnam(nam, "truncated base64 input");
         return 1;
+    }
+    if (pad_count > 0) {
+        size_t rem = data_count & 3u;
+        if (!((rem == 2u && pad_count == 2u) || (rem == 3u && pad_count == 1u))) {
+            free(out);
+            zsfree(raw);
+            zwarnnam(nam, "invalid base64 padding");
+            return 1;
+        }
     }
     setsparam((char *)varname, metafy((char *)out, (int)j, META_DUP));
     free(out);
@@ -512,12 +543,13 @@ static int
 bin_psh_monons(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 {
     const char *varname = "REPLY";
+    int explicit_var = 0;
     struct timespec ts;
     zlong ns;
 
     while (*args && **args == '-') {
         if (!strcmp(*args, "--")) { args++; break; }
-        if (!strcmp(*args, "-v") && args[1]) { varname = args[1]; args += 2; }
+        if (!strcmp(*args, "-v") && args[1]) { varname = args[1]; explicit_var = 1; args += 2; }
         else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
     }
     if (*args) {
@@ -532,7 +564,7 @@ bin_psh_monons(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
         return 1;
     }
     ns = (zlong)ts.tv_sec * (zlong)1000000000LL + (zlong)ts.tv_nsec;
-    setiparam((char *)varname, ns);
+    psh_util_set_int(varname, ns, explicit_var);
     return 0;
 }
 
@@ -542,6 +574,7 @@ static int
 bin_psh_strwidth(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 {
     const char *varname = "REPLY";
+    int explicit_var = 0;
     int strip_ansi = 0;
     char *raw;
     int rawlen = 0;
@@ -552,7 +585,7 @@ bin_psh_strwidth(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
     while (*args && **args == '-') {
         if (!strcmp(*args, "--")) { args++; break; }
         if (!strcmp(*args, "-a")) { strip_ansi = 1; args++; }
-        else if (!strcmp(*args, "-v") && args[1]) { varname = args[1]; args += 2; }
+        else if (!strcmp(*args, "-v") && args[1]) { varname = args[1]; explicit_var = 1; args += 2; }
         else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
     }
     if (!*args || args[1]) {
@@ -623,7 +656,7 @@ bin_psh_strwidth(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
     }
 
     zsfree(raw);
-    setiparam((char *)varname, width);
+    psh_util_set_int(varname, width, explicit_var);
     return 0;
 }
 

@@ -246,16 +246,32 @@ zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/psh
 pshd_submit -t 5000 -- /bin/echo pshd-verify-ok
 pshd_poll -t 5000
 [[ $PSHD_EVENT == done && $PSHD_EXIT == 0 && $PSHD_OUTPUT == $'pshd-verify-ok\n' ]]
+PSHD_SIGNAL=15
 pshd_exec -t 5000 -- /bin/echo pshd-exec-ok
 [[ $? == 0 && $REPLY == $'pshd-exec-ok\n' && $PSHD_EVENT == done ]]
+unset PSHD_SIGNAL
 pshd_close
-psh_b64enc "hello psh" && [[ $REPLY == "aGVsbG8gcHNo" ]]
-psh_b64dec "$REPLY" && [[ $REPLY == "hello psh" ]]
-psh_urlencode "a b/c?d=1" && [[ $REPLY == "a%20b%2Fc%3Fd%3D1" ]]
-psh_urldecode "$REPLY" && [[ $REPLY == "a b/c?d=1" ]]
-psh_sha256 "abc" && [[ $REPLY == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ]]
-psh_monons && (( REPLY > 0 ))
-psh_strwidth -a $'\e[31mhi界\e[0m' && (( REPLY == 4 ))
+unset REPLY
+psh_monons && (( REPLY > 0 )) && [[ ${(t)REPLY} == scalar ]]
+psh_b64enc -- "abc" && [[ ${(t)REPLY} == scalar && $REPLY == "YWJj" ]]
+unset REPLY
+psh_strwidth -a -- $'\e[31mhi界\e[0m' && (( REPLY == 4 )) && [[ ${(t)REPLY} == scalar ]]
+psh_b64enc -- "hello psh" && [[ $REPLY == "aGVsbG8gcHNo" ]]
+psh_b64dec -- "$REPLY" && [[ $REPLY == "hello psh" ]]
+psh_b64dec -- "YQ" && [[ $REPLY == "a" ]]
+psh_b64dec -- "YQ==" && [[ $REPLY == "a" ]]
+psh_b64dec -- "YWI" && [[ $REPLY == "ab" ]]
+psh_b64dec -- "YWI=" && [[ $REPLY == "ab" ]]
+! psh_b64dec -- "YQ=" 2>/dev/null
+! psh_b64dec -- "YQ===" 2>/dev/null
+! psh_b64dec -- "====" 2>/dev/null
+! psh_b64dec -- "YWI==" 2>/dev/null
+! psh_b64dec -- "ab=c" 2>/dev/null
+typeset -i psh_int_stamp=0
+psh_monons -v psh_int_stamp && (( psh_int_stamp > 0 )) && [[ ${(t)psh_int_stamp} == integer ]]
+psh_urlencode -- "a b/c?d=1" && [[ $REPLY == "a%20b%2Fc%3Fd%3D1" ]]
+psh_urldecode -- "$REPLY" && [[ $REPLY == "a b/c?d=1" ]]
+psh_sha256 -- "abc" && [[ $REPLY == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" ]]
 psh_memstat && (( PSH_MEMSTAT[maxrss_kb] > 0 )) && [[ -n $REPLY ]]
 autoload -Uz pshd_zle_attach pshd_zle_detach
 (( $+functions[pshd_zle_attach] && $+functions[pshd_zle_detach] ))

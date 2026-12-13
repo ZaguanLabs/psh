@@ -1428,10 +1428,10 @@ static int bin_pshd_exec(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     char *ev = getsparam("PSHD_EVENT");
     if (ev && strcmp(ev, "done") == 0) {
         zlong ex = getiparam("PSHD_EXIT");
-        zlong sig = getiparam("PSHD_SIGNAL");
-        if (sig > 0)
-            return (int)(128 + (sig & 0x7f));
-        return (int)(ex & 0xff);
+        zlong timed_out = getiparam("PSHD_TIMED_OUT");
+        if (ex != 0)
+            return (int)(ex & 0xff);
+        return timed_out ? 124 : 0;
     }
     return 1;
 }

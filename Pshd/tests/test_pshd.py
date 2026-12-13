@@ -1597,26 +1597,39 @@ def test_http_oversized_lines_delayed_credits_and_no_lf():
 
 
 def test_pshd_exec_oneshot_and_interleaved_queue():
-    """pshd_exec submits+waits in one call, sets REPLY, propagates exit codes, and preserves queued events."""
+    """pshd_exec submits+waits in one call, ignores stale PSHD_SIGNAL, propagates exit/signal/timeout, and preserves queued events."""
     r = run_psh('''
         pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
         # Queue a background timer first to verify pshd_exec preserves unrelated events
-        pshd_timer 40 bg-ping || exit 2
-        # One-shot success
-        pshd_exec -t 5000 -- /bin/echo one-shot-ok || exit 3
-        print -r -- "OK:[$REPLY]:ev=${PSHD_EVENT}:ex=${PSHD_EXIT}"
-        # One-shot non-zero exit code propagation
+        pshd_timer 60 bg-ping || exit 2
+        # Pre-set stale PSHD_SIGNAL must NOT override normal exit status
+        PSHD_SIGNAL=15
+        pshd_exec -t 5000 -- /bin/echo one-shot-ok
+        rc_ok=$?
+        print -r -- "OK:rc=${rc_ok}:[$REPLY]:ev=${PSHD_EVENT}:ex=${PSHD_EXIT}"
+        # One-shot non-zero exit code propagation with stale PSHD_SIGNAL still set
         pshd_exec -t 5000 -- /bin/sh -c 'echo fail-body; exit 42'
         rc=$?
-        print -r -- "FAIL:rc=$rc:[$REPLY]:ex=${PSHD_EXIT}"
+        print -r -- "FAIL:rc=${rc}:[$REPLY]:ex=${PSHD_EXIT}"
+        # Actual signal termination (SIGTERM -> 128 + 15 = 143)
+        unset PSHD_SIGNAL
+        pshd_exec -t 5000 -- /bin/sh -c 'kill -TERM $$'
+        rc_sig=$?
+        print -r -- "SIG:rc=${rc_sig}:ex=${PSHD_EXIT}"
+        # Timeout (-t 80 on sleep 5) must return non-zero and set PSHD_TIMED_OUT=1
+        pshd_exec -t 80 -- /bin/sleep 5
+        rc_to=$?
+        print -r -- "TO:rc=${rc_to}:to=${PSHD_TIMED_OUT}:ex=${PSHD_EXIT}"
         # Verify the timer event is still delivered cleanly
         pshd_poll -t 3000 || exit 4
         print -r -- "TIMER:ev=${PSHD_EVENT}:tag=${PSHD_TAG}"
         pshd_close
     ''')
     assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
-    assert "OK:[one-shot-ok\n]:ev=done:ex=0" in r.stdout, r.stdout
+    assert "OK:rc=0:[one-shot-ok\n]:ev=done:ex=0" in r.stdout, r.stdout
     assert "FAIL:rc=42:[fail-body\n]:ex=42" in r.stdout, r.stdout
+    assert "SIG:rc=143:ex=143" in r.stdout, r.stdout
+    assert "TO:rc=0:" not in r.stdout and ":to=1:" in r.stdout, r.stdout
     assert "TIMER:ev=timer:tag=bg-ping" in r.stdout, r.stdout
 
 
