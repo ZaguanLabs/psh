@@ -565,6 +565,10 @@ patcompilecond(char *exp, char **literal)
 #define PAT_CACHE_MAX_EXP  64
 #define PAT_CACHE_MAX_PROG 256
 
+#define PAT_LARGE_SLOTS    8
+#define PAT_LARGE_MAX_EXP  128
+#define PAT_LARGE_MAX_PROG 1536
+
 struct pat_cache_entry {
     unsigned hash;
     unsigned short key_flags;
@@ -580,8 +584,25 @@ struct pat_cache_entry {
     } prog;
 };
 
+struct pat_large_entry {
+    unsigned hash;
+    unsigned short key_flags;
+    unsigned short copy_size;
+    unsigned char opt_bits;
+    unsigned char exp_len;
+    unsigned char valid;
+    char exp[PAT_LARGE_MAX_EXP];
+    union {
+	struct patprog hdr;
+	union upat align;
+	char bytes[PAT_LARGE_MAX_PROG];
+    } prog;
+};
+
 static struct pat_cache_entry (*pat_cache)[PAT_CACHE_WAYS];
 static unsigned char pat_cache_victim[PAT_CACHE_SETS];
+static struct pat_large_entry *pat_large_cache;
+static unsigned char pat_large_victim;
 static const char zpc_disables_zero[ZPC_COUNT];
 
 #ifdef __GNUC__
@@ -597,6 +618,119 @@ pat_cache_ensure(void)
     return pat_cache != NULL;
 }
 
+#ifdef __GNUC__
+__attribute__((cold, noinline))
+#endif
+static int
+pat_large_cache_ensure(void)
+{
+    int saved_errno = errno;
+    pat_large_cache = (struct pat_large_entry *)
+	calloc(PAT_LARGE_SLOTS, sizeof(*pat_large_cache));
+    errno = saved_errno;
+    return pat_large_cache != NULL;
+}
+
+/* Cache mapping raw untokenized pattern strings (e.g. from ${~var} in [[ ]])
+ * directly to compiled PAT_STATIC Patprogs, avoiding repeated zshtokenize()
+ * and patcompile_impl(). Bounded 8-entry lazy table (0 B static .bss). */
+struct psh_raw_pat_entry {
+    unsigned hash;
+    unsigned char opt_bits;
+    unsigned char raw_len;
+    unsigned char valid;
+    char raw[PAT_LARGE_MAX_EXP];
+    union {
+	struct patprog hdr;
+	union upat align;
+	char bytes[PAT_LARGE_MAX_PROG];
+    } prog;
+};
+
+static struct psh_raw_pat_entry *psh_raw_pat_cache;
+static unsigned char psh_raw_pat_victim;
+
+#ifdef __GNUC__
+__attribute__((cold, noinline))
+#endif
+static int
+psh_raw_pat_cache_ensure(void)
+{
+    int saved_errno = errno;
+    psh_raw_pat_cache = (struct psh_raw_pat_entry *)
+	calloc(PAT_LARGE_SLOTS, sizeof(*psh_raw_pat_cache));
+    errno = saved_errno;
+    return psh_raw_pat_cache != NULL;
+}
+
+/**/
+Patprog
+psh_compile_raw_cond_pat(const char *raw, size_t rlen)
+{
+    unsigned h = 2166136261U;
+    unsigned char ob;
+    size_t i;
+    int slot;
+
+    if (!raw || rlen == 0 || rlen > PAT_LARGE_MAX_EXP ||
+	memcmp(zpc_disables, zpc_disables_zero, ZPC_COUNT) != 0)
+	return NULL;
+
+    ob = (unsigned char)((isset(EXTENDEDGLOB) ? 1 : 0) |
+			 (isset(KSHGLOB)      ? 2 : 0) |
+			 (isset(SHGLOB)       ? 4 : 0) |
+			 (isset(MULTIBYTE)    ? 8 : 0) |
+			 (isset(CASEMATCH)    ? 16 : 0));
+    for (i = 0; i < rlen; i++)
+	h = (h ^ (unsigned char)raw[i]) * 16777619U;
+    h = (h ^ ob) * 16777619U;
+
+    queue_signals();
+    if (psh_raw_pat_cache) {
+	for (slot = 0; slot < PAT_LARGE_SLOTS; slot++) {
+	    struct psh_raw_pat_entry *e = &psh_raw_pat_cache[slot];
+	    if (e->valid && e->hash == h && e->opt_bits == ob &&
+		e->raw_len == (unsigned char)rlen &&
+		memcmp(e->raw, raw, rlen) == 0) {
+		unqueue_signals();
+		return (Patprog)e->prog.bytes;
+	    }
+	}
+    }
+    unqueue_signals();
+
+    /* Cache miss: tokenize a temporary heap copy and compile once. */
+    {
+	char *tok = (char *)zhalloc(rlen + 1);
+	Patprog p;
+	memcpy(tok, raw, rlen);
+	tok[rlen] = '\0';
+	shtokenize(tok);
+	p = patcompile(tok, PAT_STATIC, NULL);
+	if (p && p->size > 0 && p->size <= PAT_LARGE_MAX_PROG) {
+	    queue_signals();
+	    if (psh_raw_pat_cache || psh_raw_pat_cache_ensure()) {
+		struct psh_raw_pat_entry *e =
+		    &psh_raw_pat_cache[psh_raw_pat_victim];
+		psh_raw_pat_victim = (unsigned char)((psh_raw_pat_victim + 1) &
+						     (PAT_LARGE_SLOTS - 1));
+		e->valid = 0;
+		e->hash = h;
+		e->opt_bits = ob;
+		e->raw_len = (unsigned char)rlen;
+		memcpy(e->raw, raw, rlen);
+		memcpy(e->prog.bytes, (char *)p, (size_t)p->size);
+		e->prog.hdr.flags = (p->flags & ~PAT_ZDUP) | PAT_STATIC;
+		e->valid = 1;
+		unqueue_signals();
+		return (Patprog)e->prog.bytes;
+	    }
+	    unqueue_signals();
+	}
+	return p;
+    }
+}
+
 /**/
 static Patprog
 patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
@@ -608,6 +742,7 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
     char *lng, *strp = NULL;
     Patprog p;
     struct pat_cache_entry *ce = NULL;
+    int large_eligible = 0;
     unsigned cache_hash = 0;
     unsigned short cache_key_flags = 0;
     unsigned char cache_opt_bits = 0;
@@ -627,54 +762,81 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
 	remnulargs(exp);
 	did_remnulargs = 1;
 	ep = (const unsigned char *)exp;
-	while (elen <= PAT_CACHE_MAX_EXP && ep[elen]) {
+	while (elen <= PAT_LARGE_MAX_EXP && ep[elen]) {
 	    h = (h ^ ep[elen]) * 16777619U;
 	    elen++;
 	}
-	if (elen <= PAT_CACHE_MAX_EXP && (pat_cache || pat_cache_ensure())) {
+	if (elen <= PAT_LARGE_MAX_EXP) {
 	    unsigned short kf = (unsigned short)(patflags & ~(PAT_STATIC|PAT_ZDUP));
 	    unsigned char ob = (unsigned char)((isset(EXTENDEDGLOB) ? 1 : 0) |
 					       (isset(KSHGLOB)      ? 2 : 0) |
 					       (isset(SHGLOB)       ? 4 : 0) |
 					       (isset(MULTIBYTE)    ? 8 : 0));
-	    unsigned set_idx;
-	    int w;
-
 	    h ^= ((unsigned)kf << 4) ^ ob;
 	    h *= 16777619U;
-	    set_idx = (h ^ (h >> 5)) & (PAT_CACHE_SETS - 1);
-	    for (w = 0; w < PAT_CACHE_WAYS; w++) {
-		struct pat_cache_entry *e = &pat_cache[set_idx][w];
-		if (e->valid && e->hash == h && e->exp_len == (unsigned char)elen &&
-		    e->key_flags == kf && e->opt_bits == ob &&
-		    (elen == 0 || memcmp(e->exp, exp, elen) == 0)) {
-		    Patprog hit;
-		    pat_cache_victim[set_idx] = (unsigned char)(w ^ 1);
-		    if (patflags & PAT_ZDUP) {
-			hit = (Patprog)zalloc(e->copy_size);
-			memcpy((char *)hit, e->prog.bytes, e->copy_size);
-			hit->flags = (hit->flags & ~(PAT_STATIC|PAT_ZDUP)) |
-				     (patflags & (PAT_STATIC|PAT_ZDUP));
-		    } else if (!(patflags & PAT_STATIC)) {
-			hit = (Patprog)zhalloc(e->copy_size);
-			memcpy((char *)hit, e->prog.bytes, e->copy_size);
-			hit->flags &= ~(PAT_STATIC|PAT_ZDUP);
-		    } else {
-			hit = (Patprog)e->prog.bytes;
+
+	    if (elen <= PAT_CACHE_MAX_EXP && (pat_cache || pat_cache_ensure())) {
+		unsigned set_idx = (h ^ (h >> 5)) & (PAT_CACHE_SETS - 1);
+		int w;
+		for (w = 0; w < PAT_CACHE_WAYS; w++) {
+		    struct pat_cache_entry *e = &pat_cache[set_idx][w];
+		    if (e->valid && e->hash == h && e->exp_len == (unsigned char)elen &&
+			e->key_flags == kf && e->opt_bits == ob &&
+			(elen == 0 || memcmp(e->exp, exp, elen) == 0)) {
+			Patprog hit;
+			pat_cache_victim[set_idx] = (unsigned char)(w ^ 1);
+			if (patflags & PAT_ZDUP) {
+			    hit = (Patprog)zalloc(e->copy_size);
+			    memcpy((char *)hit, e->prog.bytes, e->copy_size);
+			    hit->flags = (hit->flags & ~(PAT_STATIC|PAT_ZDUP)) |
+					 (patflags & (PAT_STATIC|PAT_ZDUP));
+			} else if (!(patflags & PAT_STATIC)) {
+			    hit = (Patprog)zhalloc(e->copy_size);
+			    memcpy((char *)hit, e->prog.bytes, e->copy_size);
+			    hit->flags &= ~(PAT_STATIC|PAT_ZDUP);
+			} else {
+			    hit = (Patprog)e->prog.bytes;
+			}
+			unqueue_signals();
+			return hit;
 		    }
-		    unqueue_signals();
-		    return hit;
+		}
+		{
+		    unsigned char vw = pat_cache_victim[set_idx];
+		    if (!pat_cache[set_idx][0].valid)
+			vw = 0;
+		    else if (!pat_cache[set_idx][1].valid)
+			vw = 1;
+		    pat_cache_victim[set_idx] = (unsigned char)(vw ^ 1);
+		    ce = &pat_cache[set_idx][vw];
 		}
 	    }
-	    {
-		unsigned char vw = pat_cache_victim[set_idx];
-		if (!pat_cache[set_idx][0].valid)
-		    vw = 0;
-		else if (!pat_cache[set_idx][1].valid)
-		    vw = 1;
-		pat_cache_victim[set_idx] = (unsigned char)(vw ^ 1);
-		ce = &pat_cache[set_idx][vw];
+	    if (pat_large_cache) {
+		int ls;
+		for (ls = 0; ls < PAT_LARGE_SLOTS; ls++) {
+		    struct pat_large_entry *le = &pat_large_cache[ls];
+		    if (le->valid && le->hash == h && le->exp_len == (unsigned char)elen &&
+			le->key_flags == kf && le->opt_bits == ob &&
+			(elen == 0 || memcmp(le->exp, exp, elen) == 0)) {
+			Patprog hit;
+			if (patflags & PAT_ZDUP) {
+			    hit = (Patprog)zalloc(le->copy_size);
+			    memcpy((char *)hit, le->prog.bytes, le->copy_size);
+			    hit->flags = (hit->flags & ~(PAT_STATIC|PAT_ZDUP)) |
+					 (patflags & (PAT_STATIC|PAT_ZDUP));
+			} else if (!(patflags & PAT_STATIC)) {
+			    hit = (Patprog)zhalloc(le->copy_size);
+			    memcpy((char *)hit, le->prog.bytes, le->copy_size);
+			    hit->flags &= ~(PAT_STATIC|PAT_ZDUP);
+			} else {
+			    hit = (Patprog)le->prog.bytes;
+			}
+			unqueue_signals();
+			return hit;
+		    }
+		}
 	    }
+	    large_eligible = 1;
 	    cache_hash = h;
 	    cache_key_flags = kf;
 	    cache_opt_bits = ob;
@@ -881,6 +1043,23 @@ patcompile_impl(char *exp, int inflags, char **endexp, char **literal)
 	memcpy(ce->prog.bytes, (char *)p, (size_t)patsize);
 	ce->prog.hdr.flags = (p->flags & ~PAT_ZDUP) | PAT_STATIC;
 	ce->valid = 1;
+    } else if (large_eligible && patsize > 0 && patsize <= PAT_LARGE_MAX_PROG &&
+	       (!literal || !*literal) &&
+	       (pat_large_cache || pat_large_cache_ensure())) {
+	struct pat_large_entry *le = &pat_large_cache[pat_large_victim];
+	pat_large_victim = (unsigned char)((pat_large_victim + 1) &
+					   (PAT_LARGE_SLOTS - 1));
+	le->valid = 0;
+	le->hash = cache_hash;
+	le->key_flags = cache_key_flags;
+	le->copy_size = (unsigned short)patsize;
+	le->opt_bits = cache_opt_bits;
+	le->exp_len = cache_exp_len;
+	if (cache_exp_len)
+	    memcpy(le->exp, patstart, cache_exp_len);
+	memcpy(le->prog.bytes, (char *)p, (size_t)patsize);
+	le->prog.hdr.flags = (p->flags & ~PAT_ZDUP) | PAT_STATIC;
+	le->valid = 1;
     }
 
     /*
@@ -4644,8 +4823,27 @@ haswilds(char *str)
      * Note that at this point zpc_special has not been set up.
      */
     start = str;
-    for (; *str; str++) {
-	switch (*str) {
+    for (;;) {
+	unsigned char c;
+	while ((signed char)str[0] > 0 && (signed char)str[1] > 0 &&
+	       (signed char)str[2] > 0 && (signed char)str[3] > 0)
+	    str += 4;
+	while ((signed char)*str > 0)
+	    str++;
+	c = (unsigned char)*str;
+	if (!c)
+	    return 0;
+	if (c == (unsigned char)Meta) {
+	    if (!str[1])
+		return 0;
+	    str += 2;
+	    continue;
+	}
+	if ((unsigned char)(c - 0x84) > 30U) {
+	    str++;
+	    continue;
+	}
+	switch ((char)c) {
 	    case Inpar:
 		if ((!isset(SHGLOB) && !zpc_disables[ZPC_INPAR]) ||
 		    (str > start && isset(KSHGLOB) &&
@@ -4693,6 +4891,6 @@ haswilds(char *str)
 		    return 1;
 		break;
 	}
+	str++;
     }
-    return 0;
 }

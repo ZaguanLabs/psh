@@ -72,6 +72,7 @@ UNINSTLIB = @UNINSTLIB@
 
 ZSH_EXPORT = $(EXPOPT)zsh.export
 ZSH_NXPORT =
+PSH_DYNLIST = @PSH_DYNLIST@
 ENTRYOBJ   = modentry..o
 NNTRYOBJ   =
 
@@ -80,9 +81,12 @@ NDRUNPATH =
 
 EXTRAZSHOBJS = @EXTRAZSHOBJS@
 
-zsh$(EXEEXT): $(@L@IBZSH) $(@L@STMP) $(MAIN_OBJS) zsh.export $(EXTRAZSHOBJS)
+zsh.dynlist: zsh.export
+	(echo '{'; sed -e '/^#/d' -e '/^$$/d' -e 's/$$/;/' zsh.export; echo '};') > $@
+
+zsh$(EXEEXT): $(@L@IBZSH) $(@L@STMP) $(MAIN_OBJS) zsh.export zsh.dynlist $(EXTRAZSHOBJS)
 	rm -f $@
-	$(@L@DRUNPATH) $(LINK) $(MAIN_OBJS) $(EXTRAZSHOBJS) $(@L@LIST) $(ZSH_@E@XPORT) $(@L@IBZSH) $(LIBS)
+	$(@L@DRUNPATH) $(LINK) $(MAIN_OBJS) $(EXTRAZSHOBJS) $(@L@LIST) $(ZSH_@E@XPORT) $(PSH_DYNLIST) $(@L@IBZSH) $(LIBS)
 
 $(LIBZSH): $(LIBOBJS) $(NSTMP)
 	rm -f $@

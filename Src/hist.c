@@ -2684,9 +2684,11 @@ readhistfile(char *fn, int err, int readflags)
 	}
     }
     if ((in = fopen(unmeta(fn), "r"))) {
+	char *iobuf = (char *)zalloc(65536);
+	setvbuf(in, iobuf, _IOFBF, 65536);
 	nwords = 64;
 	words = (short *)zalloc(nwords*sizeof(short));
-	bufsiz = 1024;
+	bufsiz = 4096;
 	buf = zalloc(bufsiz);
 
 	pushheap();
@@ -2840,6 +2842,7 @@ readhistfile(char *fn, int err, int readflags)
 
 	popheap();
 	fclose(in);
+	zfree(iobuf, 65536);
     } else if (err)
 	zerr("can't read history file %s", fn);
 

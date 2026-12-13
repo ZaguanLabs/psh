@@ -661,6 +661,7 @@ D
 UNINSTLIB
 INSTLIB
 SHORTBOOTNAMES
+PSH_DYNLIST
 RLIMITS_INC_H
 ZSH_TERM_H
 CURSES_KEYS_H
@@ -14441,6 +14442,45 @@ esac
 fi
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $zsh_cv_rdynamic_available" >&5
 printf "%s\n" "$zsh_cv_rdynamic_available" >&6; }
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking if we can use -Wl,--dynamic-list" >&5
+printf %s "checking if we can use -Wl,--dynamic-list... " >&6; }
+if test ${psh_cv_dynamic_list_available+y}
+then :
+  printf %s "(cached) " >&6
+else case e in #(
+  e) old_LDFLAGS="$LDFLAGS"
+cat >conftest.dl <<'PSHDLEOF'
+{
+  main;
+};
+PSHDLEOF
+LDFLAGS="$LDFLAGS -Wl,--dynamic-list=conftest.dl"
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_link "$LINENO"
+then :
+  psh_cv_dynamic_list_available=yes
+else case e in #(
+  e) psh_cv_dynamic_list_available=no ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam \
+    conftest$ac_exeext conftest.$ac_ext
+rm -f conftest.dl
+LDFLAGS="$old_LDFLAGS" ;;
+esac
+fi
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $psh_cv_dynamic_list_available" >&5
+printf "%s\n" "$psh_cv_dynamic_list_available" >&6; }
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking if we can use -Wl,--as-needed" >&5
 printf %s "checking if we can use -Wl,--as-needed... " >&6; }
 if test ${psh_cv_as_needed_available+y}
@@ -15512,6 +15552,16 @@ else
   $strip_exeldflags && EXELDFLAGS="$EXELDFLAGS -s"
   $strip_libldflags && LIBLDFLAGS="$LIBLDFLAGS -s"
   RTLD_GLOBAL_OK=no
+fi
+
+PSH_DYNLIST=
+if test "x$dynamic" = xyes && test "x$L" = xN && test -z "$EXPOPT" && test "x$psh_cv_dynamic_list_available" = xyes; then
+  case " $EXTRA_LDFLAGS " in
+    *" -rdynamic "*)
+      EXTRA_LDFLAGS=`echo " $EXTRA_LDFLAGS " | sed 's/ -rdynamic / /g; s/^ //; s/ $//'`
+      PSH_DYNLIST="-Wl,--dynamic-list=zsh.dynlist"
+      ;;
+  esac
 fi
 
 

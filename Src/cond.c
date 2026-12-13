@@ -210,7 +210,8 @@ evalcond(Estate state, char *fromtest)
 		return (ctype == 'n') ? (!*raw) : (!!*raw);
 	    } else {
 		const char *val;
-		if (psh_peek_word_value(raw, NULL, &val, NULL, NULL)) {
+		Wordcode lsite = !(state->prog->flags & EF_HEAP) ? state->pc : NULL;
+		if (psh_peek_word_value_site(lsite, raw, NULL, &val, NULL, NULL)) {
 		    state->pc++;
 		    return (ctype == 'n') ? (!*val) : (!!*val);
 		}
@@ -241,7 +242,8 @@ evalcond(Estate state, char *fromtest)
 				 lshort[2] = (char)((lwc >> 19) & 0xff),
 				 lshort[3] = '\0', lshort) :
 		    (strs + (lwc >> 2));
-		l_ok = psh_peek_word_value(raw, NULL, &lval, &llen, lnum);
+		Wordcode lsite = !(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL;
+		l_ok = psh_peek_word_value_site(lsite, raw, NULL, &lval, &llen, lnum);
 	    }
 
 	    if (l_ok) {
@@ -262,9 +264,116 @@ evalcond(Estate state, char *fromtest)
 				     rshort[2] = (char)((rwc >> 19) & 0xff),
 				     rshort[3] = '\0', rshort) :
 			(strs + (rwc >> 2));
-		    if (psh_peek_word_value(raw, &r_quoted, &rval, &rlen, rnum) &&
-			(r_quoted || !isset(GLOBSUBST)))
+		    Wordcode rsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
+		    if (psh_peek_word_value_site(rsite, raw, &r_quoted, &rval, &rlen, rnum) &&
+			(r_quoted || !isset(GLOBSUBST))) {
 			r_ok = 1;
+		    } else if (raw[0] == Star || raw[0] == Snull || raw[0] == Dnull) {
+			/* Fast literal substring/prefix/suffix match for *'lit'*,
+			 * *'lit', 'lit'* (pure ASCII non-space needles so byte
+			 * search is exact even on metafied/UTF-8 lhs strings). */
+			const char *rp = raw;
+			int lead_star = 0, trail_star = 0;
+			const char *nbeg = NULL;
+			size_t nlen = 0;
+			int ok_pat = 1;
+
+			if (*rp == Star) {
+			    lead_star = 1;
+			    rp++;
+			}
+			if (*rp == Snull || (*rp == Dnull && rp[1] != Qstring)) {
+			    char q = *rp++;
+			    nbeg = rp;
+			    while (*rp && *rp != q) {
+				unsigned char c = (unsigned char)*rp;
+				if (c < 0x21 || c > 0x7f) {
+				    ok_pat = 0;
+				    break;
+				}
+				rp++;
+			    }
+			    if (ok_pat && *rp == q) {
+				nlen = (size_t)(rp - nbeg);
+				rp++;
+			    } else {
+				ok_pat = 0;
+			    }
+			} else {
+			    ok_pat = 0;
+			}
+			if (ok_pat && *rp == Star) {
+			    trail_star = 1;
+			    rp++;
+			}
+			if (ok_pat && *rp == '\0' && (lead_star || trail_star) &&
+			    nlen > 0) {
+			    int matched;
+			    if (lead_star && trail_star) {
+				if (nlen == 1)
+				    matched = (memchr(lval, (unsigned char)nbeg[0], llen) != NULL);
+				else
+				    matched = (memmem(lval, llen, nbeg, nlen) != NULL);
+			    } else if (lead_star) {
+				matched = (llen >= nlen &&
+					   memcmp(lval + llen - nlen, nbeg, nlen) == 0);
+			    } else {
+				matched = (llen >= nlen &&
+					   memcmp(lval, nbeg, nlen) == 0);
+			    }
+			    state->pc += 3;
+			    return !(ctype == COND_STRNEQ ? !matched : matched);
+			}
+		    } else if (raw[0] == String && raw[1] == Inbrace &&
+			       (raw[2] == Tilde || raw[2] == '~') &&
+			       paramtab == realparamtab) {
+			/* Fast path for [[ $val == ${~patvar} ]] using cached
+			 * raw-pattern compilation (skips zshtokenize + patcompile). */
+			const char *np = raw + 3;
+			char namebuf[64];
+			int nlen = 0;
+			unsigned char c = (unsigned char)*np;
+			if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+			    namebuf[nlen++] = (char)c;
+			    np++;
+			    while ((c = (unsigned char)*np) &&
+				   ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+				    (c >= '0' && c <= '9') || c == '_')) {
+				if (nlen >= 63) {
+				    nlen = 0;
+				    break;
+				}
+				namebuf[nlen++] = (char)c;
+				np++;
+			    }
+			    if (nlen > 0 && *np == Outbrace && np[1] == '\0') {
+				Param ppm;
+				namebuf[nlen] = '\0';
+				ppm = (Param)gethashnode2(realparamtab, namebuf);
+				if (ppm && !(ppm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+								PM_TIED|PM_LEFT|PM_RIGHT_B|
+								PM_RIGHT_Z|PM_LOWER|PM_UPPER)) &&
+				    PM_TYPE(ppm->node.flags) == PM_SCALAR &&
+				    ppm->gsu.s == &stdscalar_gsu &&
+				    ppm->u.str && *ppm->u.str) {
+				    Patprog pprog = psh_compile_raw_cond_pat(
+					ppm->u.str, strlen(ppm->u.str));
+				    if (pprog) {
+					char *lstr;
+					int matched;
+					if (lval[llen] == '\0') {
+					    lstr = (char *)lval;
+					} else {
+					    lstr = dupstrpfx(lval, llen);
+					}
+					matched = pattry(pprog, lstr);
+					state->pc += 3;
+					return !(ctype == COND_STRNEQ ? !matched : matched);
+				    }
+				}
+			    }
+			}
+		    }
 		}
 	    }
 

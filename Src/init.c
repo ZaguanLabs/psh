@@ -1091,9 +1091,15 @@ setupvals(char *cmd, char *runscript, char *zsh_name)
      * recheck the info for `USERNAME'     */
     cached_uid = getuid();
 
-    /* Get password entry and set info for `USERNAME' */
+    /* Get password entry and set info for `USERNAME'. Defer getpwuid()
+     * (avoiding /etc/passwd & NSS lookup on cold startup) when HOME is
+     * already present in the environment; get_username() resolves it lazily. */
 #ifdef USE_GETPWUID
-    if ((pswd = getpwuid(cached_uid))) {
+    if ((ptr = zgetenv("HOME")) && *ptr) {
+	if (EMULATION(EMULATE_ZSH))
+	    home = metafy(ptr, -1, META_DUP);
+	cached_username = NULL;
+    } else if ((pswd = getpwuid(cached_uid))) {
 	if (EMULATION(EMULATE_ZSH))
 	    home = metafy(pswd->pw_dir, -1, META_DUP);
 	cached_username = ztrdup(pswd->pw_name);

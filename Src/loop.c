@@ -121,6 +121,16 @@ execfor(Estate state, int do_exec)
     pushheap();
     cmdpush(CS_FOR);
     loop = state->pc;
+    if (iscond && !ctok && !atok &&
+	psh_exec_for_lvm(state->prog, loop, end, cond, advance)) {
+	popheap();
+	cmdpop();
+	loops--;
+	simple_pline = old_simple_pline;
+	state->pc = end;
+	this_noerrexit = 1;
+	return lastval;
+    }
     while (!last) {
 	if (iscond) {
 	    if (ctok) {
@@ -448,6 +458,8 @@ execwhile(Estate state, UNUSED(int do_exec))
         breaks--;
 
         simple_pline = old_simple_pline;
+    } else if (psh_exec_while_lvm(state->prog, loop, end, isuntil)) {
+	/* Executed in loop bytecode VM; lastval already set. */
     } else {
         for (;;) {
             state->pc = loop;
@@ -661,7 +673,9 @@ execcase(Estate state, int do_exec)
 	    } else {
 		raw_w = state->prog->strs + (wwc >> 2);
 	    }
-	    if (psh_peek_word_value(raw_w, NULL, &word_ro, &word_len, wnum))
+	    if (psh_peek_word_value_site(
+		    !(state->prog->flags & EF_HEAP) ? state->pc : NULL,
+		    raw_w, NULL, &word_ro, &word_len, wnum))
 		state->pc++;
 	}
     }

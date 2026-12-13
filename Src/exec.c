@@ -29,6 +29,10 @@
 
 #include "zsh.mdh"
 #include "exec.pro"
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+#include <spawn.h>
+#define PSH_HAVE_POSIX_SPAWN 1
+#endif
 
 /* Flags for last argument of addvars */
 
@@ -1998,7 +2002,8 @@ psh_exec_fast_local(Estate state, int argc, int postassigns,
 	    size_t vlen;
 	    if (vwc & 1) {
 		const char *raw_v = psh_decode_wc_str(strs, vwc, valshort[i]);
-		if (psh_peek_word_value(raw_v, NULL, &val, &vlen, numbufs[i])) {
+		Wordcode vsite = !(state->prog->flags & EF_HEAP) ? (pc - 1) : NULL;
+		if (psh_peek_word_value_site(vsite, raw_v, NULL, &val, &vlen, numbufs[i])) {
 		    /* If an earlier variable in a multi-var declaration updates
 		     * a same-level local in place, snapshot the borrowed param
 		     * bytes before Pass 3 frees the old string. */
@@ -2637,8 +2642,9 @@ execpline_resolved:
 			    }
 			}
 
+			int pf_ret = 0;
 			if (htok && args)
-			    prefork(args, esprefork, NULL);
+			    prefork(args, esprefork, &pf_ret);
 			if (errflag) {
 			    if (!lastval)
 				lastval = 1;
@@ -2646,7 +2652,7 @@ execpline_resolved:
 			    setunderscore((args && nonempty(args)) ?
 					  ((char *)getdata(lastnode(args)))
 					  : "");
-			    if (htok && args)
+			    if (htok && args && !(pf_ret & PREFORK_PSH_ALL_PLAIN))
 				globlist(args, 0);
 			    if (errflag) {
 				lastval = 1;
@@ -3664,10 +3670,13 @@ addvars(Estate state, Wordcode pc, int addflags)
 			r_ok = 1;
 		    } else {
 			const char *raw_v = psh_decode_wc_str(strs, vwc, vshort);
-			r_ok = psh_peek_word_value(raw_v, NULL, &rhs, &rlen, vnum);
+			Wordcode vsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
+			r_ok = psh_peek_word_value_site(vsite, raw_v, NULL, &rhs, &rlen, vnum);
 		    }
-		    if (r_ok && psh_fast_assign_word(nm, rhs, rlen,
-						     WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)) {
+		    if (r_ok && psh_fast_assign_word_site(
+			    !(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL,
+			    nm, rhs, rlen,
+			    WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)) {
 			state->pc += 2;
 			continue;
 		    }
@@ -3835,8 +3844,9 @@ void
 execsubst(LinkList strs)
 {
     if (strs) {
-	prefork(strs, esprefork, NULL);
-	if (esglob && !errflag) {
+	int pf_ret = 0;
+	prefork(strs, esprefork, &pf_ret);
+	if (esglob && !errflag && !(pf_ret & PREFORK_PSH_ALL_PLAIN)) {
 	    LinkList ostrs = strs;
 	    globlist(strs, 0);
 	    strs = ostrs;
@@ -3955,6 +3965,146 @@ static void execcmd_getargs(LinkList preargs, LinkList args, int expand)
         addlinknode(preargs, uremnode(args, firstnode(args)));
     }
 }
+
+#ifdef PSH_HAVE_POSIX_SPAWN
+/* Shared posix_spawn() helper for simple synchronous external commands and
+ * simple $(external_cmd args...) substitutions, avoiding fork() page-table
+ * duplication in large-RSS shells while preserving signal/FD/error semantics. */
+static const char *
+psh_resolve_spawn_path(const char *arg0, char *pathbuf, size_t pathbuf_sz)
+{
+    struct stat st;
+    const char *found;
+    size_t flen;
+
+    if (!arg0 || !*arg0)
+	return NULL;
+    if (strchr(arg0, '/')) {
+	found = arg0;
+    } else {
+	found = findcmd((char *)arg0, 1, 0);
+	if (!found || !*found)
+	    return NULL;
+    }
+    flen = strlen(found);
+    if (flen >= pathbuf_sz)
+	return NULL;
+    memcpy(pathbuf, found, flen + 1);
+    unmetafy(pathbuf, NULL);
+    if (stat(pathbuf, &st) != 0 || !S_ISREG(st.st_mode) ||
+	access(pathbuf, X_OK) != 0)
+	return NULL;
+    return pathbuf;
+}
+
+static int
+psh_posix_spawn_exec(const char *exec_path, char *const argv[],
+		     int pipe_rd, int pipe_wr, pid_t *pid_out)
+{
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    sigset_t empty_mask, def_mask;
+    int sig, fd, rc;
+    static const int std_sigs[] = {
+	SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGTSTP,
+	SIGTTIN, SIGTTOU, SIGWINCH, SIGALRM, SIGPIPE, SIGCHLD
+    };
+    size_t i;
+
+    if (posix_spawnattr_init(&attr) != 0)
+	return -1;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+	posix_spawnattr_destroy(&attr);
+	return -1;
+    }
+
+    sigemptyset(&empty_mask);
+    sigemptyset(&def_mask);
+    for (i = 0; i < sizeof(std_sigs) / sizeof(std_sigs[0]); i++) {
+	sig = std_sigs[i];
+	if (sig > 0 && sig < SIGCOUNT && !(sigtrapped[sig] & ZSIG_IGNORED))
+	    sigaddset(&def_mask, sig);
+    }
+    for (sig = 1; sig < SIGCOUNT; sig++) {
+	if (sigtrapped[sig] && !(sigtrapped[sig] & ZSIG_IGNORED))
+	    sigaddset(&def_mask, sig);
+    }
+    posix_spawnattr_setsigmask(&attr, &empty_mask);
+    posix_spawnattr_setsigdefault(&attr, &def_mask);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+    if (pipe_wr >= 0) {
+	if (pipe_wr != 1)
+	    posix_spawn_file_actions_adddup2(&fa, pipe_wr, 1);
+	if (pipe_rd >= 0)
+	    posix_spawn_file_actions_addclose(&fa, pipe_rd);
+	if (pipe_wr != 1)
+	    posix_spawn_file_actions_addclose(&fa, pipe_wr);
+    }
+    for (fd = 3; fd <= max_zsh_fd; fd++) {
+	if (fd == pipe_rd || fd == pipe_wr)
+	    continue;
+	if (fdtable[fd] >= FDT_INTERNAL)
+	    posix_spawn_file_actions_addclose(&fa, fd);
+    }
+    if (SHTTY >= 3 && SHTTY != pipe_rd && SHTTY != pipe_wr &&
+	(SHTTY > max_zsh_fd || fdtable[SHTTY] < FDT_INTERNAL))
+	posix_spawn_file_actions_addclose(&fa, SHTTY);
+
+    rc = posix_spawn(pid_out, exec_path, &fa, &attr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+static int
+psh_try_posix_spawn_simple(LinkList args, char *text, int oautocont)
+{
+    char pathbuf[PATH_MAX];
+    const char *arg0, *exec_path;
+    int argc = 0;
+    LinkNode n;
+    char *stack_argv[32];
+    char **argv;
+    pid_t pid = 0;
+    struct timeval bgtime;
+    int rc;
+
+    if (!args || empty(args))
+	return 0;
+    arg0 = (const char *)peekfirst(args);
+    exec_path = psh_resolve_spawn_path(arg0, pathbuf, sizeof(pathbuf));
+    if (!exec_path)
+	return 0;
+
+    for (n = firstnode(args); n; incnode(n))
+	argc++;
+    argv = (argc < (int)(sizeof(stack_argv) / sizeof(stack_argv[0])))
+	? stack_argv : (char **)zhalloc((size_t)(argc + 1) * sizeof(char *));
+    {
+	int i = 0;
+	for (n = firstnode(args); n; incnode(n)) {
+	    char *s = dupstring((char *)getdata(n));
+	    unmetafy(s, NULL);
+	    argv[i++] = s;
+	}
+	argv[i] = NULL;
+    }
+
+    child_block();
+    gettimeofday(&bgtime, NULL);
+    rc = psh_posix_spawn_exec(exec_path, argv, -1, -1, &pid);
+    if (rc != 0 || pid <= 0) {
+	child_unblock();
+	return 0;
+    }
+    addproc(pid, text, 0, &bgtime, -1, -1);
+    if (oautocont >= 0)
+	opts[AUTOCONTINUE] = oautocont;
+    pipecleanfilelist(jobtab[thisjob].filelist, 1);
+    return 1;
+}
+#endif
 
 /**/
 static int
@@ -4793,6 +4943,17 @@ execcmd_exec(Estate state, Execcmd_params eparams,
 	    (((is_builtin || is_shfunc) && output) ||
 	     (!is_cursh && (last1 != 1 || nsigtrapped || havefiles() ||
 			    fdtable_flocks)))) {
+#ifdef PSH_HAVE_POSIX_SPAWN
+	    if (!is_cursh && type == WC_SIMPLE &&
+		!(how & (Z_ASYNC | Z_DISOWN)) &&
+		!output && !input && (!redir || empty(redir)) && !varspc &&
+		!isset(MONITOR) && !isset(RESTRICTED) && !isset(XTRACE) &&
+		!(cflags & (BINF_DASH | BINF_CLEARENV | BINF_EXEC)) &&
+		!eparams->htok && !fdtable_flocks && !STTYval &&
+		!zgetenv("ARGV0") &&
+		psh_try_posix_spawn_simple(args, text, oautocont))
+		return;
+#endif
 	    switch (execcmd_fork(state, how, type, varspc, &filelist,
 				 text, oautocont, close_if_forked)) {
 	    case -1:
@@ -6164,6 +6325,120 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
 #endif
 }
 
+#ifdef PSH_HAVE_POSIX_SPAWN
+static LinkList
+psh_try_posix_spawn_getoutput(Eprog prog, int qt)
+{
+    Wordcode pc = prog->prog;
+    int ltype, argc, i;
+    Wordcode argpc;
+    char shortcmd[4];
+    const char *cmdname, *exec_path;
+    char pathbuf[PATH_MAX];
+    char *stack_argv[32];
+    char **argv;
+    int pipes[2];
+    pid_t pid = 0;
+    int rc;
+
+    if (prog == &dummy_eprog ||
+	isset(XTRACE) || isset(RESTRICTED) || isset(GLOBSUBST) ||
+	isset(MAGICEQUALSUBST) || isset(SHWORDSPLIT) ||
+	sigtrapped[SIGDEBUG] || sigtrapped[SIGZERR] ||
+	paramtab != realparamtab || STTYval || zgetenv("ARGV0"))
+	return NULL;
+
+    if (wc_code(pc[0]) != WC_LIST)
+	return NULL;
+    ltype = WC_LIST_TYPE(pc[0]);
+    if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN)))
+	return NULL;
+    if (ltype & Z_SIMPLE) {
+	if (wc_code(pc[1]) != WC_SIMPLE)
+	    return NULL;
+	argc = WC_SIMPLE_ARGC(pc[1]);
+	argpc = pc + 2;
+    } else {
+	if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
+	    WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
+	    return NULL;
+	if (wc_code(pc[2]) != WC_PIPE || WC_PIPE_TYPE(pc[2]) != WC_PIPE_END)
+	    return NULL;
+	if (wc_code(pc[3]) != WC_SIMPLE)
+	    return NULL;
+	argc = WC_SIMPLE_ARGC(pc[3]);
+	argpc = pc + 4;
+    }
+    if (argc < 1 || argc >= 31 || (argpc[0] & 1))
+	return NULL;
+
+    cmdname = psh_decode_wc_str(prog->strs, argpc[0], shortcmd);
+    if (!cmdname || !*cmdname)
+	return NULL;
+    if (shfunctab->getnode(shfunctab, cmdname) ||
+	builtintab->getnode(builtintab, cmdname))
+	return NULL;
+
+    exec_path = psh_resolve_spawn_path(cmdname, pathbuf, sizeof(pathbuf));
+    if (!exec_path)
+	return NULL;
+
+    argv = stack_argv;
+    {
+	char *s0 = dupstring(cmdname);
+	unmetafy(s0, NULL);
+	argv[0] = s0;
+    }
+    for (i = 1; i < argc; i++) {
+	wordcode wc = argpc[i];
+	char sbuf[4], nbuf[32];
+	const char *val;
+	size_t vlen;
+	if (!(wc & 1)) {
+	    val = psh_decode_wc_str(prog->strs, wc, sbuf);
+	    vlen = strlen(val);
+	} else {
+	    const char *raw = psh_decode_wc_str(prog->strs, wc, sbuf);
+	    int r_quoted = 0;
+	    if (!psh_peek_word_value(raw, &r_quoted, &val, &vlen, nbuf))
+		return NULL;
+	    if (!r_quoted && vlen == 0)
+		return NULL;
+	}
+	{
+	    char *copy = (char *)zhalloc(vlen + 1);
+	    if (vlen)
+		memcpy(copy, val, vlen);
+	    copy[vlen] = '\0';
+	    unmetafy(copy, NULL);
+	    argv[i] = copy;
+	}
+    }
+    argv[argc] = NULL;
+
+    if (mpipe(pipes) < 0)
+	return NULL;
+    child_block();
+    cmdoutval = 0;
+    rc = psh_posix_spawn_exec(exec_path, argv, pipes[0], pipes[1], &pid);
+    if (rc != 0 || pid <= 0) {
+	zclose(pipes[0]);
+	zclose(pipes[1]);
+	child_unblock();
+	return NULL;
+    }
+    cmdoutpid = pid;
+    zclose(pipes[1]);
+    {
+	LinkList retval = readoutput(pipes[0], qt, NULL);
+	fdtable[pipes[0]] = FDT_UNUSED;
+	waitforpid(pid, 0);
+	lastval = cmdoutval;
+	return retval;
+    }
+}
+#endif
+
 /* $(...) */
 
 /**/
@@ -6217,6 +6492,11 @@ getoutput(char *cmd, int qt)
 	LinkList fast = psh_try_nofork_getoutput(prog, qt);
 	if (fast)
 	    return fast;
+#ifdef PSH_HAVE_POSIX_SPAWN
+	fast = psh_try_posix_spawn_getoutput(prog, qt);
+	if (fast)
+	    return fast;
+#endif
     }
     if (mpipe(pipes) < 0) {
 	errflag |= ERRFLAG_ERROR;

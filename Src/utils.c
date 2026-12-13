@@ -1119,7 +1119,7 @@ get_username(void)
     uid_t current_uid;
 
     current_uid = getuid();
-    if (current_uid != cached_uid) {
+    if (!cached_username || current_uid != cached_uid) {
 	cached_uid = current_uid;
 	zsfree(cached_username);
 	if ((pswd = getpwuid(current_uid)))

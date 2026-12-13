@@ -2075,8 +2075,23 @@ hasbraces(char *str)
 	if (p[7] <= 0) { str += 7; break; }
 	str += 8;
     }
-    if (!*str)
-	return 0;
+    /* Continue skipping non-brace UTF-8 / Meta bytes quickly so long multibyte
+     * strings without brace tokens never enter the brace state machine. */
+    for (;;) {
+	unsigned char c = (unsigned char)*str;
+	if (!c)
+	    return 0;
+	if (c == (unsigned char)Meta) {
+	    if (!str[1])
+		return 0;
+	    str += 2;
+	    continue;
+	}
+	if (c == (unsigned char)Inbrace || c == (unsigned char)Outbrace ||
+	    c == (unsigned char)Comma)
+	    break;
+	str++;
+    }
 
     /* Otherwise we need to look for... */
     lbr = mbr = comma = NULL;

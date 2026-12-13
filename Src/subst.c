@@ -102,17 +102,21 @@ prefork(LinkList list, int flags, int *ret_flags)
     LinkNode node, insnode, stop = 0;
     int keep = 0, asssub = (flags & PREFORK_TYPESET) && isset(KSHTYPESET);
     int ret_flags_local = 0;
+    int all_plain = !isset(SHFILEEXPANSION);
     if (!ret_flags)
 	ret_flags = &ret_flags_local; /* will be discarded */
 
     queue_signals();
     node = firstnode(list);
+    if (!node)
+	all_plain = 0;
     while (node) {
 	if ((flags & (PREFORK_SINGLE|PREFORK_ASSIGN)) == PREFORK_ASSIGN &&
 	    (insnode = keyvalpairelement(list, node))) {
 	    node = insnode;
 	    incnode(node);
 	    *ret_flags |= PREFORK_KEY_VALUE;
+	    all_plain = 0;
 	    continue;
 	}
 	if (errflag) {
@@ -139,14 +143,24 @@ prefork(LinkList list, int flags, int *ret_flags)
 	}
 	else
 	{
+	    LinkNode orig_node = node;
+	    *ret_flags &= ~PREFORK_PSH_NODE_PLAIN;
 	    if (!(node = stringsubst(list, node,
 				     flags & ~(PREFORK_TYPESET|PREFORK_ASSIGN),
 				     ret_flags, asssub))) {
 		unqueue_signals();
 		return;
 	    }
+	    if (node != orig_node || !(*ret_flags & PREFORK_PSH_NODE_PLAIN))
+		all_plain = 0;
 	}
 	incnode(node);
+    }
+    *ret_flags &= ~PREFORK_PSH_NODE_PLAIN;
+    if (all_plain) {
+	*ret_flags |= PREFORK_PSH_ALL_PLAIN;
+	unqueue_signals();
+	return;
     }
     if (isset(SHFILEEXPANSION)) {
 	/*
@@ -840,6 +854,112 @@ try_simple_arr_revsearch(LinkList l, LinkNode n, char **str, int qt,
     return 1;
 }
 
+/* Parse a simple associative-array subscript key starting after '[' or Inbrack.
+ * Accepts plain ASCII/UTF-8 non-token literal keys (not starting with '(', not
+ * '*' or '@', no nested '[', ']', quotes, backslashes, or tokens) or a single
+ * simple $kvar / "$kvar" scalar/integer parameter reference. */
+static int
+subst_parse_hash_key(char *sub, char close_br, char keybuf[256],
+		     const char **key_out, char **after_br_out)
+{
+    char *p = sub;
+    size_t n = 0;
+
+    if (*p == close_br || *p == '(' || *p == Inpar)
+	return 0;
+
+    while (*p && *p != close_br) {
+	unsigned char c = (unsigned char)*p;
+	if (c == (unsigned char)String || c == (unsigned char)Qstring ||
+	    (c == (unsigned char)Dnull && p[1] == Qstring)) {
+	    int dq = (c == (unsigned char)Dnull);
+	    char *kp = p + (dq ? 2 : 1);
+	    int braced = 0;
+	    const char *idbeg;
+	    unsigned hv = 0;
+	    size_t idlen;
+	    Param kpm;
+
+	    if (*kp == Inbrace) {
+		braced = 1;
+		kp++;
+	    }
+	    if (!((unsigned char)*kp <= 0x7f &&
+		  (typtab[(unsigned char)*kp] & IIDENT) && !idigit(*kp)))
+		return 0;
+	    idbeg = kp;
+	    do {
+		hv += (hv << 5) + (unsigned char)*kp;
+		kp++;
+	    } while ((unsigned char)*kp <= 0x7f &&
+		     (typtab[(unsigned char)*kp] & IIDENT));
+	    idlen = (size_t)(kp - idbeg);
+	    if (braced) {
+		if (*kp != Outbrace)
+		    return 0;
+		kp++;
+	    }
+	    if (dq) {
+		if (*kp != Dnull)
+		    return 0;
+		kp++;
+	    }
+	    kpm = subst_lookup_param(idbeg, idlen, hv);
+	    if (!kpm || (kpm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+					    PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					    PM_LOWER|PM_UPPER)))
+		return 0;
+	    if (PM_TYPE(kpm->node.flags) == PM_SCALAR &&
+		kpm->gsu.s == &stdscalar_gsu) {
+		const char *ks = kpm->u.str ? kpm->u.str : "";
+		size_t kl = strlen(ks);
+		if (n == 0 && *kp == close_br) {
+		    if (!*ks || ((ks[0] == '*' || ks[0] == '@') && ks[1] == '\0'))
+			return 0;
+		    *key_out = ks;
+		    *after_br_out = kp + 1;
+		    return 1;
+		}
+		if (n + kl >= 255)
+		    return 0;
+		if (kl) {
+		    memcpy(keybuf + n, ks, kl);
+		    n += kl;
+		}
+	    } else if (PM_TYPE(kpm->node.flags) == PM_INTEGER &&
+		       kpm->gsu.i == &stdinteger_gsu &&
+		       (kpm->base == 0 || kpm->base == 10 || kpm->base == -10)) {
+		char nbuf[32];
+		size_t kl;
+		const char *ns = subst_format_zlong(kpm->u.val,
+						    nbuf + sizeof(nbuf) - 1, &kl);
+		if (n + kl >= 255)
+		    return 0;
+		memcpy(keybuf + n, ns, kl);
+		n += kl;
+	    } else {
+		return 0;
+	    }
+	    p = kp;
+	    continue;
+	}
+	if (c == '[' || c == ']' || c == Inbrack || c == Outbrack ||
+	    c == '\\' || c == '\'' || c == '"' || c == Snull || c == Dnull ||
+	    c == '$' || c == '`' || c == Meta || itok((char)c) || n >= 255)
+	    return 0;
+	keybuf[n++] = (char)c;
+	p++;
+    }
+    if (*p != close_br || n == 0)
+	return 0;
+    if (n == 1 && (keybuf[0] == '*' || keybuf[0] == '@'))
+	return 0;
+    keybuf[n] = '\0';
+    *key_out = keybuf;
+    *after_br_out = p + 1;
+    return 1;
+}
+
 static int
 try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 {
@@ -892,6 +1012,58 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	if (!psh_fast_param_len(pm, &cnt))
 	    return 0;
 	val = subst_format_zlong(cnt, numbuf + sizeof(numbuf) - 1, &vlen);
+    } else if (inbrace && *s == '+') {
+	const char *idbeg;
+	unsigned hv = 0;
+	Param pm;
+
+	s++;
+	if (!((unsigned char)*s <= 0x7f &&
+	      (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
+	    return 0;
+	if (!PSH_PARAMTAB_STD())
+	    return 0;
+	idbeg = s;
+	do {
+	    hv += (hv << 5) + (unsigned char)*s;
+	    s++;
+	} while ((unsigned char)*s <= 0x7f &&
+		 (typtab[(unsigned char)*s] & IIDENT));
+	if (*s == Outbrace) {
+	    fstr = s + 1;
+	    pm = subst_lookup_param(idbeg, (size_t)(s - idbeg), hv);
+	    if (pm && (pm->node.flags & (PM_AUTOLOAD|PM_SPECIAL)))
+		return 0;
+	    val = (pm && !(pm->node.flags & PM_UNSET)) ? "1" : "0";
+	    vlen = 1;
+	} else if (*s == '[' || *s == Inbrack) {
+	    char close_br = (*s == Inbrack) ? Outbrack : ']';
+	    char keybuf[256];
+	    const char *key = NULL;
+	    char *after_br = NULL;
+	    pm = subst_lookup_param(idbeg, (size_t)(s - idbeg), hv);
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)) ||
+		PM_TYPE(pm->node.flags) != PM_HASHED ||
+		pm->gsu.h != &stdhash_gsu)
+		return 0;
+	    if (!subst_parse_hash_key(s + 1, close_br, keybuf, &key, &after_br) ||
+		*after_br != Outbrace)
+		return 0;
+	    fstr = after_br + 1;
+	    if (pm->u.hash && pm->u.hash->getnode == realparamtab->getnode &&
+		pm->u.hash->hash == hasher && pm->u.hash->cmpnodes == strcmp) {
+		Param epm = (Param)gethashnode2(pm->u.hash, key);
+		val = (epm && !(epm->node.flags & PM_UNSET)) ? "1" : "0";
+		vlen = 1;
+	    } else if (!pm->u.hash) {
+		val = "0";
+		vlen = 1;
+	    } else {
+		return 0;
+	    }
+	} else {
+	    return 0;
+	}
     } else if ((unsigned char)(*s - '1') <= 8U) {
 	int ppar = *s - '0';
 	int i, has_def = 0, is_plus = 0, colon = 0;
@@ -968,49 +1140,130 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 		 (typtab[(unsigned char)*s] & IIDENT));
 	idlen = (size_t)(s - idbeg);
 
-	if ((*s == '[' || *s == Inbrack) && !isset(KSHARRAYS)) {
+	if (*s == '[' || *s == Inbrack) {
 	    char close_br = (*s == Inbrack) ? Outbrack : ']';
 	    char *sub = s + 1;
 	    zlong idx1 = 0, idx2 = 0;
 	    int is_slice = 0;
 
-	    if (inbrace && (*sub == '(' || *sub == Inpar))
+	    if (!isset(KSHARRAYS) && inbrace && (*sub == '(' || *sub == Inpar))
 		return try_simple_arr_revsearch(l, n, str, qt, idbeg, idlen,
 						hv, close_br, sub);
-	    if (!subst_parse_sub_expr(&sub, &idx1) || idx1 == 0)
-		return 0;
-	    if (*sub == ',') {
-		sub++;
-		if (!subst_parse_sub_expr(&sub, &idx2) || idx2 == 0)
-		    return 0;
-		is_slice = 1;
-	    }
-	    if (*sub != close_br)
-		return 0;
-	    s = sub + 1;
-	    if (inbrace) {
-		if (*s != Outbrace)
-		    return 0;
-		fstr = s + 1;
-	    } else {
-		unsigned char next = (unsigned char)*s;
-		if (!(next == 0 ||
-		      (next <= 0x7f && next != '[' && next != ':') ||
-		      (next != (unsigned char)Inbrack && itok((char)next))))
-		    return 0;
-		fstr = s;
-	    }
 	    pm = subst_lookup_param(idbeg, idlen, hv);
 	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
 					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
 					  PM_LOWER|PM_UPPER)))
 		return 0;
-	    if (is_slice) {
-		if (!psh_fast_param_slice(pm, idx1, idx2, &val, &vlen))
+	    if (PM_TYPE(pm->node.flags) == PM_HASHED) {
+		char keybuf[256];
+		const char *key = NULL;
+		char *after_br = NULL;
+		int has_def = 0, is_plus = 0, colon = 0;
+		const char *def = NULL;
+		size_t deflen = 0;
+		Param epm = NULL;
+
+		if (pm->gsu.h != &stdhash_gsu || (pm->node.flags & PM_SPECIAL))
 		    return 0;
+		if (pm->u.hash &&
+		    (pm->u.hash->getnode != realparamtab->getnode ||
+		     pm->u.hash->hash != hasher ||
+		     pm->u.hash->cmpnodes != strcmp))
+		    return 0;
+		if (!subst_parse_hash_key(sub, close_br, keybuf, &key, &after_br))
+		    return 0;
+		s = after_br;
+		if (inbrace) {
+		    if (*s == Outbrace) {
+			fstr = s + 1;
+		    } else if (subst_parse_simple_default(s, &is_plus, &colon,
+							  &def, &deflen, &fstr)) {
+			has_def = 1;
+		    } else {
+			return 0;
+		    }
+		} else {
+		    unsigned char next = (unsigned char)*s;
+		    if (!(next == 0 ||
+			  (next <= 0x7f && next != '[' && next != ':') ||
+			  (next != (unsigned char)Inbrack && itok((char)next))))
+			return 0;
+		    fstr = s;
+		}
+		if (pm->u.hash)
+		    epm = (Param)gethashnode2(pm->u.hash, key);
+		if (!epm || (epm->node.flags & PM_UNSET)) {
+		    if (has_def) {
+			if (is_plus) {
+			    val = "";
+			    vlen = 0;
+			} else {
+			    val = def;
+			    vlen = deflen;
+			}
+		    } else {
+			if (unset(UNSET))
+			    return 0;
+			val = "";
+			vlen = 0;
+		    }
+		} else {
+		    if (PM_TYPE(epm->node.flags) != PM_SCALAR ||
+			epm->gsu.s != &stdscalar_gsu ||
+			(epm->node.flags & (PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					    PM_LOWER|PM_UPPER)))
+			return 0;
+		    val = epm->u.str ? epm->u.str : "";
+		    vlen = strlen(val);
+		    if (has_def) {
+			int is_empty = (colon && vlen == 0);
+			if (is_plus) {
+			    if (!is_empty) {
+				val = def;
+				vlen = deflen;
+			    } else {
+				val = "";
+				vlen = 0;
+			    }
+			} else if (is_empty) {
+			    val = def;
+			    vlen = deflen;
+			}
+		    }
+		}
 	    } else {
-		if (!psh_fast_param_elem(pm, idx1, &val, &vlen))
+		if (isset(KSHARRAYS))
 		    return 0;
+		if (!subst_parse_sub_expr(&sub, &idx1) || idx1 == 0)
+		    return 0;
+		if (*sub == ',') {
+		    sub++;
+		    if (!subst_parse_sub_expr(&sub, &idx2) || idx2 == 0)
+			return 0;
+		    is_slice = 1;
+		}
+		if (*sub != close_br)
+		    return 0;
+		s = sub + 1;
+		if (inbrace) {
+		    if (*s != Outbrace)
+			return 0;
+		    fstr = s + 1;
+		} else {
+		    unsigned char next = (unsigned char)*s;
+		    if (!(next == 0 ||
+			  (next <= 0x7f && next != '[' && next != ':') ||
+			  (next != (unsigned char)Inbrack && itok((char)next))))
+			return 0;
+		    fstr = s;
+		}
+		if (is_slice) {
+		    if (!psh_fast_param_slice(pm, idx1, idx2, &val, &vlen))
+			return 0;
+		} else {
+		    if (!psh_fast_param_elem(pm, idx1, &val, &vlen))
+			return 0;
+		}
 	    }
 	} else {
 	    int has_def = 0, is_plus = 0, colon = 0;
@@ -1108,7 +1361,22 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	y[vlen] = '\0';
 	setdata(n, (void *)y);
 	*str = y + vlen;
-	return 1;
+	return vlen > 0 ? 2 : 1;
+    }
+
+    if (pl == 1 && sl == 1 && ostr[0] == Dnull && fstr[0] == Dnull) {
+	if (!vlen) {
+	    y = dupstring(nulstring);
+	    setdata(n, (void *)y);
+	    *str = y + 1;
+	    return 1;
+	}
+	y = (char *)zhalloc(vlen + 1);
+	memcpy(y, val, vlen);
+	y[vlen] = '\0';
+	setdata(n, (void *)y);
+	*str = y + vlen;
+	return 2;
     }
 
     y = (char *)zhalloc(pl + vlen + sl + 1);
@@ -1438,6 +1706,7 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
     if (!errflag && !asssub) {
 	char *p = str3, *first_subst = NULL;
 	int nsubst = 0;
+	int any_tok = 0;
 	for (;;) {
 	    while ((signed char)p[0] > 0 && (signed char)p[1] > 0 &&
 		   (signed char)p[2] > 0 && (signed char)p[3] > 0)
@@ -1446,17 +1715,27 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
 		p++;
 	    c = *p;
 	    if (!c) {
-		if (!first_subst)
+		if (!first_subst) {
+		    if (!any_tok && *str3 && ret_flags)
+			*ret_flags |= PREFORK_PSH_NODE_PLAIN;
 		    return node;
+		}
 		if (str3[0] == Dnull && *first_subst == Qstring &&
 		    (nsubst >= 2 || first_subst[1] == Inparmath) &&
 		    isset(EXECOPT) && PSH_PARAMTAB_STD() &&
 		    !isset(KSHARRAYS) && !isset(OCTALZEROES) &&
 		    !isset(GLOBSUBST) &&
-		    psh_try_fast_dquote_interp(node, str3))
+		    psh_try_fast_dquote_interp(node, str3)) {
+		    if (*(char *)getdata(node) && ret_flags)
+			*ret_flags |= PREFORK_PSH_NODE_PLAIN;
 		    return node;
+		}
 		str = first_subst;
 		goto subst_loop;
+	    }
+	    if (c == Meta) {
+		p += p[1] ? 2 : 1;
+		continue;
 	    }
 	    if (c == Inpar && p > str3 &&
 		(p[-1] == Inang || p[-1] == OutangProc ||
@@ -1469,6 +1748,8 @@ stringsubst(LinkList list, LinkNode node, int pf_flags, int *ret_flags,
 		if (!first_subst)
 		    first_subst = p;
 		nsubst++;
+	    } else if (itok(c)) {
+		any_tok = 1;
 	    }
 	    p++;
 	}
@@ -1560,12 +1841,17 @@ subst_loop:
 		     !(pf_flags & PREFORK_NOSHWORDSPLIT)) ||
 		    (pf_flags & PREFORK_SPLIT))
 		    pf_flags |= PREFORK_SHWORDSPLIT;
-		if (try_simple_paramsubst(
+		{
+		    int tsp_rc = try_simple_paramsubst(
 			list, node, &str, qt,
 			pf_flags & (PREFORK_SINGLE|PREFORK_SHWORDSPLIT|
-				    PREFORK_SUBEXP))) {
-		    str3 = (char *)getdata(node);
-		    continue;
+				    PREFORK_SUBEXP));
+		    if (tsp_rc) {
+			str3 = (char *)getdata(node);
+			if (tsp_rc == 2 && !*str && ret_flags)
+			    *ret_flags |= PREFORK_PSH_NODE_PLAIN;
+			continue;
+		    }
 		}
 		node = paramsubst(
 		    list, node, &str, qt,
@@ -1748,6 +2034,8 @@ globlist(LinkList list, int flags)
     LinkNode node, next;
 
     badcshglob = 0;
+    if (flags & PREFORK_PSH_ALL_PLAIN)
+	return;
     for (node = firstnode(list); !errflag && node; node = next) {
 	next = nextnode(node);
 	if ((flags & PREFORK_KEY_VALUE) &&

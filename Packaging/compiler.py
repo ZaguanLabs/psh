@@ -29,7 +29,7 @@ def hardening_flags():
 
 def compiler_flags(optimization, profiles="@PROFILE_DIR@", generate=False):
     h_cflags, h_ldflags, _ = hardening_flags()
-    base = "-O2 -g -ffunction-sections -fdata-sections"
+    base = "-O2 -g -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables"
     if h_cflags:
         base += " " + h_cflags
     if "lto" in optimization:

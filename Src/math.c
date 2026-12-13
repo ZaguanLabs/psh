@@ -509,7 +509,10 @@ enum {
     MBC_JZ_POP,
     MBC_JMP,
     MBC_LOAD_ARR,
-    MBC_CALL_FUNC
+    MBC_CALL_FUNC,
+    LVM_SET_STATUS,
+    LVM_SET_LIT_STATUS,
+    LVM_JNZ_POP
 };
 
 union mbc_const {
@@ -4889,4 +4892,1196 @@ mathparse(int pc)
 	if (errflag)
 	    return;
     }
+}
+
+/* =========================================================================
+ * Phase E: Hot-Loop Super-Bytecode Compiler & Register-Unboxed VM
+ *
+ * Compiles permanent `for ((...))` and `while/until ((...))` loops whose
+ * bodies consist of pure integer arithmetic, `if`/`elif`/`else`, `&&`/`||`,
+ * nested `for`/`while`, `break`/`continue`, and `:`/`true`/`false` into a
+ * single flat bytecode program operating on unboxed `zlong regs[16]`.
+ * Any unsupported construct caches LVM_UNSUP and falls back to Zsh's
+ * standard loop interpreter with zero semantic drift.
+ * ========================================================================= */
+
+#define PSH_LVM_SLOTS      32
+#define PSH_LVM_MAX_OPS    250
+#define PSH_LVM_MAX_VARS   16
+#define PSH_LVM_MAX_CONSTS 30
+#define PSH_LVM_MAX_VARBUF 240
+#define PSH_LVM_MAX_DEPTH  8
+#define PSH_LVM_MAX_PATCH  32
+
+struct psh_lvm_entry {
+    Wordcode site;
+    unsigned long eprog_gen;
+    unsigned long cmdtab_gen;
+    struct mbc_hdr h;
+    char var_buf[PSH_LVM_MAX_VARBUF];
+    unsigned char var_off[PSH_LVM_MAX_VARS];
+    unsigned var_hash[PSH_LVM_MAX_VARS];
+    union mbc_const consts[PSH_LVM_MAX_CONSTS];
+    unsigned short ops[PSH_LVM_MAX_OPS + 1];
+};
+
+static struct psh_lvm_entry *psh_lvm_cache;
+
+struct psh_lvm_loop_frame {
+    int break_patches[PSH_LVM_MAX_PATCH];
+    int n_breaks;
+    int cont_patches[PSH_LVM_MAX_PATCH];
+    int n_conts;
+};
+
+struct psh_lvm_builder {
+    struct mbc_view vw;
+    const int *ptab;
+    unsigned char var_used;
+    int depth;
+    struct psh_lvm_loop_frame frames[PSH_LVM_MAX_DEPTH];
+    int failed;
+};
+
+static inline const char *
+psh_lvm_decode_str(const char *strs, wordcode wc, char sbuf[4])
+{
+    if (wc == 6 || wc == 7)
+	return "";
+    if (wc & 2) {
+	sbuf[0] = (char)((wc >> 3) & 0xff);
+	sbuf[1] = (char)((wc >> 11) & 0xff);
+	sbuf[2] = (char)((wc >> 19) & 0xff);
+	sbuf[3] = '\0';
+	return sbuf;
+    }
+    return strs + (wc >> 2);
+}
+
+static int
+psh_lvm_emit(struct psh_lvm_builder *b, unsigned op_code, unsigned arg)
+{
+    if (b->failed || b->vw.h->nops >= b->vw.max_ops) {
+	b->failed = 1;
+	return -1;
+    }
+    b->vw.ops[b->vw.h->nops] = MBC_OP(op_code, arg);
+    return (int)(b->vw.h->nops++);
+}
+
+static void
+psh_lvm_patch(struct psh_lvm_builder *b, int idx, int target)
+{
+    if (idx < 0 || target < 0 || target >= PSH_LVM_MAX_OPS) {
+	b->failed = 1;
+	return;
+    }
+    b->vw.ops[idx] = (unsigned short)((b->vw.ops[idx] & 0xff00U) |
+				      ((unsigned)target & 0xffU));
+}
+
+static int
+psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
+{
+    struct mbc_compile_ctx ctx;
+    const char *q;
+
+    if (b->failed || !expr)
+	return 0;
+    if (!mbc_table_ready)
+	mbc_init_table();
+    for (q = expr; *q; q++) {
+	if (mbc_bad_char[(unsigned char)*q]) {
+	    b->failed = 1;
+	    return 0;
+	}
+    }
+    ctx.vw = &b->vw;
+    ctx.ptab = b->ptab;
+    ctx.p = expr;
+    ctx.tok = MBC_TOK_BAD;
+    ctx.unary = 1;
+    ctx.tok_var = -1;
+    ctx.tok_is_float = 0;
+    ctx.tok_val = 0;
+    ctx.tok_fval = 0.0;
+    ctx.var_used = b->var_used;
+    ctx.write_count = 0;
+    ctx.scalar_mask = 0;
+    ctx.last_write_op = -1;
+    ctx.failed = 0;
+
+    mbc_next(&ctx);
+    if (ctx.failed || ctx.tok == EOI) {
+	b->failed = 1;
+	return 0;
+    }
+    if (!mbc_parse_expr(&ctx, ctx.ptab[COMMA] + 1, 0) ||
+	ctx.failed || ctx.tok != EOI) {
+	b->failed = 1;
+	return 0;
+    }
+    if ((b->vw.h->flags & MBC_F_MIXED) || b->vw.h->arr_mask || b->vw.h->func_mask) {
+	b->failed = 1;
+	return 0;
+    }
+    {
+	unsigned k;
+	for (k = 0; k < b->vw.h->nops; k++) {
+	    unsigned op = b->vw.ops[k] >> 8;
+	    if (op == MBC_POWER || op == MBC_PUSH_FCONST ||
+		op == MBC_LOAD_ARR || op == MBC_CALL_FUNC) {
+		b->failed = 1;
+		return 0;
+	    }
+	    if (op == MBC_DIV || op == MBC_MOD ||
+		op == MBC_C_DIV || op == MBC_C_MOD) {
+		/* Allow only provably non-zero constant divisors so division
+		 * by zero cannot occur mid-loop with different error recovery. */
+		if (k == 0 || (b->vw.ops[k - 1] >> 8) != MBC_PUSH_CONST ||
+		    b->vw.consts[b->vw.ops[k - 1] & 0xffU].l == 0) {
+		    b->failed = 1;
+		    return 0;
+		}
+	    }
+	}
+    }
+    b->var_used = ctx.var_used;
+    return 1;
+}
+
+static int psh_lvm_compile_list(struct psh_lvm_builder *b, Eprog prog,
+				Wordcode pc, Wordcode end);
+
+/* Compile a single command starting at cmd_pc (pointing AT the command wordcode).
+ * If want_cond != 0, leaves boolean result (0 or nonzero) on the VM stack;
+ * otherwise updates last_status and leaves stack balanced. */
+static int
+psh_lvm_compile_cmd(struct psh_lvm_builder *b, Eprog prog, Wordcode cmd_pc,
+		    int want_cond)
+{
+    wordcode code = *cmd_pc++;
+    int wc = wc_code(code);
+
+    if (b->failed)
+	return 0;
+
+    if (wc == WC_ARITH) {
+	wordcode awc = *cmd_pc;
+	char sbuf[4];
+	const char *expr;
+	if (awc & 1) {
+	    b->failed = 1;
+	    return 0;
+	}
+	expr = psh_lvm_decode_str(prog->strs, awc, sbuf);
+	if (!psh_lvm_compile_expr(b, expr))
+	    return 0;
+	if (!want_cond)
+	    psh_lvm_emit(b, LVM_SET_STATUS, 0);
+	return !b->failed;
+    }
+
+    if (wc == WC_SIMPLE) {
+	int argc = WC_SIMPLE_ARGC(code);
+	wordcode cwc;
+	char sbuf[4];
+	const char *cmd;
+	if (argc != 1 && argc != 2) {
+	    b->failed = 1;
+	    return 0;
+	}
+	cwc = *cmd_pc;
+	if (cwc & 1) {
+	    b->failed = 1;
+	    return 0;
+	}
+	cmd = psh_lvm_decode_str(prog->strs, cwc, sbuf);
+	if (strcmp(cmd, "break") == 0 || strcmp(cmd, "continue") == 0) {
+	    Builtin bn;
+	    int is_break = (cmd[0] == 'b');
+	    int lvl = 1, j;
+	    struct psh_lvm_loop_frame *f;
+	    if (want_cond || b->depth <= 0 ||
+		shfunctab->getnode(shfunctab, cmd) ||
+		!(bn = (Builtin)builtintab->getnode(builtintab, cmd)) ||
+		(bn->node.flags & DISABLED)) {
+		b->failed = 1;
+		return 0;
+	    }
+	    if (argc == 2) {
+		wordcode awc2 = cmd_pc[1];
+		char abuf[4];
+		const char *as;
+		if (awc2 & 1) {
+		    b->failed = 1;
+		    return 0;
+		}
+		as = psh_lvm_decode_str(prog->strs, awc2, abuf);
+		if (!as[0] || as[0] < '1' || as[0] > '9' || as[1] != '\0') {
+		    b->failed = 1;
+		    return 0;
+		}
+		lvl = as[0] - '0';
+		if (lvl > b->depth) {
+		    b->failed = 1;
+		    return 0;
+		}
+	    }
+	    if (is_break)
+		psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+	    j = psh_lvm_emit(b, MBC_JMP, 0);
+	    f = &b->frames[b->depth - lvl];
+	    if (is_break) {
+		if (f->n_breaks >= PSH_LVM_MAX_PATCH) {
+		    b->failed = 1;
+		    return 0;
+		}
+		f->break_patches[f->n_breaks++] = j;
+	    } else {
+		if (f->n_conts >= PSH_LVM_MAX_PATCH) {
+		    b->failed = 1;
+		    return 0;
+		}
+		f->cont_patches[f->n_conts++] = j;
+	    }
+	    return !b->failed;
+	}
+	if (argc != 1) {
+	    b->failed = 1;
+	    return 0;
+	}
+	if ((cmd[0] == ':' && cmd[1] == '\0') || strcmp(cmd, "true") == 0) {
+	    Builtin bn;
+	    if (shfunctab->getnode(shfunctab, cmd) ||
+		!(bn = (Builtin)builtintab->getnode(builtintab, cmd)) ||
+		(bn->node.flags & DISABLED)) {
+		b->failed = 1;
+		return 0;
+	    }
+	    if (want_cond) {
+		struct mbc_compile_ctx tmp;
+		int ci;
+		tmp.vw = &b->vw;
+		tmp.failed = 0;
+		ci = mbc_add_const(&tmp, 1);
+		if (tmp.failed) { b->failed = 1; return 0; }
+		psh_lvm_emit(b, MBC_PUSH_CONST, (unsigned)ci);
+	    } else {
+		psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+	    }
+	    return !b->failed;
+	}
+	if (strcmp(cmd, "false") == 0) {
+	    Builtin bn;
+	    if (shfunctab->getnode(shfunctab, cmd) ||
+		!(bn = (Builtin)builtintab->getnode(builtintab, cmd)) ||
+		(bn->node.flags & DISABLED)) {
+		b->failed = 1;
+		return 0;
+	    }
+	    if (want_cond) {
+		struct mbc_compile_ctx tmp;
+		int ci;
+		tmp.vw = &b->vw;
+		tmp.failed = 0;
+		ci = mbc_add_const(&tmp, 0);
+		if (tmp.failed) { b->failed = 1; return 0; }
+		psh_lvm_emit(b, MBC_PUSH_CONST, (unsigned)ci);
+	    } else {
+		psh_lvm_emit(b, LVM_SET_LIT_STATUS, 1);
+	    }
+	    return !b->failed;
+	}
+	b->failed = 1;
+	return 0;
+    }
+
+    if (wc == WC_IF && !want_cond) {
+	Wordcode if_end = cmd_pc + WC_IF_SKIP(code);
+	Wordcode p = cmd_pc;
+	int end_jumps[16];
+	int n_end_jumps = 0;
+	int has_else = 0;
+
+	while (p < if_end) {
+	    wordcode ic = *p++;
+	    int itype;
+	    Wordcode next_branch;
+	    if (wc_code(ic) != WC_IF) {
+		b->failed = 1;
+		return 0;
+	    }
+	    itype = WC_IF_TYPE(ic);
+	    next_branch = p + WC_IF_SKIP(ic);
+	    if (itype == WC_IF_ELSE) {
+		has_else = 1;
+		if (!psh_lvm_compile_list(b, prog, p, next_branch))
+		    return 0;
+		p = next_branch;
+		break;
+	    }
+	    /* Condition list must be a single WC_ARITH statement. */
+	    {
+		Wordcode cp = p;
+		wordcode lc = *cp++;
+		int ltype;
+		Wordcode cond_end;
+		int jz_idx;
+
+		if (wc_code(lc) != WC_LIST) {
+		    b->failed = 1;
+		    return 0;
+		}
+		ltype = WC_LIST_TYPE(lc);
+		if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN))) {
+		    b->failed = 1;
+		    return 0;
+		}
+		if (ltype & Z_SIMPLE) {
+		    cond_end = cp + WC_LIST_SKIP(lc);
+		    cp++; /* skip lineno */
+		    if (!psh_lvm_compile_cmd(b, prog, cp, 1))
+			return 0;
+		} else {
+		    wordcode sc = *cp++;
+		    if (wc_code(sc) != WC_SUBLIST ||
+			WC_SUBLIST_TYPE(sc) != WC_SUBLIST_END ||
+			(WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_NOT)) {
+			b->failed = 1;
+			return 0;
+		    }
+		    cond_end = cp + WC_SUBLIST_SKIP(sc);
+		    if (WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_SIMPLE) {
+			cp++; /* skip lineno */
+			if (!psh_lvm_compile_cmd(b, prog, cp, 1))
+			    return 0;
+		    } else {
+			wordcode pc2 = *cp++;
+			if (wc_code(pc2) != WC_PIPE ||
+			    WC_PIPE_TYPE(pc2) != WC_PIPE_END) {
+			    b->failed = 1;
+			    return 0;
+			}
+			if (!psh_lvm_compile_cmd(b, prog, cp, 1))
+			    return 0;
+		    }
+		}
+		jz_idx = psh_lvm_emit(b, MBC_JZ_POP, 0);
+		if (!psh_lvm_compile_list(b, prog, cond_end, next_branch))
+		    return 0;
+		if (n_end_jumps >= 16) {
+		    b->failed = 1;
+		    return 0;
+		}
+		end_jumps[n_end_jumps++] = psh_lvm_emit(b, MBC_JMP, 0);
+		psh_lvm_patch(b, jz_idx, (int)b->vw.h->nops);
+		p = next_branch;
+	    }
+	}
+	if (!has_else) {
+	    /* If no branch ran, Zsh sets lastval = 0 for if..fi */
+	    psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+	}
+	{
+	    int target = (int)b->vw.h->nops;
+	    int k;
+	    for (k = 0; k < n_end_jumps; k++)
+		psh_lvm_patch(b, end_jumps[k], target);
+	}
+	return !b->failed;
+    }
+
+    if (wc == WC_FOR && !want_cond && WC_FOR_TYPE(code) == WC_FOR_COND) {
+	Wordcode for_end = cmd_pc + WC_FOR_SKIP(code);
+	wordcode init_wc = cmd_pc[0], cond_wc = cmd_pc[1], adv_wc = cmd_pc[2];
+	char sb1[4], sb2[4], sb3[4];
+	const char *init_s, *cond_s, *adv_s;
+	int cond_lbl, jz_idx = -1, adv_lbl, exit_lbl, k;
+	struct psh_lvm_loop_frame *fr;
+
+	if ((init_wc & 1) || (cond_wc & 1) || (adv_wc & 1) ||
+	    b->depth >= PSH_LVM_MAX_DEPTH) {
+	    b->failed = 1;
+	    return 0;
+	}
+	init_s = psh_lvm_decode_str(prog->strs, init_wc, sb1);
+	cond_s = psh_lvm_decode_str(prog->strs, cond_wc, sb2);
+	adv_s  = psh_lvm_decode_str(prog->strs, adv_wc, sb3);
+
+	while (iblank(*init_s)) init_s++;
+	if (*init_s) {
+	    if (!psh_lvm_compile_expr(b, init_s))
+		return 0;
+	    psh_lvm_emit(b, MBC_POP, 0);
+	}
+	psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+
+	fr = &b->frames[b->depth++];
+	fr->n_breaks = 0;
+	fr->n_conts = 0;
+
+	cond_lbl = (int)b->vw.h->nops;
+	while (iblank(*cond_s)) cond_s++;
+	if (*cond_s) {
+	    if (!psh_lvm_compile_expr(b, cond_s)) {
+		b->depth--;
+		return 0;
+	    }
+	    jz_idx = psh_lvm_emit(b, MBC_JZ_POP, 0);
+	}
+	if (!psh_lvm_compile_list(b, prog, cmd_pc + 3, for_end)) {
+	    b->depth--;
+	    return 0;
+	}
+	adv_lbl = (int)b->vw.h->nops;
+	while (iblank(*adv_s)) adv_s++;
+	if (*adv_s) {
+	    if (!psh_lvm_compile_expr(b, adv_s)) {
+		b->depth--;
+		return 0;
+	    }
+	    psh_lvm_emit(b, MBC_POP, 0);
+	}
+	psh_lvm_emit(b, MBC_JMP, (unsigned)cond_lbl);
+	exit_lbl = (int)b->vw.h->nops;
+	if (jz_idx >= 0)
+	    psh_lvm_patch(b, jz_idx, exit_lbl);
+	for (k = 0; k < fr->n_conts; k++)
+	    psh_lvm_patch(b, fr->cont_patches[k], adv_lbl);
+	for (k = 0; k < fr->n_breaks; k++)
+	    psh_lvm_patch(b, fr->break_patches[k], exit_lbl);
+	b->depth--;
+	return !b->failed;
+    }
+
+    if (wc == WC_WHILE && !want_cond) {
+	Wordcode while_end = cmd_pc + WC_WHILE_SKIP(code);
+	int isuntil = (WC_WHILE_TYPE(code) == WC_WHILE_UNTIL);
+	Wordcode cp = cmd_pc;
+	wordcode lc = *cp++;
+	int ltype, cond_lbl, j_exit, exit_lbl, k;
+	Wordcode body_pc = NULL;
+	struct psh_lvm_loop_frame *fr;
+
+	if (b->depth >= PSH_LVM_MAX_DEPTH || wc_code(lc) != WC_LIST) {
+	    b->failed = 1;
+	    return 0;
+	}
+	ltype = WC_LIST_TYPE(lc);
+	if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN))) {
+	    b->failed = 1;
+	    return 0;
+	}
+	psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+	fr = &b->frames[b->depth++];
+	fr->n_breaks = 0;
+	fr->n_conts = 0;
+
+	cond_lbl = (int)b->vw.h->nops;
+	if (ltype & Z_SIMPLE) {
+	    body_pc = cp + WC_LIST_SKIP(lc);
+	    cp++; /* skip lineno */
+	    if (!psh_lvm_compile_cmd(b, prog, cp, 1)) {
+		b->depth--;
+		return 0;
+	    }
+	} else {
+	    wordcode sc = *cp++;
+	    if (wc_code(sc) != WC_SUBLIST ||
+		WC_SUBLIST_TYPE(sc) != WC_SUBLIST_END ||
+		(WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_NOT)) {
+		b->depth--;
+		b->failed = 1;
+		return 0;
+	    }
+	    body_pc = cp + WC_SUBLIST_SKIP(sc);
+	    if (WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_SIMPLE) {
+		cp++; /* skip lineno */
+		if (!psh_lvm_compile_cmd(b, prog, cp, 1)) {
+		    b->depth--;
+		    return 0;
+		}
+	    } else {
+		wordcode pcode = *cp++;
+		if (wc_code(pcode) != WC_PIPE ||
+		    WC_PIPE_TYPE(pcode) != WC_PIPE_END ||
+		    !psh_lvm_compile_cmd(b, prog, cp, 1)) {
+		    b->depth--;
+		    b->failed = 1;
+		    return 0;
+		}
+	    }
+	}
+	j_exit = psh_lvm_emit(b, isuntil ? LVM_JNZ_POP : MBC_JZ_POP, 0);
+	if (!psh_lvm_compile_list(b, prog, body_pc, while_end)) {
+	    b->depth--;
+	    return 0;
+	}
+	psh_lvm_emit(b, MBC_JMP, (unsigned)cond_lbl);
+	exit_lbl = (int)b->vw.h->nops;
+	psh_lvm_patch(b, j_exit, exit_lbl);
+	for (k = 0; k < fr->n_conts; k++)
+	    psh_lvm_patch(b, fr->cont_patches[k], cond_lbl);
+	for (k = 0; k < fr->n_breaks; k++)
+	    psh_lvm_patch(b, fr->break_patches[k], exit_lbl);
+	b->depth--;
+	return !b->failed;
+    }
+
+    b->failed = 1;
+    return 0;
+}
+
+static int
+psh_lvm_compile_list(struct psh_lvm_builder *b, Eprog prog,
+		     Wordcode pc, Wordcode end)
+{
+    while (pc < end && !b->failed) {
+	wordcode lc = *pc++;
+	int ltype;
+	if (wc_code(lc) == WC_END)
+	    break;
+	if (wc_code(lc) != WC_LIST) {
+	    b->failed = 1;
+	    return 0;
+	}
+	ltype = WC_LIST_TYPE(lc);
+	if (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN)) {
+	    b->failed = 1;
+	    return 0;
+	}
+	if (ltype & Z_SIMPLE) {
+	    Wordcode next = pc + WC_LIST_SKIP(lc);
+	    pc++; /* skip lineno */
+	    if (!psh_lvm_compile_cmd(b, prog, pc, 0))
+		return 0;
+	    pc = next;
+	} else {
+	    int exit_jumps[16];
+	    int n_exits = 0;
+	    for (;;) {
+		wordcode sc = *pc++;
+		int stype, sflags;
+		Wordcode next;
+		if (wc_code(sc) != WC_SUBLIST) {
+		    b->failed = 1;
+		    return 0;
+		}
+		stype = WC_SUBLIST_TYPE(sc);
+		sflags = WC_SUBLIST_FLAGS(sc);
+		if (sflags & WC_SUBLIST_NOT) {
+		    b->failed = 1;
+		    return 0;
+		}
+		next = pc + WC_SUBLIST_SKIP(sc);
+		if (stype == WC_SUBLIST_END) {
+		    if (sflags & WC_SUBLIST_SIMPLE) {
+			pc++; /* skip lineno */
+			if (!psh_lvm_compile_cmd(b, prog, pc, 0))
+			    return 0;
+		    } else {
+			wordcode pcode = *pc++;
+			if (wc_code(pcode) != WC_PIPE ||
+			    WC_PIPE_TYPE(pcode) != WC_PIPE_END) {
+			    b->failed = 1;
+			    return 0;
+			}
+			if (!psh_lvm_compile_cmd(b, prog, pc, 0))
+			    return 0;
+		    }
+		    pc = next;
+		    break;
+		} else if (stype == WC_SUBLIST_AND || stype == WC_SUBLIST_OR) {
+		    /* Support simple `(( cond )) && stmt` and `(( cond )) || stmt`
+		     * when the following sublist is WC_SUBLIST_END. */
+		    int jidx;
+		    if (sflags & WC_SUBLIST_SIMPLE) {
+			pc++; /* skip lineno */
+			if (!psh_lvm_compile_cmd(b, prog, pc, 1))
+			    return 0;
+		    } else {
+			wordcode pcode = *pc++;
+			if (wc_code(pcode) != WC_PIPE ||
+			    WC_PIPE_TYPE(pcode) != WC_PIPE_END) {
+			    b->failed = 1;
+			    return 0;
+			}
+			if (!psh_lvm_compile_cmd(b, prog, pc, 1))
+			    return 0;
+		    }
+		    if (next >= end || wc_code(*next) != WC_SUBLIST ||
+			WC_SUBLIST_TYPE(*next) != WC_SUBLIST_END) {
+			b->failed = 1;
+			return 0;
+		    }
+		    if (stype == WC_SUBLIST_AND) {
+			psh_lvm_emit(b, LVM_SET_LIT_STATUS, 1);
+			jidx = psh_lvm_emit(b, MBC_JZ_POP, 0);
+		    } else {
+			psh_lvm_emit(b, LVM_SET_LIT_STATUS, 0);
+			jidx = psh_lvm_emit(b, LVM_JNZ_POP, 0);
+		    }
+		    if (n_exits >= 16) {
+			b->failed = 1;
+			return 0;
+		    }
+		    exit_jumps[n_exits++] = jidx;
+		    pc = next;
+		} else {
+		    b->failed = 1;
+		    return 0;
+		}
+	    }
+	    {
+		int target = (int)b->vw.h->nops;
+		int k;
+		for (k = 0; k < n_exits; k++)
+		    psh_lvm_patch(b, exit_jumps[k], target);
+	    }
+	}
+	if (ltype & Z_END)
+	    break;
+    }
+    return !b->failed;
+}
+
+/* Execute a compiled pure-integer loop program with all variables unboxed in
+ * local `zlong regs[PSH_LVM_MAX_VARS]`. Flushes written variables on exit. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-crossjumping")))
+#endif
+static int
+psh_lvm_run_int(const struct psh_lvm_entry *e)
+{
+    Param pms[PSH_LVM_MAX_VARS];
+    zlong regs[PSH_LVM_MAX_VARS];
+    zlong stk[128];
+    int sp = 0;
+    const unsigned short *ops = e->ops;
+    const union mbc_const *consts = e->consts;
+    unsigned nvars = e->h.nvars;
+    unsigned wmask = e->h.write_mask;
+    unsigned i;
+    int last_status = 0;
+    unsigned int tick = 0;
+
+    for (i = 0; i < nvars; i++) {
+	Param pm = mbc_lookup_param(e->var_buf + e->var_off[i], e->var_hash[i]);
+	if (wmask & (1U << i)) {
+	    if (!mbc_is_writable_int(pm))
+		return 0;
+	} else {
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)) ||
+		PM_TYPE(pm->node.flags) != PM_INTEGER ||
+		pm->gsu.i != &stdinteger_gsu)
+		return 0;
+	}
+	pms[i] = pm;
+	regs[i] = pm->u.val;
+    }
+
+#ifdef __GNUC__
+    {
+	static const void *const lvm_dispatch[] = {
+	    [MBC_HALT]          = &&l_halt,
+	    [MBC_PUSH_CONST]    = &&l_push_const,
+	    [MBC_PUSH_FCONST]   = &&l_bad,
+	    [MBC_LOAD_VAR]      = &&l_load_var,
+	    [MBC_STORE_VAR]     = &&l_store_var,
+	    [MBC_PREINC]        = &&l_preinc,
+	    [MBC_PREDEC]        = &&l_predec,
+	    [MBC_POSTINC]       = &&l_postinc,
+	    [MBC_POSTDEC]       = &&l_postdec,
+	    [MBC_C_ADD]         = &&l_c_add,
+	    [MBC_C_SUB]         = &&l_c_sub,
+	    [MBC_C_MUL]         = &&l_c_mul,
+	    [MBC_C_DIV]         = &&l_c_div,
+	    [MBC_C_MOD]         = &&l_c_mod,
+	    [MBC_C_AND]         = &&l_c_and,
+	    [MBC_C_XOR]         = &&l_c_xor,
+	    [MBC_C_OR]          = &&l_c_or,
+	    [MBC_C_SHL]         = &&l_c_shl,
+	    [MBC_C_SHR]         = &&l_c_shr,
+	    [MBC_NEG]           = &&l_neg,
+	    [MBC_NOT]           = &&l_not,
+	    [MBC_COMP]          = &&l_comp,
+	    [MBC_TOBOOL]        = &&l_tobool,
+	    [MBC_POP]           = &&l_pop,
+	    [MBC_ADD]           = &&l_add,
+	    [MBC_SUB]           = &&l_sub,
+	    [MBC_MUL]           = &&l_mul,
+	    [MBC_DIV]           = &&l_div,
+	    [MBC_MOD]           = &&l_mod,
+	    [MBC_AND]           = &&l_and,
+	    [MBC_XOR]           = &&l_xor,
+	    [MBC_OR]            = &&l_or,
+	    [MBC_SHL]           = &&l_shl,
+	    [MBC_SHR]           = &&l_shr,
+	    [MBC_LES]           = &&l_les,
+	    [MBC_LEQ]           = &&l_leq,
+	    [MBC_GRE]           = &&l_gre,
+	    [MBC_GEQ]           = &&l_geq,
+	    [MBC_DEQ]           = &&l_deq,
+	    [MBC_NEQ]           = &&l_neq,
+	    [MBC_DXOR]          = &&l_dxor,
+	    [MBC_POWER]         = &&l_power,
+	    [MBC_JZ_KEEP]       = &&l_jz_keep,
+	    [MBC_JNZ_ONE]       = &&l_jnz_one,
+	    [MBC_JZ_POP]        = &&l_jz_pop,
+	    [MBC_JMP]           = &&l_jmp,
+	    [MBC_LOAD_ARR]      = &&l_bad,
+	    [MBC_CALL_FUNC]     = &&l_bad,
+	    [LVM_SET_STATUS]    = &&l_set_status,
+	    [LVM_SET_LIT_STATUS]= &&l_set_lit_status,
+	    [LVM_JNZ_POP]       = &&l_jnz_pop,
+	};
+	const unsigned short *ip = ops;
+	unsigned short ins;
+	unsigned arg;
+
+#define LVM_NEXT() do { \
+    ins = *ip++; \
+    arg = ins & 0xffU; \
+    goto *lvm_dispatch[ins >> 8]; \
+} while (0)
+
+	LVM_NEXT();
+
+    l_push_const:
+	stk[sp++] = consts[arg].l;
+	LVM_NEXT();
+    l_load_var:
+	stk[sp++] = regs[arg];
+	LVM_NEXT();
+    l_store_var:
+	regs[arg] = stk[sp - 1];
+	LVM_NEXT();
+    l_preinc:
+	regs[arg] = (zlong)((zulong)regs[arg] + 1);
+	stk[sp++] = regs[arg];
+	LVM_NEXT();
+    l_predec:
+	regs[arg] = (zlong)((zulong)regs[arg] - 1);
+	stk[sp++] = regs[arg];
+	LVM_NEXT();
+    l_postinc:
+	stk[sp++] = regs[arg];
+	regs[arg] = (zlong)((zulong)regs[arg] + 1);
+	LVM_NEXT();
+    l_postdec:
+	stk[sp++] = regs[arg];
+	regs[arg] = (zlong)((zulong)regs[arg] - 1);
+	LVM_NEXT();
+    l_c_add:
+	regs[arg] = (zlong)((zulong)regs[arg] + (zulong)stk[sp - 1]);
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_sub:
+	regs[arg] = (zlong)((zulong)regs[arg] - (zulong)stk[sp - 1]);
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_mul:
+	regs[arg] = (zlong)((zulong)regs[arg] * (zulong)stk[sp - 1]);
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_div: {
+	zlong rhs = stk[sp - 1];
+	if (rhs == 0)
+	    goto l_divzero;
+	regs[arg] = (rhs == -1) ? (zlong)(-(zulong)regs[arg]) : (regs[arg] / rhs);
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    }
+    l_c_mod: {
+	zlong rhs = stk[sp - 1];
+	if (rhs == 0)
+	    goto l_divzero;
+	regs[arg] = (rhs == -1) ? 0 : (regs[arg] % rhs);
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    }
+    l_c_and:
+	regs[arg] &= stk[sp - 1];
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_xor:
+	regs[arg] ^= stk[sp - 1];
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_or:
+	regs[arg] |= stk[sp - 1];
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_shl:
+	regs[arg] = regs[arg] << stk[sp - 1];
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_c_shr:
+	regs[arg] = regs[arg] >> stk[sp - 1];
+	stk[sp - 1] = regs[arg];
+	LVM_NEXT();
+    l_neg:
+	stk[sp - 1] = (zlong)(-(zulong)stk[sp - 1]);
+	LVM_NEXT();
+    l_not:
+	stk[sp - 1] = !stk[sp - 1];
+	LVM_NEXT();
+    l_comp:
+	stk[sp - 1] = ~stk[sp - 1];
+	LVM_NEXT();
+    l_tobool:
+	stk[sp - 1] = (stk[sp - 1] != 0);
+	LVM_NEXT();
+    l_pop:
+	sp--;
+	LVM_NEXT();
+    l_add:
+	sp--; stk[sp - 1] = (zlong)((zulong)stk[sp - 1] + (zulong)stk[sp]);
+	LVM_NEXT();
+    l_sub:
+	sp--; stk[sp - 1] = (zlong)((zulong)stk[sp - 1] - (zulong)stk[sp]);
+	LVM_NEXT();
+    l_mul:
+	sp--; stk[sp - 1] = (zlong)((zulong)stk[sp - 1] * (zulong)stk[sp]);
+	LVM_NEXT();
+    l_div: {
+	zlong rhs = stk[--sp];
+	if (rhs == 0)
+	    goto l_divzero;
+	stk[sp - 1] = (rhs == -1) ? (zlong)(-(zulong)stk[sp - 1]) : (stk[sp - 1] / rhs);
+	LVM_NEXT();
+    }
+    l_mod: {
+	zlong rhs = stk[--sp];
+	if (rhs == 0)
+	    goto l_divzero;
+	stk[sp - 1] = (rhs == -1) ? 0 : (stk[sp - 1] % rhs);
+	LVM_NEXT();
+    }
+    l_and:
+	sp--; stk[sp - 1] &= stk[sp];
+	LVM_NEXT();
+    l_xor:
+	sp--; stk[sp - 1] ^= stk[sp];
+	LVM_NEXT();
+    l_or:
+	sp--; stk[sp - 1] |= stk[sp];
+	LVM_NEXT();
+    l_shl:
+	sp--; stk[sp - 1] = stk[sp - 1] << stk[sp];
+	LVM_NEXT();
+    l_shr:
+	sp--; stk[sp - 1] = stk[sp - 1] >> stk[sp];
+	LVM_NEXT();
+    l_les:
+	sp--; stk[sp - 1] = (stk[sp - 1] < stk[sp]);
+	LVM_NEXT();
+    l_leq:
+	sp--; stk[sp - 1] = (stk[sp - 1] <= stk[sp]);
+	LVM_NEXT();
+    l_gre:
+	sp--; stk[sp - 1] = (stk[sp - 1] > stk[sp]);
+	LVM_NEXT();
+    l_geq:
+	sp--; stk[sp - 1] = (stk[sp - 1] >= stk[sp]);
+	LVM_NEXT();
+    l_deq:
+	sp--; stk[sp - 1] = (stk[sp - 1] == stk[sp]);
+	LVM_NEXT();
+    l_neq:
+	sp--; stk[sp - 1] = (stk[sp - 1] != stk[sp]);
+	LVM_NEXT();
+    l_dxor:
+	sp--; stk[sp - 1] = ((stk[sp - 1] != 0) ^ (stk[sp] != 0));
+	LVM_NEXT();
+    l_power: {
+	zlong ex = stk[--sp];
+	zlong base = stk[sp - 1];
+	if (ex < 0)
+	    goto l_bad;
+	{
+	    zlong res = 1;
+	    while (ex > 0) {
+		if (ex & 1)
+		    res *= base;
+		ex >>= 1;
+		if (ex)
+		    base *= base;
+	    }
+	    stk[sp - 1] = res;
+	}
+	LVM_NEXT();
+    }
+    l_jz_keep:
+	if (stk[sp - 1] == 0)
+	    ip = ops + arg;
+	LVM_NEXT();
+    l_jnz_one:
+	if (stk[sp - 1] != 0) {
+	    stk[sp - 1] = 1;
+	    ip = ops + arg;
+	}
+	LVM_NEXT();
+    l_jz_pop:
+	if (stk[--sp] == 0)
+	    ip = ops + arg;
+	LVM_NEXT();
+    l_jnz_pop:
+	if (stk[--sp] != 0)
+	    ip = ops + arg;
+	LVM_NEXT();
+    l_jmp: {
+	const unsigned short *target = ops + arg;
+	if (target <= ip) {
+	    if (__builtin_expect((++tick & 8191U) == 0, 0)) {
+		if (errflag || breaks || retflag)
+		    goto l_interrupted;
+	    }
+	}
+	ip = target;
+	LVM_NEXT();
+    }
+    l_set_status:
+	last_status = (stk[--sp] == 0) ? 1 : 0;
+	LVM_NEXT();
+    l_set_lit_status:
+	last_status = (int)arg;
+	LVM_NEXT();
+    l_divzero:
+	for (i = 0; i < nvars; i++)
+	    if (wmask & (1U << i))
+		pms[i]->u.val = regs[i];
+	zerr("division by zero");
+	errflag |= ERRFLAG_ERROR;
+	lastval = 1;
+	return 1;
+    l_interrupted:
+	for (i = 0; i < nvars; i++)
+	    if (wmask & (1U << i))
+		pms[i]->u.val = regs[i];
+	if (breaks)
+	    breaks--;
+	lastval = errflag ? 1 : last_status;
+	return 1;
+    l_bad:
+	return 0;
+    l_halt:
+	for (i = 0; i < nvars; i++)
+	    if (wmask & (1U << i))
+		pms[i]->u.val = regs[i];
+	lastval = last_status;
+	return 1;
+#undef LVM_NEXT
+    }
+#else
+    return 0;
+#endif
+}
+
+static struct psh_lvm_entry *
+psh_lvm_lookup_or_slot(Wordcode site, int *hit_out)
+{
+    size_t idx;
+    struct psh_lvm_entry *e;
+    unsigned char cprec = isset(CPRECEDENCES) ? 1 : 0;
+
+    if (!psh_lvm_cache) {
+	psh_lvm_cache = (struct psh_lvm_entry *)
+	    psh_lazy_calloc(PSH_LVM_SLOTS, sizeof(*psh_lvm_cache));
+	if (!psh_lvm_cache)
+	    return NULL;
+    }
+    idx = (((uintptr_t)site >> 2) ^ ((uintptr_t)site >> 9)) & (PSH_LVM_SLOTS - 1);
+    e = &psh_lvm_cache[idx];
+    if (e->site == site && e->eprog_gen == psh_eprog_gen &&
+	e->cmdtab_gen == psh_cmdtab_gen && e->h.cprec == cprec &&
+	e->h.valid != 0) {
+	*hit_out = 1;
+	return e;
+    }
+    *hit_out = 0;
+    memset(&e->h, 0, sizeof(e->h));
+    e->site = site;
+    e->eprog_gen = psh_eprog_gen;
+    e->cmdtab_gen = psh_cmdtab_gen;
+    e->h.cprec = cprec;
+    return e;
+}
+
+static void
+psh_lvm_init_builder(struct psh_lvm_builder *b, struct psh_lvm_entry *e)
+{
+    memset(b, 0, sizeof(*b));
+    b->vw.h = &e->h;
+    b->vw.src = NULL;
+    b->vw.var_buf = e->var_buf;
+    b->vw.var_off = e->var_off;
+    b->vw.var_hash = e->var_hash;
+    b->vw.consts = e->consts;
+    b->vw.ops = e->ops;
+    b->vw.max_vars = PSH_LVM_MAX_VARS;
+    b->vw.max_varbuf = PSH_LVM_MAX_VARBUF;
+    b->vw.max_consts = PSH_LVM_MAX_CONSTS;
+    b->vw.max_ops = PSH_LVM_MAX_OPS;
+    b->ptab = isset(CPRECEDENCES) ? c_prec : z_prec;
+}
+
+/**/
+int
+psh_exec_for_lvm(Eprog prog, Wordcode loop_pc, Wordcode end_pc,
+		 const char *cond, const char *advance)
+{
+    int hit = 0;
+    struct psh_lvm_entry heap_entry;
+    struct psh_lvm_entry *e;
+
+    if (!prog || !isset(EXECOPT) ||
+	isset(XTRACE) || isset(VERBOSE) || isset(ERREXIT) || isset(ERRRETURN) ||
+	isset(KSHARRAYS) || isset(OCTALZEROES) || isset(FORCEFLOAT) ||
+	nsigtrapped || paramtab != realparamtab)
+	return 0;
+
+    if (prog->flags & EF_HEAP) {
+	memset(&heap_entry.h, 0, sizeof(heap_entry.h));
+	e = &heap_entry;
+	hit = 0;
+    } else {
+	e = psh_lvm_lookup_or_slot(loop_pc, &hit);
+	if (!e)
+	    return 0;
+    }
+    if (!hit) {
+	struct psh_lvm_builder b;
+	int cond_lbl, jz_idx = -1, adv_lbl, exit_lbl, k;
+	struct psh_lvm_loop_frame *fr;
+
+	psh_lvm_init_builder(&b, e);
+	fr = &b.frames[b.depth++];
+	fr->n_breaks = 0;
+	fr->n_conts = 0;
+
+	cond_lbl = (int)b.vw.h->nops;
+	while (cond && iblank(*cond)) cond++;
+	if (cond && *cond) {
+	    if (psh_lvm_compile_expr(&b, cond))
+		jz_idx = psh_lvm_emit(&b, MBC_JZ_POP, 0);
+	}
+	if (!b.failed)
+	    psh_lvm_compile_list(&b, prog, loop_pc, end_pc);
+	adv_lbl = (int)b.vw.h->nops;
+	while (advance && iblank(*advance)) advance++;
+	if (!b.failed && advance && *advance) {
+	    if (psh_lvm_compile_expr(&b, advance))
+		psh_lvm_emit(&b, MBC_POP, 0);
+	}
+	if (!b.failed) {
+	    psh_lvm_emit(&b, MBC_JMP, (unsigned)cond_lbl);
+	    exit_lbl = (int)b.vw.h->nops;
+	    if (jz_idx >= 0)
+		psh_lvm_patch(&b, jz_idx, exit_lbl);
+	    for (k = 0; k < fr->n_conts; k++)
+		psh_lvm_patch(&b, fr->cont_patches[k], adv_lbl);
+	    for (k = 0; k < fr->n_breaks; k++)
+		psh_lvm_patch(&b, fr->break_patches[k], exit_lbl);
+	    psh_lvm_emit(&b, MBC_HALT, 0);
+	}
+	e->h.valid = b.failed ? 2 : 1;
+    }
+    if (e->h.valid != 1)
+	return 0;
+    return psh_lvm_run_int(e);
+}
+
+/**/
+int
+psh_exec_while_lvm(Eprog prog, Wordcode loop_pc, Wordcode end_pc, int isuntil)
+{
+    int hit = 0;
+    struct psh_lvm_entry heap_entry;
+    struct psh_lvm_entry *e;
+
+    if (!prog || !isset(EXECOPT) ||
+	isset(XTRACE) || isset(VERBOSE) || isset(ERREXIT) || isset(ERRRETURN) ||
+	isset(KSHARRAYS) || isset(OCTALZEROES) || isset(FORCEFLOAT) ||
+	nsigtrapped || paramtab != realparamtab)
+	return 0;
+
+    if (prog->flags & EF_HEAP) {
+	memset(&heap_entry.h, 0, sizeof(heap_entry.h));
+	e = &heap_entry;
+	hit = 0;
+    } else {
+	e = psh_lvm_lookup_or_slot(loop_pc, &hit);
+	if (!e)
+	    return 0;
+    }
+    if (!hit) {
+	struct psh_lvm_builder b;
+	Wordcode cp = loop_pc;
+	wordcode lc = *cp++;
+	int ltype, cond_lbl, j_exit = -1, exit_lbl, k;
+	Wordcode body_pc = NULL;
+	struct psh_lvm_loop_frame *fr;
+
+	psh_lvm_init_builder(&b, e);
+	if (wc_code(lc) != WC_LIST) {
+	    e->h.valid = 2;
+	    return 0;
+	}
+	ltype = WC_LIST_TYPE(lc);
+	if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN))) {
+	    e->h.valid = 2;
+	    return 0;
+	}
+
+	fr = &b.frames[b.depth++];
+	fr->n_breaks = 0;
+	fr->n_conts = 0;
+
+	cond_lbl = (int)b.vw.h->nops;
+	if (ltype & Z_SIMPLE) {
+	    body_pc = cp + WC_LIST_SKIP(lc);
+	    cp++; /* skip lineno */
+	    psh_lvm_compile_cmd(&b, prog, cp, 1);
+	} else {
+	    wordcode sc = *cp++;
+	    if (wc_code(sc) != WC_SUBLIST ||
+		WC_SUBLIST_TYPE(sc) != WC_SUBLIST_END ||
+		(WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_NOT)) {
+		b.failed = 1;
+	    } else {
+		body_pc = cp + WC_SUBLIST_SKIP(sc);
+		if (WC_SUBLIST_FLAGS(sc) & WC_SUBLIST_SIMPLE) {
+		    cp++; /* skip lineno */
+		    psh_lvm_compile_cmd(&b, prog, cp, 1);
+		} else {
+		    wordcode pcode = *cp++;
+		    if (wc_code(pcode) != WC_PIPE ||
+			WC_PIPE_TYPE(pcode) != WC_PIPE_END)
+			b.failed = 1;
+		    else
+			psh_lvm_compile_cmd(&b, prog, cp, 1);
+		}
+	    }
+	}
+	if (!b.failed) {
+	    j_exit = psh_lvm_emit(&b, isuntil ? LVM_JNZ_POP : MBC_JZ_POP, 0);
+	    psh_lvm_compile_list(&b, prog, body_pc, end_pc);
+	}
+	if (!b.failed) {
+	    psh_lvm_emit(&b, MBC_JMP, (unsigned)cond_lbl);
+	    exit_lbl = (int)b.vw.h->nops;
+	    psh_lvm_patch(&b, j_exit, exit_lbl);
+	    for (k = 0; k < fr->n_conts; k++)
+		psh_lvm_patch(&b, fr->cont_patches[k], cond_lbl);
+	    for (k = 0; k < fr->n_breaks; k++)
+		psh_lvm_patch(&b, fr->break_patches[k], exit_lbl);
+	    psh_lvm_emit(&b, MBC_HALT, 0);
+	}
+	e->h.valid = b.failed ? 2 : 1;
+    }
+    if (e->h.valid != 1)
+	return 0;
+    return psh_lvm_run_int(e);
 }

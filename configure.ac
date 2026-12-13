@@ -2724,6 +2724,17 @@ LDFLAGS="$LDFLAGS -rdynamic"
 AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[zsh_cv_rdynamic_available=yes
 EXTRA_LDFLAGS="${EXTRA_LDFLAGS=-rdynamic}"],[zsh_cvs_rdynamic_available=no])
 LDFLAGS="$old_LDFLAGS")
+AC_CACHE_CHECK([if we can use -Wl,--dynamic-list], psh_cv_dynamic_list_available,
+[old_LDFLAGS="$LDFLAGS"
+cat >conftest.dl <<'PSHDLEOF'
+{
+  main;
+};
+PSHDLEOF
+LDFLAGS="$LDFLAGS -Wl,--dynamic-list=conftest.dl"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],[psh_cv_dynamic_list_available=yes],[psh_cv_dynamic_list_available=no])
+rm -f conftest.dl
+LDFLAGS="$old_LDFLAGS"])
 AC_CACHE_CHECK([if we can use -Wl,--as-needed], psh_cv_as_needed_available,
 [old_LDFLAGS="$LDFLAGS"
 LDFLAGS="$LDFLAGS -Wl,--as-needed"
@@ -2838,6 +2849,17 @@ else
   $strip_libldflags && LIBLDFLAGS="$LIBLDFLAGS -s"
   RTLD_GLOBAL_OK=no
 fi
+
+PSH_DYNLIST=
+if test "x$dynamic" = xyes && test "x$L" = xN && test -z "$EXPOPT" && test "x$psh_cv_dynamic_list_available" = xyes; then
+  case " $EXTRA_LDFLAGS " in
+    *" -rdynamic "*)
+      EXTRA_LDFLAGS=`echo " $EXTRA_LDFLAGS " | sed 's/ -rdynamic / /g; s/^ //; s/ $//'`
+      PSH_DYNLIST="-Wl,--dynamic-list=zsh.dynlist"
+      ;;
+  esac
+fi
+AC_SUBST(PSH_DYNLIST)dnl
 
 AH_TEMPLATE([DYNAMIC],
 [Define to 1 if you want to use dynamically loaded modules.])

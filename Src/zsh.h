@@ -2032,7 +2032,11 @@ enum {
      */
     PREFORK_KEY_VALUE     = 0x80,
     /* No untokenise: used only as flag to globlist */
-    PREFORK_NO_UNTOK      = 0x100
+    PREFORK_NO_UNTOK      = 0x100,
+    /* Internal fast-path flags: all nodes / current node are non-empty,
+     * token-free metafied strings needing no remnulargs/hasbraces/filesub/globlist. */
+    PREFORK_PSH_ALL_PLAIN = 0x200,
+    PREFORK_PSH_NODE_PLAIN = 0x400
 };
 
 /*
