@@ -92,6 +92,120 @@ execfor(Estate state, int do_exec)
 	if (WC_FOR_TYPE(code) == WC_FOR_LIST) {
 	    int htok = 0;
 
+	    /* Direct flat-array fast path for `for x in "${arr[@]}"` and
+	     * `for x in "$@"`: skips LinkList construction, execsubst, and
+	     * double-copying every element. */
+	    if (isset(EXECOPT) && *state->pc == 1 &&
+		vars && firstnode(vars) && !nextnode(firstnode(vars)) &&
+		!isset(KSHARRAYS) && !isset(SHWORDSPLIT) && !isset(GLOBSUBST) &&
+		paramtab == realparamtab && paramtab->getnode == psh_std_getparamnode) {
+		wordcode lwc = state->pc[1];
+		if (lwc & 1) {
+		    char lshort[4];
+		    const char *raw = (lwc == 7) ? "" :
+			(lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				     lshort[1] = (char)((lwc >> 11) & 0xff),
+				     lshort[2] = (char)((lwc >> 19) & 0xff),
+				     lshort[3] = '\0', lshort) :
+			(state->prog->strs + (lwc >> 2));
+		    char **src_arr = NULL;
+		    int matched_arr = 0;
+
+		    if (raw[0] == Dnull && raw[1] == Qstring &&
+			raw[2] == '@' && raw[3] == Dnull && raw[4] == '\0') {
+			src_arr = pparams;
+			matched_arr = 1;
+		    } else if (raw[0] == Dnull && raw[1] == Qstring &&
+			       raw[2] == Inbrace &&
+			       (unsigned char)raw[3] <= 0x7f &&
+			       (typtab[(unsigned char)raw[3]] & IIDENT) &&
+			       !idigit(raw[3])) {
+			const char *rp = raw + 3;
+			char aname[64];
+			size_t alen = 0;
+			while ((unsigned char)*rp <= 0x7f &&
+			       (typtab[(unsigned char)*rp] & IIDENT)) {
+			    if (alen >= sizeof(aname) - 1) { alen = 0; break; }
+			    aname[alen++] = *rp++;
+			}
+			if (alen > 0 &&
+			    ((*rp == Inbrack && rp[1] == '@' && rp[2] == Outbrack) ||
+			     (*rp == '[' && rp[1] == '@' && rp[2] == ']')) &&
+			    rp[3] == Outbrace && rp[4] == Dnull && rp[5] == '\0') {
+			    Param apm;
+			    aname[alen] = '\0';
+			    apm = (Param)gethashnode2(realparamtab, aname);
+			    if (apm && !(apm->node.flags & (PM_UNSET|PM_AUTOLOAD|
+							    PM_SPECIAL|PM_TIED|
+							    PM_LEFT|PM_RIGHT_B|
+							    PM_RIGHT_Z|PM_LOWER|
+							    PM_UPPER)) &&
+				PM_TYPE(apm->node.flags) == PM_ARRAY &&
+				apm->gsu.a == &stdarray_gsu) {
+				src_arr = apm->u.arr;
+				matched_arr = 1;
+			    }
+			}
+		    }
+
+		    if (matched_arr) {
+			size_t n = 0, k;
+			char **snap = NULL;
+			state->pc += 2;
+			if (src_arr) {
+			    while (src_arr[n])
+				n++;
+			}
+			if (n == 0) {
+			    lastval = 0;
+			    state->pc = end;
+			    simple_pline = old_simple_pline;
+			    return 0;
+			}
+			name = (char *)getdata(firstnode(vars));
+			snap = (char **)zalloc(n * sizeof(char *));
+			for (k = 0; k < n; k++)
+			    snap[k] = ztrdup(src_arr[k]);
+			loops++;
+			pushheap();
+			cmdpush(CS_FOR);
+			loop = state->pc;
+			for (k = 0; k < n; k++) {
+			    char *elem = snap[k];
+			    snap[k] = NULL;
+			    if (isset(XTRACE)) {
+				printprompt4();
+				fprintf(xtrerr, "%s=%s\n", name, elem);
+				fflush(xtrerr);
+			    }
+			    setsparam(name, elem);
+			    state->pc = loop;
+			    execlist(state, 1, do_exec && (k + 1 == n));
+			    if (breaks) {
+				breaks--;
+				if (breaks || !contflag)
+				    break;
+				contflag = 0;
+			    }
+			    if (retflag)
+				break;
+			    freeheap();
+			}
+			for (; k < n; k++)
+			    if (snap[k])
+				zsfree(snap[k]);
+			zfree(snap, n * sizeof(char *));
+			popheap();
+			cmdpop();
+			loops--;
+			simple_pline = old_simple_pline;
+			state->pc = end;
+			this_noerrexit = 1;
+			return lastval;
+		    }
+		}
+	    }
+
 	    if (!(args = ecgetlist(state, *state->pc++, EC_DUPTOK, &htok))) {
 		state->pc = end;
 		simple_pline = old_simple_pline;
@@ -148,7 +262,11 @@ execfor(Estate state, int do_exec)
 			fflush(xtrerr);
 			val = mathevali(str);
 		    } else if (!ctok && cond_site) {
-			val = mathevali_cached(str, cond_site);
+			mnumber mn;
+			if (matheval_site(cond_site, &mn))
+			    val = (mn.type & MN_FLOAT) ? (zlong)mn.u.d : mn.u.l;
+			else
+			    val = mathevali_cached(str, cond_site);
 		    } else {
 			val = mathevali(str);
 		    }
@@ -210,9 +328,11 @@ execfor(Estate state, int do_exec)
 		fflush(xtrerr);
 	    }
 	    if (!errflag) {
-		if (!atok && adv_site && !isset(XTRACE))
-		    matheval_cached(str, adv_site);
-		else
+		if (!atok && adv_site && !isset(XTRACE)) {
+		    mnumber mn;
+		    if (!matheval_site(adv_site, &mn))
+			matheval_cached(str, adv_site);
+		} else
 		    matheval(str);
 	    }
 	}

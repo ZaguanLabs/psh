@@ -31,6 +31,7 @@ struct mathvalue;
 
 #include "zsh.mdh"
 #include "math.pro"
+#include "psh_pow10_table.h"
 
 #include <math.h>
 #include <fenv.h>
@@ -475,14 +476,14 @@ math_parse_plain_decimal(const char *sv, zlong *out)
  * radix, option edge case, unset/readonly/non-integer write, or division by
  * zero falls back cleanly to mathevall() without side effects.
  */
-#define MBC_SMALL_CACHE_SIZE  128
+#define MBC_SMALL_CACHE_SIZE  256
 #define MBC_SMALL_SRC         80
 #define MBC_SMALL_VARS        12
 #define MBC_SMALL_VARBUF      96
 #define MBC_SMALL_CONSTS      12
 #define MBC_SMALL_OPS         48
 
-#define MBC_LARGE_CACHE_SIZE  8
+#define MBC_LARGE_CACHE_SIZE  64
 #define MBC_LARGE_SRC         384
 #define MBC_LARGE_VARS        16
 #define MBC_LARGE_VARBUF      128
@@ -606,12 +607,15 @@ struct mbc_hdr {
     unsigned char nvars;
     unsigned char nconsts;
     unsigned char nops;
+    unsigned char param_mode; /* 1=int VM, 2=mixed VM */
+    int param_level;
     unsigned long epoch;
+    unsigned long param_gen;
 };
 
 static unsigned long mbc_slot_epoch_counter = 1;
 
-#define MBC_SITE_CACHE_SIZE 256
+#define MBC_SITE_CACHE_SIZE 512
 #define MBC_TIER_NONE  0
 #define MBC_TIER_SMALL 1
 #define MBC_TIER_LARGE 2
@@ -621,13 +625,9 @@ struct mbc_site_entry {
     Wordcode site;
     unsigned long gen;
     unsigned long bc_epoch;
-    unsigned long param_gen;
-    int param_level;
     unsigned char cprec;
     unsigned char tier;
     unsigned char slot;
-    unsigned char param_mode; /* 1=int VM, 2=mixed VM */
-    Param pms[MBC_MAX_VARS];
 };
 
 static void * PSH_COLD_NOINLINE
@@ -657,6 +657,7 @@ struct math_bc_small {
     char var_buf[MBC_SMALL_VARBUF];
     unsigned char var_off[MBC_SMALL_VARS];
     unsigned var_hash[MBC_SMALL_VARS];
+    Param pms[MBC_SMALL_VARS];
     union mbc_const consts[MBC_SMALL_CONSTS];
     unsigned short ops[MBC_SMALL_OPS + 1];
 };
@@ -667,6 +668,7 @@ struct math_bc_large {
     char var_buf[MBC_LARGE_VARBUF];
     unsigned char var_off[MBC_LARGE_VARS];
     unsigned var_hash[MBC_LARGE_VARS];
+    Param pms[MBC_LARGE_VARS];
     union mbc_const consts[MBC_LARGE_CONSTS];
     unsigned short ops[MBC_LARGE_OPS + 1];
 };
@@ -677,6 +679,7 @@ struct mbc_view {
     char *var_buf;
     unsigned char *var_off;
     unsigned *var_hash;
+    Param *pms;
     union mbc_const *consts;
     unsigned short *ops;
     unsigned short max_vars;
@@ -687,6 +690,8 @@ struct mbc_view {
 
 static struct math_bc_small *mbc_small;
 static struct math_bc_large *mbc_large;
+static unsigned char mbc_small_victim[MBC_SMALL_CACHE_SIZE >> 1];
+static unsigned char mbc_large_victim[MBC_LARGE_CACHE_SIZE >> 1];
 
 struct mbc_compile_ctx {
     struct mbc_view *vw;
@@ -705,7 +710,15 @@ struct mbc_compile_ctx {
     int failed;
 };
 
-static int math_lex_plain_float(const char **pp, double *out);
+static int psh_fast_parse_ufloat(const char **pp, double *out,
+				 int *round_sensitive);
+
+static inline int
+math_lex_plain_float(const char **pp, double *out)
+{
+    int rs = 0;
+    return psh_fast_parse_ufloat(pp, out, &rs);
+}
 
 static int
 mbc_emit(struct mbc_compile_ctx *ctx, unsigned op_code, unsigned arg)
@@ -829,69 +842,7 @@ mbc_lex_decimal(const char **pp, zlong *out)
 static int
 mbc_lex_float(const char **pp, double *out, int *round_sensitive)
 {
-    const char *start = *pp, *p = start;
-    zulong acc = 0, nz_acc = 0;
-    int sig_digits = 0, total_digits = 0, nz_frac = 0, frac_digits = 0;
-    int saved_errno, prev_except;
-    const char *q;
-    double dv;
-
-#ifdef PSH_MATH_LOCALE_OBJECT
-    if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
-	return 0;
-#endif
-
-    while ((unsigned char)(*p - '0') <= 9U) {
-	unsigned d = (unsigned)(*p - '0');
-	if (acc || d) {
-	    if (sig_digits <= 15) {
-		sig_digits++;
-		acc = acc * 10 + d;
-	    }
-	}
-	total_digits++;
-	p++;
-    }
-    if (*p != '.')
-	return 0;
-    p++;
-    nz_acc = acc;
-    while ((unsigned char)(*p - '0') <= 9U) {
-	unsigned d = (unsigned)(*p - '0');
-	frac_digits++;
-	if (d != 0)
-	    nz_frac = frac_digits;
-	total_digits++;
-	p++;
-    }
-    if (!total_digits || *p == '.' || *p == 'e' || *p == 'E' ||
-	*p == '_' || *p == '#')
-	return 0;
-
-    if (nz_frac == 0 && sig_digits <= 15) {
-	*pp = p;
-	*out = (double)nz_acc;
-	*round_sensitive = 0;
-	return 1;
-    }
-
-    if (psh_fegetround() != FE_TONEAREST)
-	return 0;
-#ifdef PSH_MATH_LOCALE_OBJECT
-    if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
-	return 0;
-#endif
-    saved_errno = errno;
-    prev_except = psh_fetestexcept(FE_ALL_EXCEPT);
-    q = start;
-    if (!math_lex_plain_float(&q, &dv) || q != p)
-	return 0;
-    if (errno != saved_errno || psh_fetestexcept(FE_ALL_EXCEPT) != prev_except)
-	return 0;
-    *pp = p;
-    *out = dv;
-    *round_sensitive = 1;
-    return 1;
+    return psh_fast_parse_ufloat(pp, out, round_sensitive);
 }
 
 static void
@@ -1533,6 +1484,8 @@ mbc_compile(struct mbc_view *vw, const char *s, unsigned len,
     bc->nconsts = 0;
     bc->nops = 0;
     bc->flags = 0;
+    bc->param_gen = 0;
+    bc->param_mode = 0;
     bc->epoch = ++mbc_slot_epoch_counter;
     memcpy(vw->src, s, len);
 
@@ -1662,6 +1615,7 @@ mbc_view_small(struct mbc_view *vw, unsigned slot)
     vw->var_buf = sm->var_buf;
     vw->var_off = sm->var_off;
     vw->var_hash = sm->var_hash;
+    vw->pms = sm->pms;
     vw->consts = sm->consts;
     vw->ops = sm->ops;
     vw->max_vars = MBC_SMALL_VARS;
@@ -1679,6 +1633,7 @@ mbc_view_large(struct mbc_view *vw, unsigned slot)
     vw->var_buf = lg->var_buf;
     vw->var_off = lg->var_off;
     vw->var_hash = lg->var_hash;
+    vw->pms = lg->pms;
     vw->consts = lg->consts;
     vw->ops = lg->ops;
     vw->max_vars = MBC_LARGE_VARS;
@@ -1774,10 +1729,14 @@ mbc_read_var_num(const struct mbc_view *vw, Param *pms, unsigned vi,
 	{
 	    int neg = 0;
 	    const char *sp = sv;
+	    while (*sp == ' ' || *sp == '\t')
+		sp++;
 	    if (*sp == '-') {
 		if (psh_fegetround() != FE_TONEAREST)
 		    return 0;
 		neg = 1;
+		sp++;
+	    } else if (*sp == '+') {
 		sp++;
 	    }
 	    if (math_lex_plain_float(&sp, &dv) && !*sp) {
@@ -1871,10 +1830,14 @@ mbc_parse_elem_num(const char *sv, mnumber *out)
 	return 1;
     }
     sp = sv;
+    while (*sp == ' ' || *sp == '\t')
+	sp++;
     if (*sp == '-') {
 	if (psh_fegetround() != FE_TONEAREST)
 	    return 0;
 	neg = 1;
+	sp++;
+    } else if (*sp == '+') {
 	sp++;
     }
     if (math_lex_plain_float(&sp, &dv) && !*sp) {
@@ -1891,11 +1854,11 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 {
     struct mbc_hdr *bc = vw->h;
     Param pms_buf[MBC_MAX_VARS];
-    int pms_cached = (se && se->param_gen == psh_param_struct_gen &&
-		      se->param_level == locallevel &&
-		      se->param_mode == 2 &&
+    int pms_cached = (bc->param_gen == psh_param_struct_gen &&
+		      bc->param_level == locallevel &&
+		      bc->param_mode == 2 &&
 		      !isset(WARNNESTEDVAR) && !isset(KSHARRAYS));
-    Param *pms = pms_cached ? se->pms : pms_buf;
+    Param *pms = pms_cached ? vw->pms : pms_buf;
     mnumber orig_nums[MBC_MAX_VARS];
     mnumber stk[MBC_STACK_SZ];
     int top = -1;
@@ -2327,7 +2290,7 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 	}
     }
 
-    if (!pms_cached && se && bc->nvars > 0 &&
+    if (!pms_cached && bc->nvars > 0 &&
 	!isset(WARNNESTEDVAR) && !isset(KSHARRAYS)) {
 	int can_cache = 1;
 	for (vi = 0; vi < bc->nvars; vi++) {
@@ -2344,10 +2307,10 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 	}
 	if (can_cache) {
 	    for (vi = 0; vi < bc->nvars; vi++)
-		se->pms[vi] = pms[vi];
-	    se->param_gen = psh_param_struct_gen;
-	    se->param_level = locallevel;
-	    se->param_mode = 2;
+		vw->pms[vi] = pms[vi];
+	    bc->param_gen = psh_param_struct_gen;
+	    bc->param_level = locallevel;
+	    bc->param_mode = 2;
 	}
     }
 
@@ -2370,10 +2333,9 @@ fallback:
     }
     if (demote) {
 	bc->valid = 2;
-	if (se) {
+	bc->param_gen = 0;
+	if (se)
 	    se->tier = MBC_TIER_NEG;
-	    se->param_gen = 0;
-	}
     }
     unqueue_signals();
     return 0;
@@ -2387,11 +2349,11 @@ mbc_exec_vm(const struct mbc_view *vw, struct mbc_site_entry *se, mnumber *out)
 {
     struct mbc_hdr *bc = vw->h;
     Param pms_buf[MBC_MAX_VARS];
-    int pms_cached = (se && se->param_gen == psh_param_struct_gen &&
-		      se->param_level == locallevel &&
-		      se->param_mode == 1 &&
+    int pms_cached = (bc->param_gen == psh_param_struct_gen &&
+		      bc->param_level == locallevel &&
+		      bc->param_mode == 1 &&
 		      !isset(WARNNESTEDVAR) && !isset(KSHARRAYS));
-    Param *pms = pms_cached ? se->pms : pms_buf;
+    Param *pms = pms_cached ? vw->pms : pms_buf;
     zlong orig_vals[MBC_MAX_VARS];
     zlong stk[MBC_STACK_SZ];
     int top = -1;
@@ -2821,7 +2783,7 @@ L_HALT:
     }
 #endif
 
-    if (!pms_cached && se && bc->nvars > 0 &&
+    if (!pms_cached && bc->nvars > 0 &&
 	!isset(WARNNESTEDVAR) && !isset(KSHARRAYS)) {
 	int can_cache = 1;
 	for (vi = 0; vi < bc->nvars; vi++) {
@@ -2836,10 +2798,10 @@ L_HALT:
 	}
 	if (can_cache) {
 	    for (vi = 0; vi < bc->nvars; vi++)
-		se->pms[vi] = pms[vi];
-	    se->param_gen = psh_param_struct_gen;
-	    se->param_level = locallevel;
-	    se->param_mode = 1;
+		vw->pms[vi] = pms[vi];
+	    bc->param_gen = psh_param_struct_gen;
+	    bc->param_level = locallevel;
+	    bc->param_mode = 1;
 	}
     }
 
@@ -2861,17 +2823,15 @@ fallback:
     if ((demote || promote_mixed) && !wrote) {
 	/* Upgrade cleanly to mixed int/float VM before demoting. */
 	bc->flags |= MBC_F_MIXED;
-	if (se)
-	    se->param_gen = 0;
+	bc->param_gen = 0;
 	unqueue_signals();
 	return mbc_exec_vm_mixed(vw, se, out);
     }
     if (demote) {
 	bc->valid = 2;
-	if (se) {
+	bc->param_gen = 0;
+	if (se)
 	    se->tier = MBC_TIER_NEG;
-	    se->param_gen = 0;
-	}
     }
     unqueue_signals();
     return 0;
@@ -2976,32 +2936,91 @@ slow_hash:
     if (!len)
 	return 0;
 
-    if (len <= MBC_SMALL_SRC) {
-	if (!mbc_small) {
-	    mbc_small = (struct math_bc_small *)
-		psh_lazy_calloc(MBC_SMALL_CACHE_SIZE, sizeof(*mbc_small));
-	    if (!mbc_small)
-		return 0;
+    {
+	int hit = 0;
+	if (len <= MBC_SMALL_SRC) {
+	    unsigned set, base;
+	    if (!mbc_small) {
+		mbc_small = (struct math_bc_small *)
+		    psh_lazy_calloc(MBC_SMALL_CACHE_SIZE, sizeof(*mbc_small));
+		if (!mbc_small)
+		    return 0;
+	    }
+	    tier = MBC_TIER_SMALL;
+	    set = (h ^ (h >> 8)) & ((MBC_SMALL_CACHE_SIZE >> 1) - 1);
+	    base = set << 1;
+	    if (mbc_small[base].h.valid &&
+		mbc_small[base].h.src_len == (unsigned short)len &&
+		mbc_small[base].h.hash == h &&
+		mbc_small[base].h.cprec == (unsigned char)cprec &&
+		memcmp(mbc_small[base].src, s, len) == 0) {
+		slot = base;
+		hit = 1;
+	    } else if (mbc_small[base + 1].h.valid &&
+		       mbc_small[base + 1].h.src_len == (unsigned short)len &&
+		       mbc_small[base + 1].h.hash == h &&
+		       mbc_small[base + 1].h.cprec == (unsigned char)cprec &&
+		       memcmp(mbc_small[base + 1].src, s, len) == 0) {
+		slot = base + 1;
+		hit = 1;
+	    } else if (!mbc_small[base].h.valid) {
+		slot = base;
+	    } else if (!mbc_small[base + 1].h.valid) {
+		slot = base + 1;
+	    } else {
+		unsigned v = mbc_small_victim[set] ^= 1;
+		slot = base + v;
+	    }
+	    mbc_view_small(&vw, slot);
+	} else {
+	    unsigned set, base;
+	    if (!mbc_large) {
+		mbc_large = (struct math_bc_large *)
+		    psh_lazy_calloc(MBC_LARGE_CACHE_SIZE, sizeof(*mbc_large));
+		if (!mbc_large)
+		    return 0;
+	    }
+	    tier = MBC_TIER_LARGE;
+	    set = (h ^ (h >> 5)) & ((MBC_LARGE_CACHE_SIZE >> 1) - 1);
+	    base = set << 1;
+	    if (mbc_large[base].h.valid &&
+		mbc_large[base].h.src_len == (unsigned short)len &&
+		mbc_large[base].h.hash == h &&
+		mbc_large[base].h.cprec == (unsigned char)cprec &&
+		memcmp(mbc_large[base].src, s, len) == 0) {
+		slot = base;
+		hit = 1;
+	    } else if (mbc_large[base + 1].h.valid &&
+		       mbc_large[base + 1].h.src_len == (unsigned short)len &&
+		       mbc_large[base + 1].h.hash == h &&
+		       mbc_large[base + 1].h.cprec == (unsigned char)cprec &&
+		       memcmp(mbc_large[base + 1].src, s, len) == 0) {
+		slot = base + 1;
+		hit = 1;
+	    } else if (!mbc_large[base].h.valid) {
+		slot = base;
+	    } else if (!mbc_large[base + 1].h.valid) {
+		slot = base + 1;
+	    } else {
+		unsigned v = mbc_large_victim[set] ^= 1;
+		slot = base + v;
+	    }
+	    mbc_view_large(&vw, slot);
 	}
-	tier = MBC_TIER_SMALL;
-	slot = (h ^ (h >> 7)) & (MBC_SMALL_CACHE_SIZE - 1);
-	mbc_view_small(&vw, slot);
-    } else {
-	if (!mbc_large) {
-	    mbc_large = (struct math_bc_large *)
-		psh_lazy_calloc(MBC_LARGE_CACHE_SIZE, sizeof(*mbc_large));
-	    if (!mbc_large)
-		return 0;
-	}
-	tier = MBC_TIER_LARGE;
-	slot = (h ^ (h >> 3)) & (MBC_LARGE_CACHE_SIZE - 1);
-	mbc_view_large(&vw, slot);
-    }
-    bc = vw.h;
+	bc = vw.h;
 
-    if (!(bc->valid && bc->src_len == (unsigned short)len && bc->hash == h &&
-	  bc->cprec == (unsigned char)cprec && memcmp(vw.src, s, len) == 0)) {
-	if (!mbc_compile(&vw, s, len, h, cprec)) {
+	if (!hit) {
+	    if (!mbc_compile(&vw, s, len, h, cprec)) {
+		if (se) {
+		    se->site = site;
+		    se->gen = psh_eprog_gen;
+		    se->bc_epoch = 0;
+		    se->cprec = (unsigned char)cprec;
+		    se->tier = MBC_TIER_NEG;
+		}
+		return 0;
+	    }
+	} else if (bc->valid != 1) {
 	    if (se) {
 		se->site = site;
 		se->gen = psh_eprog_gen;
@@ -3011,22 +3030,12 @@ slow_hash:
 	    }
 	    return 0;
 	}
-    } else if (bc->valid != 1) {
-	if (se) {
-	    se->site = site;
-	    se->gen = psh_eprog_gen;
-	    se->bc_epoch = 0;
-	    se->cprec = (unsigned char)cprec;
-	    se->tier = MBC_TIER_NEG;
-	}
-	return 0;
     }
 
     if (se) {
 	se->site = site;
 	se->gen = psh_eprog_gen;
 	se->bc_epoch = bc->epoch;
-	se->param_gen = 0;
 	se->cprec = (unsigned char)cprec;
 	se->tier = tier;
 	se->slot = (unsigned char)slot;
@@ -3090,38 +3099,35 @@ matheval_site(Wordcode site, mnumber *out)
 }
 
 /*
- * Fast exact decimal float parser:
- * 1) Integer-valued floats with <=15 significant digits (e.g. 0.0, 17.0, 29.0)
- *    convert directly via (double)acc with zero rounding-mode dependence and
- *    zero FP exceptions.
- * 2) Non-integer plain decimal floats (e.g. 0.016, 1.2, 0.70, <=23 bytes) use
- *    a bounded 64-entry static-BSS cache (2 KiB) keyed by (text, len,
- *    fegetround()), populated via math_strtod() only when no FP exception or
- *    errno change occurs.  Honors thread-local uselocale() by falling back
- *    whenever a non-global thread locale is active.
+ * Fast exact IEEE-754 binary64 decimal float parser (Clinger + Eisel-Lemire):
+ * 1) Zero and integer-valued floats with <=15 significant digits (e.g. 0.0,
+ *    17.0) convert directly via (double)sig with zero rounding-mode dependence.
+ * 2) Under FE_TONEAREST, Clinger's exact single-rounding double path handles
+ *    sig <= 2^53-1 and -22 <= exp10 <= 22 in one IEEE-754 op, and the 128-bit
+ *    Eisel-Lemire algorithm handles 1..19 significant digits across normal
+ *    exponents [-325, +325] (including scientific notation) with zero heap
+ *    allocations and zero glibc strtod_l / str_to_mpn overhead.
+ * 3) Rare halfway ambiguities, >19 significant digits, subnormals, overflows,
+ *    and non-FE_TONEAREST modes return 0 to fall back cleanly to math_strtod().
  */
-#define PSH_FCACHE_SIZE 64
-#define PSH_FCACHE_MAXLEN 23
-
-struct psh_float_entry {
-    unsigned hash;
-    unsigned char len;
-    unsigned char rmode;
-    unsigned char valid;
-    char text[PSH_FCACHE_MAXLEN + 1];
-    double val;
+static const double psh_pow10_exact[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
-static struct psh_float_entry *psh_float_cache;
 static double math_strtod(char *text, char **end);
 
 static int
-math_lex_plain_float(const char **pp, double *out)
+psh_fast_parse_ufloat(const char **pp, double *out, int *round_sensitive)
 {
-    const char *start = *pp, *p = start;
-    zulong acc = 0, nz_acc = 0;
-    int sig_digits = 0, total_digits = 0, nz_frac = 0, frac_digits = 0;
-    size_t len;
+    const char *p = *pp;
+    uint64_t sig = 0;
+    int sig_digits = 0;
+    int total_digits = 0;
+    int exp10 = 0;
+    int saw_dot = 0;
+    int saw_exp = 0;
+    int truncated = 0;
 
 #ifdef PSH_MATH_LOCALE_OBJECT
     if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
@@ -3130,98 +3136,140 @@ math_lex_plain_float(const char **pp, double *out)
 
     while ((unsigned char)(*p - '0') <= 9U) {
 	unsigned d = (unsigned)(*p - '0');
-	if (acc || d) {
-	    if (sig_digits <= 15)
+	total_digits++;
+	if (sig || d) {
+	    if (sig_digits < 19) {
+		sig = sig * 10ULL + d;
 		sig_digits++;
-	    if (sig_digits <= 15)
-		acc = acc * 10 + d;
+	    } else {
+		if (exp10 < 100000)
+		    exp10++;
+		if (d)
+		    truncated = 1;
+	    }
 	}
-	total_digits++;
 	p++;
     }
-    if (*p != '.')
+    if (*p == '.') {
+	saw_dot = 1;
+	p++;
+	while ((unsigned char)(*p - '0') <= 9U) {
+	    unsigned d = (unsigned)(*p - '0');
+	    total_digits++;
+	    if (sig_digits < 19) {
+		if (sig || d) {
+		    sig = sig * 10ULL + d;
+		    sig_digits++;
+		}
+		if (exp10 > -100000)
+		    exp10--;
+	    } else if (d) {
+		truncated = 1;
+	    }
+	    p++;
+	}
+    }
+    if (!total_digits)
 	return 0;
-    p++;
-    nz_acc = acc;
-    while ((unsigned char)(*p - '0') <= 9U) {
-	unsigned d = (unsigned)(*p - '0');
-	frac_digits++;
-	if (d != 0)
-	    nz_frac = frac_digits;
-	total_digits++;
-	p++;
+    if (*p == 'e' || *p == 'E') {
+	const char *ep = p + 1;
+	int eneg = 0;
+	int eval = 0;
+	int edigits = 0;
+	if (*ep == '+' || *ep == '-') {
+	    eneg = (*ep == '-');
+	    ep++;
+	}
+	while ((unsigned char)(*ep - '0') <= 9U) {
+	    if (eval < 10000)
+		eval = eval * 10 + (*ep - '0');
+	    edigits++;
+	    ep++;
+	}
+	if (!edigits)
+	    return 0;
+	saw_exp = 1;
+	exp10 += eneg ? -eval : eval;
+	p = ep;
     }
-    if (!total_digits || *p == '.' || *p == 'e' || *p == 'E' ||
-	*p == '_' || *p == '#')
+    if (!saw_dot && !saw_exp)
+	return 0;
+    if (*p == '.' || *p == '_' || *p == '#')
 	return 0;
 
-    if (nz_frac == 0 && sig_digits <= 15) {
+    if (sig == 0) {
 	*pp = p;
-	*out = (double)nz_acc;
+	*out = 0.0;
+	*round_sensitive = 0;
+	return 1;
+    }
+    if (truncated)
+	return 0;
+
+    /* Exact integer value: independent of rounding mode */
+    if (exp10 == 0 && sig <= 9007199254740991ULL) {
+	*pp = p;
+	*out = (double)sig;
+	*round_sensitive = 0;
 	return 1;
     }
 
-    len = (size_t)(p - start);
-    if (len > PSH_FCACHE_MAXLEN)
+    if (psh_fegetround() != FE_TONEAREST)
 	return 0;
+    *round_sensitive = 1;
 
-    {
-	unsigned h = 2166136261U;
-	int rmode = psh_fegetround();
-	unsigned char rm_tag = (unsigned char)((rmode == FE_TONEAREST) ? 0 :
-					       (rmode == FE_DOWNWARD)  ? 1 :
-					       (rmode == FE_UPWARD)    ? 2 :
-					       (rmode == FE_TOWARDZERO)? 3 : 4);
-	size_t i;
-	struct psh_float_entry *fe;
+    /* Fast path 1: Clinger exact single-rounding double arithmetic */
+    if (sig <= 9007199254740991ULL && exp10 >= -22 && exp10 <= 22) {
+	*pp = p;
+	*out = (exp10 >= 0) ? ((double)sig * psh_pow10_exact[exp10])
+			    : ((double)sig / psh_pow10_exact[-exp10]);
+	return 1;
+    }
 
-	if (rm_tag == 4)
+#if defined(__SIZEOF_INT128__)
+    /* Fast path 2: Eisel-Lemire 128-bit exact binary64 conversion */
+    if (exp10 >= PSH_POW10_QMIN && exp10 <= PSH_POW10_QMAX) {
+	const struct psh_pow10_entry *ent =
+	    &psh_pow10_tab[exp10 - PSH_POW10_QMIN];
+	int lz = __builtin_clzll(sig);
+	uint64_t norm = sig << lz;
+	unsigned __int128 prod_hi = (unsigned __int128)norm * ent->hi;
+	unsigned __int128 prod_lo = (unsigned __int128)norm * ent->lo;
+	unsigned __int128 upper = prod_hi + (prod_lo >> 64);
+	int msb = (int)(upper >> 127);
+	uint64_t hi64 = (uint64_t)(upper >> 64);
+	uint64_t lo64 = (uint64_t)upper;
+	unsigned hi_rem_bits = (unsigned)(9 + msb);
+	uint64_t hi_mask = (1ULL << hi_rem_bits) - 1ULL;
+	uint64_t hi_rem = hi64 & hi_mask;
+
+	if ((hi_rem == 0 && lo64 == 0) ||
+	    (hi_rem == hi_mask && lo64 >= UINT64_MAX - 1ULL))
 	    return 0;
-	if (!psh_float_cache) {
-	    psh_float_cache = (struct psh_float_entry *)
-		psh_lazy_calloc(PSH_FCACHE_SIZE, sizeof(*psh_float_cache));
-	    if (!psh_float_cache)
-		return 0;
-	}
-	for (i = 0; i < len; i++)
-	    h = (h ^ (unsigned char)start[i]) * 16777619U;
-	fe = &psh_float_cache[(h ^ (unsigned)rm_tag ^ (h >> 6)) &
-			      (PSH_FCACHE_SIZE - 1)];
-	if (fe->valid && fe->len == (unsigned char)len &&
-	    fe->rmode == rm_tag && fe->hash == h &&
-	    memcmp(fe->text, start, len) == 0) {
-	    *pp = p;
-	    *out = fe->val;
-	    return 1;
-	}
 
 	{
-	    char buf[PSH_FCACHE_MAXLEN + 1];
-	    char *endp = NULL;
-	    int saved_errno = errno;
-	    int prev_except = psh_fetestexcept(FE_ALL_EXCEPT);
-	    double dv;
-
-	    memcpy(buf, start, len);
-	    buf[len] = '\0';
-	    dv = math_strtod(buf, &endp);
-	    if (endp != buf + len)
-		return 0;
-	    if (errno == saved_errno &&
-		psh_fetestexcept(FE_ALL_EXCEPT) == prev_except) {
-		fe->hash = h;
-		fe->len = (unsigned char)len;
-		fe->rmode = rm_tag;
-		memcpy(fe->text, start, len);
-		fe->text[len] = '\0';
-		fe->val = dv;
-		fe->valid = 1;
+	    uint64_t sig54 = hi64 >> hi_rem_bits;
+	    uint64_t sig53 = (sig54 >> 1) + (sig54 & 1ULL);
+	    int biased_exp = (int)ent->p2 + 1086 + msb - lz;
+	    if (sig53 == (1ULL << 53)) {
+		sig53 >>= 1;
+		biased_exp++;
 	    }
-	    *pp = p;
-	    *out = dv;
-	    return 1;
+	    if (biased_exp <= 0 || biased_exp >= 2047)
+		return 0;
+	    {
+		uint64_t bits = ((uint64_t)biased_exp << 52) |
+				(sig53 & ((1ULL << 52) - 1ULL));
+		double dv;
+		memcpy(&dv, &bits, sizeof(dv));
+		*pp = p;
+		*out = dv;
+		return 1;
+	    }
 	}
     }
+#endif
+    return 0;
 }
 
 /*
@@ -5096,33 +5144,96 @@ psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
 	b->failed = 1;
 	return 0;
     }
-    if ((b->vw.h->flags & MBC_F_MIXED) || b->vw.h->arr_mask || b->vw.h->func_mask) {
+    if (b->vw.h->func_mask) {
 	b->failed = 1;
 	return 0;
     }
+    if (b->vw.h->arr_mask)
+	b->vw.h->flags |= MBC_F_MIXED;
     {
 	unsigned k;
 	for (k = start_op; k < b->vw.h->nops; k++) {
 	    unsigned op = b->vw.ops[k] >> 8;
-	    if (op == MBC_POWER || op == MBC_PUSH_FCONST ||
-		op == MBC_LOAD_ARR || op == MBC_CALL_FUNC) {
+	    if (op == MBC_POWER || op == MBC_CALL_FUNC) {
 		b->failed = 1;
 		return 0;
 	    }
-	    if (op == MBC_DIV || op == MBC_MOD ||
-		op == MBC_C_DIV || op == MBC_C_MOD) {
-		/* Allow only provably non-zero constant divisors so division
-		 * by zero cannot occur mid-loop with different error recovery. */
-		if (k <= start_op || (b->vw.ops[k - 1] >> 8) != MBC_PUSH_CONST ||
-		    b->vw.consts[b->vw.ops[k - 1] & 0xffU].l == 0) {
-		    b->failed = 1;
-		    return 0;
-		}
-	    }
+	    if (op == MBC_PUSH_FCONST || op == MBC_LOAD_ARR)
+		b->vw.h->flags |= MBC_F_MIXED;
 	}
     }
     b->var_used = ctx.var_used;
     return 1;
+}
+
+static int
+psh_lvm_compile_cond_operand(struct psh_lvm_builder *b, Eprog prog, wordcode wc)
+{
+    char sbuf[4];
+    const char *raw = psh_lvm_decode_str(prog->strs, wc, sbuf);
+    if (!(wc & 1)) {
+	/* Plain signed integer literal */
+	const char *p = raw;
+	int neg = 0, dig = 0;
+	zlong v = 0;
+	struct mbc_compile_ctx tmp;
+	int ci;
+	if (*p == '-') { neg = 1; p++; }
+	else if (*p == '+') p++;
+	while ((unsigned char)(*p - '0') <= 9U && dig < 18) {
+	    v = v * 10 + (*p - '0');
+	    p++; dig++;
+	}
+	if (*p != '\0' || dig == 0)
+	    return 0;
+	if (neg) v = -v;
+	tmp.vw = &b->vw;
+	tmp.failed = 0;
+	ci = mbc_add_const(&tmp, v);
+	if (tmp.failed) { b->failed = 1; return 0; }
+	psh_lvm_emit(b, MBC_PUSH_CONST, (unsigned)ci);
+	return !b->failed;
+    }
+    /* Simple $var / ${var} / "$var" / "${var}" */
+    {
+	const char *p = raw;
+	int quoted = 0, inbrace = 0;
+	const char *idbeg;
+	size_t idlen;
+	struct mbc_compile_ctx tmp;
+	int vi;
+
+	if (*p == Dnull) { quoted = 1; p++; }
+	if (*p != (quoted ? Qstring : String))
+	    return 0;
+	p++;
+	if (*p == Inbrace) { inbrace = 1; p++; }
+	if (!((unsigned char)*p <= 0x7f &&
+	      (typtab[(unsigned char)*p] & IIDENT) && !idigit(*p)))
+	    return 0;
+	idbeg = p;
+	do { p++; } while ((unsigned char)*p <= 0x7f &&
+			   (typtab[(unsigned char)*p] & IIDENT));
+	idlen = (size_t)(p - idbeg);
+	if (inbrace) {
+	    if (*p != Outbrace) return 0;
+	    p++;
+	}
+	if (quoted) {
+	    if (*p != Dnull) return 0;
+	    p++;
+	}
+	if (*p != '\0')
+	    return 0;
+	tmp.vw = &b->vw;
+	tmp.var_used = b->var_used;
+	tmp.failed = 0;
+	vi = mbc_add_var(&tmp, idbeg, idlen);
+	if (vi < 0 || tmp.failed) { b->failed = 1; return 0; }
+	b->var_used = tmp.var_used;
+	psh_lvm_emit(b, MBC_LOAD_VAR, (unsigned)vi);
+	return !b->failed;
+    }
 }
 
 static int psh_lvm_compile_list(struct psh_lvm_builder *b, Eprog prog,
@@ -5152,6 +5263,32 @@ psh_lvm_compile_cmd(struct psh_lvm_builder *b, Eprog prog, Wordcode cmd_pc,
 	expr = psh_lvm_decode_str(prog->strs, awc, sbuf);
 	if (!psh_lvm_compile_expr(b, expr))
 	    return 0;
+	if (!want_cond)
+	    psh_lvm_emit(b, LVM_SET_STATUS, 0);
+	return !b->failed;
+    }
+
+    if (wc == WC_COND) {
+	int ctype = WC_COND_TYPE(code);
+	unsigned cmp_op;
+	if (ctype < COND_EQ || ctype > COND_GE) {
+	    b->failed = 1;
+	    return 0;
+	}
+	if (!psh_lvm_compile_cond_operand(b, prog, cmd_pc[0]) ||
+	    !psh_lvm_compile_cond_operand(b, prog, cmd_pc[1])) {
+	    b->failed = 1;
+	    return 0;
+	}
+	switch (ctype) {
+	case COND_EQ: cmp_op = MBC_DEQ; break;
+	case COND_NE: cmp_op = MBC_NEQ; break;
+	case COND_LT: cmp_op = MBC_LES; break;
+	case COND_GT: cmp_op = MBC_GRE; break;
+	case COND_LE: cmp_op = MBC_LEQ; break;
+	default:      cmp_op = MBC_GEQ; break;
+	}
+	psh_lvm_emit(b, cmp_op, 0);
 	if (!want_cond)
 	    psh_lvm_emit(b, LVM_SET_STATUS, 0);
 	return !b->failed;
@@ -5644,16 +5781,38 @@ psh_lvm_run_int(const struct psh_lvm_entry *e)
     for (i = 0; i < nvars; i++) {
 	Param pm = mbc_lookup_param(e->var_buf + e->var_off[i], e->var_hash[i]);
 	if (wmask & (1U << i)) {
-	    if (!mbc_is_writable_int(pm))
+	    if (!mbc_is_writable_int(pm)) {
+		if (mbc_is_writable_num(pm) == 2)
+		    return -1; /* float target -> try mixed Loop VM */
 		return 0;
+	    }
+	    pms[i] = pm;
+	    regs[i] = pm->u.val;
 	} else {
-	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)) ||
-		PM_TYPE(pm->node.flags) != PM_INTEGER ||
-		pm->gsu.i != &stdinteger_gsu)
+	    int pmt;
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)))
 		return 0;
+	    pmt = PM_TYPE(pm->node.flags);
+	    if (pmt == PM_INTEGER && pm->gsu.i == &stdinteger_gsu) {
+		pms[i] = pm;
+		regs[i] = pm->u.val;
+	    } else if (pmt == PM_SCALAR && pm->gsu.s == &stdscalar_gsu) {
+		const char *sv = pm->u.str;
+		if (!sv || !*sv) {
+		    pms[i] = pm;
+		    regs[i] = 0;
+		} else if (math_parse_plain_decimal(sv, &regs[i])) {
+		    pms[i] = pm;
+		} else {
+		    return -1; /* may be float scalar -> try mixed Loop VM */
+		}
+	    } else if ((pmt == PM_FFLOAT || pmt == PM_EFLOAT) &&
+		       pm->gsu.f == &stdfloat_gsu) {
+		return -1;
+	    } else {
+		return 0;
+	    }
 	}
-	pms[i] = pm;
-	regs[i] = pm->u.val;
     }
 
 #ifdef __GNUC__
@@ -5957,6 +6116,539 @@ psh_lvm_run_int(const struct psh_lvm_entry *e)
 #endif
 }
 
+/* Phase E2 mixed int/float + read-only array Loop VM. */
+static int
+psh_lvm_run_mixed(const struct psh_lvm_entry *e)
+{
+    Param pms[PSH_LVM_MAX_VARS];
+    unsigned char vkind[PSH_LVM_MAX_VARS]; /* 1=int, 2=float, 3=arr */
+    mnumber regs[PSH_LVM_MAX_VARS];
+    char **arrs[PSH_LVM_MAX_VARS];
+    size_t arr_lens[PSH_LVM_MAX_VARS];
+    mnumber stk[128];
+    int sp = 0;
+    const unsigned short *ops = e->ops;
+    const union mbc_const *consts = e->consts;
+    unsigned nvars = e->h.nvars;
+    unsigned wmask = e->h.write_mask;
+    unsigned amask = e->h.arr_mask;
+    unsigned i;
+    int last_status = 0;
+    unsigned int tick = 0;
+    const unsigned short *ip = ops;
+
+    if (e->h.const_fmask) {
+#ifdef PSH_MATH_LOCALE_OBJECT
+	if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
+	    return 0;
+#endif
+	if ((e->h.flags & MBC_F_FROUND_NEAREST) &&
+	    psh_fegetround() != FE_TONEAREST)
+	    return 0;
+    }
+    if (amask && isset(KSHARRAYS))
+	return 0;
+
+    for (i = 0; i < nvars; i++) {
+	Param pm = mbc_lookup_param(e->var_buf + e->var_off[i], e->var_hash[i]);
+	arrs[i] = NULL;
+	arr_lens[i] = 0;
+	if (amask & (1U << i)) {
+	    if (!pm || PM_TYPE(pm->node.flags) != PM_ARRAY ||
+		pm->gsu.a != &stdarray_gsu ||
+		(pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|PM_TIED)))
+		return 0;
+	    pms[i] = pm;
+	    vkind[i] = 3;
+	    arrs[i] = pm->u.arr;
+	    arr_lens[i] = arrs[i] ? (size_t)arrlen(arrs[i]) : 0;
+	} else if (wmask & (1U << i)) {
+	    int k = mbc_is_writable_num(pm);
+	    if (!k)
+		return 0;
+	    pms[i] = pm;
+	    vkind[i] = (unsigned char)k;
+	    if (k == 1) {
+		regs[i].type = MN_INTEGER;
+		regs[i].u.l = pm->u.val;
+	    } else {
+		regs[i].type = MN_FLOAT;
+		regs[i].u.d = pm->u.dval;
+	    }
+	} else {
+	    int pmt;
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)))
+		return 0;
+	    pmt = PM_TYPE(pm->node.flags);
+	    if (pmt == PM_INTEGER && pm->gsu.i == &stdinteger_gsu) {
+		pms[i] = pm;
+		vkind[i] = 1;
+		regs[i].type = MN_INTEGER;
+		regs[i].u.l = pm->u.val;
+	    } else if ((pmt == PM_FFLOAT || pmt == PM_EFLOAT) &&
+		       pm->gsu.f == &stdfloat_gsu) {
+		pms[i] = pm;
+		vkind[i] = 2;
+		regs[i].type = MN_FLOAT;
+		regs[i].u.d = pm->u.dval;
+	    } else if (pmt == PM_SCALAR && pm->gsu.s == &stdscalar_gsu) {
+		if (!mbc_parse_elem_num(pm->u.str, &regs[i]))
+		    return 0;
+		pms[i] = pm;
+		vkind[i] = (regs[i].type == MN_INTEGER) ? 1 : 2;
+	    } else {
+		return 0;
+	    }
+	}
+    }
+
+#define LVM_FLUSH_REGS() do { \
+    unsigned _fi; \
+    for (_fi = 0; _fi < nvars; _fi++) { \
+	if (wmask & (1U << _fi)) { \
+	    if (vkind[_fi] == 1) pms[_fi]->u.val = regs[_fi].u.l; \
+	    else pms[_fi]->u.dval = regs[_fi].u.d; \
+	} \
+    } \
+} while (0)
+
+#define LVM_STORE_REG(idx, val) do { \
+    mnumber _v = (val); \
+    if (vkind[idx] == 1) { \
+	regs[idx].type = MN_INTEGER; \
+	regs[idx].u.l = (_v.type == MN_INTEGER) ? _v.u.l : (zlong)_v.u.d; \
+    } else { \
+	regs[idx].type = MN_FLOAT; \
+	regs[idx].u.d = (_v.type == MN_INTEGER) ? (double)_v.u.l : _v.u.d; \
+    } \
+} while (0)
+
+    for (;;) {
+	unsigned short ins = *ip++;
+	unsigned op = ins >> 8;
+	unsigned arg = ins & 0xffU;
+
+	switch (op) {
+	case MBC_HALT:
+	    LVM_FLUSH_REGS();
+	    lastval = last_status;
+	    return 1;
+	case MBC_PUSH_CONST:
+	    stk[sp].type = MN_INTEGER;
+	    stk[sp++].u.l = consts[arg].l;
+	    break;
+	case MBC_PUSH_FCONST:
+	    stk[sp].type = MN_FLOAT;
+	    stk[sp++].u.d = consts[arg].d;
+	    break;
+	case MBC_LOAD_VAR:
+	    stk[sp++] = regs[arg];
+	    break;
+	case MBC_STORE_VAR:
+	    LVM_STORE_REG(arg, stk[sp - 1]);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	case MBC_PREINC:
+	    if (vkind[arg] == 1) regs[arg].u.l = (zlong)((zulong)regs[arg].u.l + 1);
+	    else regs[arg].u.d += 1.0;
+	    stk[sp++] = regs[arg];
+	    break;
+	case MBC_PREDEC:
+	    if (vkind[arg] == 1) regs[arg].u.l = (zlong)((zulong)regs[arg].u.l - 1);
+	    else regs[arg].u.d -= 1.0;
+	    stk[sp++] = regs[arg];
+	    break;
+	case MBC_POSTINC:
+	    stk[sp++] = regs[arg];
+	    if (vkind[arg] == 1) regs[arg].u.l = (zlong)((zulong)regs[arg].u.l + 1);
+	    else regs[arg].u.d += 1.0;
+	    break;
+	case MBC_POSTDEC:
+	    stk[sp++] = regs[arg];
+	    if (vkind[arg] == 1) regs[arg].u.l = (zlong)((zulong)regs[arg].u.l - 1);
+	    else regs[arg].u.d -= 1.0;
+	    break;
+	case MBC_C_ADD: {
+	    mnumber rhs = stk[sp - 1], res;
+	    if (regs[arg].type == MN_INTEGER && rhs.type == MN_INTEGER) {
+		res.type = MN_INTEGER;
+		res.u.l = (zlong)((zulong)regs[arg].u.l + (zulong)rhs.u.l);
+	    } else {
+		double a = (regs[arg].type == MN_INTEGER) ? (double)regs[arg].u.l : regs[arg].u.d;
+		double b = (rhs.type == MN_INTEGER) ? (double)rhs.u.l : rhs.u.d;
+		res.type = MN_FLOAT;
+		res.u.d = a + b;
+	    }
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_C_SUB: {
+	    mnumber rhs = stk[sp - 1], res;
+	    if (regs[arg].type == MN_INTEGER && rhs.type == MN_INTEGER) {
+		res.type = MN_INTEGER;
+		res.u.l = (zlong)((zulong)regs[arg].u.l - (zulong)rhs.u.l);
+	    } else {
+		double a = (regs[arg].type == MN_INTEGER) ? (double)regs[arg].u.l : regs[arg].u.d;
+		double b = (rhs.type == MN_INTEGER) ? (double)rhs.u.l : rhs.u.d;
+		res.type = MN_FLOAT;
+		res.u.d = a - b;
+	    }
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_C_MUL: {
+	    mnumber rhs = stk[sp - 1], res;
+	    if (regs[arg].type == MN_INTEGER && rhs.type == MN_INTEGER) {
+		res.type = MN_INTEGER;
+		res.u.l = (zlong)((zulong)regs[arg].u.l * (zulong)rhs.u.l);
+	    } else {
+		double a = (regs[arg].type == MN_INTEGER) ? (double)regs[arg].u.l : regs[arg].u.d;
+		double b = (rhs.type == MN_INTEGER) ? (double)rhs.u.l : rhs.u.d;
+		res.type = MN_FLOAT;
+		res.u.d = a * b;
+	    }
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_C_DIV: {
+	    mnumber rhs = stk[sp - 1], res;
+	    if (regs[arg].type == MN_INTEGER && rhs.type == MN_INTEGER) {
+		if (rhs.u.l == 0) goto lm_divzero;
+		res.type = MN_INTEGER;
+		res.u.l = (rhs.u.l == -1) ? (zlong)(-(zulong)regs[arg].u.l) : (regs[arg].u.l / rhs.u.l);
+	    } else {
+		double a = (regs[arg].type == MN_INTEGER) ? (double)regs[arg].u.l : regs[arg].u.d;
+		double b = (rhs.type == MN_INTEGER) ? (double)rhs.u.l : rhs.u.d;
+		if (b == 0.0) goto lm_divzero;
+		res.type = MN_FLOAT;
+		res.u.d = a / b;
+	    }
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_C_MOD: {
+	    mnumber rhs = stk[sp - 1], res;
+	    if (regs[arg].type == MN_INTEGER && rhs.type == MN_INTEGER) {
+		if (rhs.u.l == 0) goto lm_divzero;
+		res.type = MN_INTEGER;
+		res.u.l = (rhs.u.l == -1) ? 0 : (regs[arg].u.l % rhs.u.l);
+	    } else {
+		double a = (regs[arg].type == MN_INTEGER) ? (double)regs[arg].u.l : regs[arg].u.d;
+		double b = (rhs.type == MN_INTEGER) ? (double)rhs.u.l : rhs.u.d;
+		if (b == 0.0) goto lm_divzero;
+		res.type = MN_FLOAT;
+		res.u.d = psh_fmod(a, b);
+	    }
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_C_AND:
+	case MBC_C_XOR:
+	case MBC_C_OR:
+	case MBC_C_SHL:
+	case MBC_C_SHR: {
+	    zlong a, b;
+	    mnumber res;
+	    if (!mbc_to_zlong_safe(regs[arg], &a) || !mbc_to_zlong_safe(stk[sp - 1], &b))
+		goto lm_bail_err;
+	    res.type = MN_INTEGER;
+	    if (op == MBC_C_AND) res.u.l = a & b;
+	    else if (op == MBC_C_XOR) res.u.l = a ^ b;
+	    else if (op == MBC_C_OR) res.u.l = a | b;
+	    else if (op == MBC_C_SHL) res.u.l = a << b;
+	    else res.u.l = a >> b;
+	    LVM_STORE_REG(arg, res);
+	    stk[sp - 1] = regs[arg];
+	    break;
+	}
+	case MBC_NEG:
+	    if (stk[sp - 1].type == MN_INTEGER)
+		stk[sp - 1].u.l = (zlong)(-(zulong)stk[sp - 1].u.l);
+	    else
+		stk[sp - 1].u.d = -stk[sp - 1].u.d;
+	    break;
+	case MBC_NOT: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[sp - 1], &tr))
+		goto lm_bail_err;
+	    stk[sp - 1].type = MN_INTEGER;
+	    stk[sp - 1].u.l = !tr;
+	    break;
+	}
+	case MBC_COMP: {
+	    zlong a;
+	    if (!mbc_to_zlong_safe(stk[sp - 1], &a))
+		goto lm_bail_err;
+	    stk[sp - 1].type = MN_INTEGER;
+	    stk[sp - 1].u.l = ~a;
+	    break;
+	}
+	case MBC_TOBOOL: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[sp - 1], &tr))
+		goto lm_bail_err;
+	    stk[sp - 1].type = MN_INTEGER;
+	    stk[sp - 1].u.l = tr;
+	    break;
+	}
+	case MBC_POP:
+	    sp--;
+	    break;
+	case MBC_ADD: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		stk[sp - 1].u.l = (zlong)((zulong)a.u.l + (zulong)b.u.l);
+	    } else {
+		stk[sp - 1].type = MN_FLOAT;
+		stk[sp - 1].u.d = ((a.type == MN_INTEGER) ? (double)a.u.l : a.u.d) +
+				  ((b.type == MN_INTEGER) ? (double)b.u.l : b.u.d);
+	    }
+	    break;
+	}
+	case MBC_SUB: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		stk[sp - 1].u.l = (zlong)((zulong)a.u.l - (zulong)b.u.l);
+	    } else {
+		stk[sp - 1].type = MN_FLOAT;
+		stk[sp - 1].u.d = ((a.type == MN_INTEGER) ? (double)a.u.l : a.u.d) -
+				  ((b.type == MN_INTEGER) ? (double)b.u.l : b.u.d);
+	    }
+	    break;
+	}
+	case MBC_MUL: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		stk[sp - 1].u.l = (zlong)((zulong)a.u.l * (zulong)b.u.l);
+	    } else {
+		stk[sp - 1].type = MN_FLOAT;
+		stk[sp - 1].u.d = ((a.type == MN_INTEGER) ? (double)a.u.l : a.u.d) *
+				  ((b.type == MN_INTEGER) ? (double)b.u.l : b.u.d);
+	    }
+	    break;
+	}
+	case MBC_DIV: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		if (b.u.l == 0) goto lm_divzero;
+		stk[sp - 1].u.l = (b.u.l == -1) ? (zlong)(-(zulong)a.u.l) : (a.u.l / b.u.l);
+	    } else {
+		double da = (a.type == MN_INTEGER) ? (double)a.u.l : a.u.d;
+		double db = (b.type == MN_INTEGER) ? (double)b.u.l : b.u.d;
+		if (db == 0.0) goto lm_divzero;
+		stk[sp - 1].type = MN_FLOAT;
+		stk[sp - 1].u.d = da / db;
+	    }
+	    break;
+	}
+	case MBC_MOD: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		if (b.u.l == 0) goto lm_divzero;
+		stk[sp - 1].u.l = (b.u.l == -1) ? 0 : (a.u.l % b.u.l);
+	    } else {
+		double da = (a.type == MN_INTEGER) ? (double)a.u.l : a.u.d;
+		double db = (b.type == MN_INTEGER) ? (double)b.u.l : b.u.d;
+		if (db == 0.0) goto lm_divzero;
+		stk[sp - 1].type = MN_FLOAT;
+		stk[sp - 1].u.d = psh_fmod(da, db);
+	    }
+	    break;
+	}
+	case MBC_AND:
+	case MBC_XOR:
+	case MBC_OR:
+	case MBC_SHL:
+	case MBC_SHR: {
+	    zlong a, b;
+	    if (!mbc_to_zlong_safe(stk[sp - 2], &a) || !mbc_to_zlong_safe(stk[sp - 1], &b))
+		goto lm_bail_err;
+	    sp--;
+	    stk[sp - 1].type = MN_INTEGER;
+	    if (op == MBC_AND) stk[sp - 1].u.l = a & b;
+	    else if (op == MBC_XOR) stk[sp - 1].u.l = a ^ b;
+	    else if (op == MBC_OR) stk[sp - 1].u.l = a | b;
+	    else if (op == MBC_SHL) stk[sp - 1].u.l = a << b;
+	    else stk[sp - 1].u.l = a >> b;
+	    break;
+	}
+	case MBC_LES:
+	case MBC_LEQ:
+	case MBC_GRE:
+	case MBC_GEQ:
+	case MBC_DEQ:
+	case MBC_NEQ: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    int res;
+	    if (a.type == MN_INTEGER && b.type == MN_INTEGER) {
+		if (op == MBC_LES) res = (a.u.l < b.u.l);
+		else if (op == MBC_LEQ) res = (a.u.l <= b.u.l);
+		else if (op == MBC_GRE) res = (a.u.l > b.u.l);
+		else if (op == MBC_GEQ) res = (a.u.l >= b.u.l);
+		else if (op == MBC_DEQ) res = (a.u.l == b.u.l);
+		else res = (a.u.l != b.u.l);
+	    } else {
+		double da = (a.type == MN_INTEGER) ? (double)a.u.l : a.u.d;
+		double db = (b.type == MN_INTEGER) ? (double)b.u.l : b.u.d;
+		if (op == MBC_LES) res = (da < db);
+		else if (op == MBC_LEQ) res = (da <= db);
+		else if (op == MBC_GRE) res = (da > db);
+		else if (op == MBC_GEQ) res = (da >= db);
+		else if (op == MBC_DEQ) res = (da == db);
+		else res = (da != db);
+	    }
+	    stk[sp - 1].type = MN_INTEGER;
+	    stk[sp - 1].u.l = res;
+	    break;
+	}
+	case MBC_DXOR: {
+	    mnumber b = stk[--sp], a = stk[sp - 1];
+	    int ta, tb;
+	    if (!mbc_bop_truthy(a, &ta) || !mbc_bop_truthy(b, &tb))
+		goto lm_bail_err;
+	    stk[sp - 1].type = MN_INTEGER;
+	    stk[sp - 1].u.l = (ta != tb);
+	    break;
+	}
+	case MBC_LOAD_ARR: {
+	    zlong idx;
+	    size_t alen = arr_lens[arg];
+	    if (!mbc_to_zlong_safe(stk[sp - 1], &idx))
+		goto lm_bail_err;
+	    if (idx < 0)
+		idx = (zlong)alen + 1 + idx;
+	    if (idx >= 1 && (size_t)idx <= alen) {
+		const char *elem = arrs[arg][idx - 1];
+		mnumber mv;
+		if (mbc_parse_elem_num(elem, &mv)) {
+		    stk[sp - 1] = mv;
+		} else {
+		    /* Element contains an expression/identifier: flush regs,
+		     * evaluate with matheval(), and reload regs. */
+		    unsigned ri;
+		    LVM_FLUSH_REGS();
+		    mv = matheval((char *)elem);
+		    if (errflag) {
+			lastval = 1;
+			return 1;
+		    }
+		    for (ri = 0; ri < nvars; ri++) {
+			if (wmask & (1U << ri)) {
+			    if (vkind[ri] == 1) regs[ri].u.l = pms[ri]->u.val;
+			    else regs[ri].u.d = pms[ri]->u.dval;
+			}
+		    }
+		    stk[sp - 1] = mv;
+		}
+	    } else {
+		stk[sp - 1].type = MN_INTEGER;
+		stk[sp - 1].u.l = 0;
+	    }
+	    break;
+	}
+	case MBC_JZ_KEEP: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[sp - 1], &tr))
+		goto lm_bail_err;
+	    if (!tr) {
+		stk[sp - 1].type = MN_INTEGER;
+		stk[sp - 1].u.l = 0;
+		ip = ops + arg;
+	    } else {
+		sp--;
+	    }
+	    break;
+	}
+	case MBC_JNZ_ONE: {
+	    int tr;
+	    if (!mbc_bop_truthy(stk[sp - 1], &tr))
+		goto lm_bail_err;
+	    if (tr) {
+		stk[sp - 1].type = MN_INTEGER;
+		stk[sp - 1].u.l = 1;
+		ip = ops + arg;
+	    } else {
+		sp--;
+	    }
+	    break;
+	}
+	case MBC_JZ_POP: {
+	    mnumber v = stk[--sp];
+	    int tr = (v.type == MN_INTEGER) ? (v.u.l != 0) : (v.u.d != 0.0);
+	    if (!tr)
+		ip = ops + arg;
+	    break;
+	}
+	case LVM_JNZ_POP: {
+	    mnumber v = stk[--sp];
+	    int tr = (v.type == MN_INTEGER) ? (v.u.l != 0) : (v.u.d != 0.0);
+	    if (tr)
+		ip = ops + arg;
+	    break;
+	}
+	case MBC_JMP: {
+	    const unsigned short *target = ops + arg;
+	    if (target <= ip && __builtin_expect((++tick & 8191U) == 0, 0)) {
+		if (errflag || breaks || retflag) {
+		    LVM_FLUSH_REGS();
+		    if (breaks)
+			breaks--;
+		    lastval = errflag ? 1 : last_status;
+		    return 1;
+		}
+	    }
+	    ip = target;
+	    break;
+	}
+	case LVM_SET_STATUS: {
+	    mnumber v = stk[--sp];
+	    int tr = (v.type == MN_INTEGER) ? (v.u.l != 0) : (v.u.d != 0.0);
+	    last_status = tr ? 0 : 1;
+	    break;
+	}
+	case LVM_SET_LIT_STATUS:
+	    last_status = (int)arg;
+	    break;
+	default:
+	    return 0;
+	}
+    }
+
+lm_divzero:
+    LVM_FLUSH_REGS();
+    zerr("division by zero");
+    errflag |= ERRFLAG_ERROR;
+    lastval = 1;
+    return 1;
+
+lm_bail_err:
+    LVM_FLUSH_REGS();
+    zerr("integer expected");
+    errflag |= ERRFLAG_ERROR;
+    lastval = 1;
+    return 1;
+#undef LVM_FLUSH_REGS
+#undef LVM_STORE_REG
+}
+
+static inline int
+psh_lvm_dispatch(const struct psh_lvm_entry *e)
+{
+    if (e->h.flags & MBC_F_MIXED)
+	return psh_lvm_run_mixed(e);
+    {
+	int rc = psh_lvm_run_int(e);
+	if (rc < 0)
+	    return psh_lvm_run_mixed(e);
+	return rc;
+    }
+}
+
 static struct psh_lvm_entry *
 psh_lvm_lookup_or_slot(Wordcode site, int *hit_out)
 {
@@ -6068,7 +6760,7 @@ psh_exec_for_lvm(Eprog prog, Wordcode loop_pc, Wordcode end_pc,
     }
     if (e->h.valid != 1)
 	return 0;
-    return psh_lvm_run_int(e);
+    return psh_lvm_dispatch(e);
 }
 
 /**/
@@ -6161,5 +6853,5 @@ psh_exec_while_lvm(Eprog prog, Wordcode loop_pc, Wordcode end_pc, int isuntil)
     }
     if (e->h.valid != 1)
 	return 0;
-    return psh_lvm_run_int(e);
+    return psh_lvm_dispatch(e);
 }

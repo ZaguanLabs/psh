@@ -193,7 +193,7 @@ evalcond(Estate state, char *fromtest)
 	    return 2;
 	}
     }
-    /* Zero-copy fast paths for common [[ -n / -z / == / != ]] expressions
+    /* Zero-copy fast paths for common [[ -n / -z / -v / -eq..-ge / == / != ]]
      * when operands are plain literals or simple scalar/int/positional params. */
     if (!tracingcond && !fromtest && !errflag) {
 	if (ctype == 'n' || ctype == 'z') {
@@ -214,6 +214,130 @@ evalcond(Estate state, char *fromtest)
 		if (psh_peek_word_value_site(lsite, raw, NULL, &val, NULL, NULL)) {
 		    state->pc++;
 		    return (ctype == 'n') ? (!*val) : (!!*val);
+		}
+	    }
+	} else if (ctype == 'v' && paramtab == realparamtab &&
+		   paramtab->getnode == psh_std_getparamnode) {
+	    wordcode lwc = *state->pc;
+	    if (!(lwc & 1)) {
+		char lshort[4];
+		const char *raw = (lwc == 6) ? "" :
+		    (lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				 lshort[1] = (char)((lwc >> 11) & 0xff),
+				 lshort[2] = (char)((lwc >> 19) & 0xff),
+				 lshort[3] = '\0', lshort) :
+		    (state->prog->strs + (lwc >> 2));
+		if ((unsigned char)raw[0] <= 0x7f &&
+		    (typtab[(unsigned char)raw[0]] & IIDENT) && !idigit(raw[0])) {
+		    const char *rp = raw + 1;
+		    while ((unsigned char)*rp <= 0x7f &&
+			   (typtab[(unsigned char)*rp] & IIDENT))
+			rp++;
+		    if (*rp == '\0') {
+			Param pm = (Param)gethashnode2(realparamtab, raw);
+			if (!pm || !(pm->node.flags & PM_AUTOLOAD)) {
+			    state->pc++;
+			    return !(pm && !(pm->node.flags & PM_UNSET));
+			}
+		    }
+		}
+	    }
+	} else if (ctype >= COND_EQ && ctype <= COND_GE &&
+		   isset(EXECOPT) && !isset(OCTALZEROES) && !isset(FORCEFLOAT)) {
+	    wordcode lwc = state->pc[0];
+	    wordcode rwc = state->pc[1];
+	    char *strs = state->prog->strs;
+	    char lshort[4], rshort[4], lnum[32], rnum[32];
+	    const char *lval = NULL, *rval = NULL;
+	    size_t llen = 0, rlen = 0;
+	    int l_ok = 0, r_ok = 0;
+
+	    if (!(lwc & 1)) {
+		lval = (lwc == 6) ? "" :
+		    (lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				 lshort[1] = (char)((lwc >> 11) & 0xff),
+				 lshort[2] = (char)((lwc >> 19) & 0xff),
+				 lshort[3] = '\0', lshort) :
+		    (strs + (lwc >> 2));
+		llen = strlen(lval);
+		l_ok = 1;
+	    } else {
+		const char *raw = (lwc == 7) ? "" :
+		    (lwc & 2) ? (lshort[0] = (char)((lwc >> 3) & 0xff),
+				 lshort[1] = (char)((lwc >> 11) & 0xff),
+				 lshort[2] = (char)((lwc >> 19) & 0xff),
+				 lshort[3] = '\0', lshort) :
+		    (strs + (lwc >> 2));
+		Wordcode lsite = !(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL;
+		l_ok = psh_peek_word_value_site(lsite, raw, NULL, &lval, &llen, lnum);
+	    }
+	    if (l_ok) {
+		if (!(rwc & 1)) {
+		    rval = (rwc == 6) ? "" :
+			(rwc & 2) ? (rshort[0] = (char)((rwc >> 3) & 0xff),
+				     rshort[1] = (char)((rwc >> 11) & 0xff),
+				     rshort[2] = (char)((rwc >> 19) & 0xff),
+				     rshort[3] = '\0', rshort) :
+			(strs + (rwc >> 2));
+		    rlen = strlen(rval);
+		    r_ok = 1;
+		} else {
+		    const char *raw = (rwc == 7) ? "" :
+			(rwc & 2) ? (rshort[0] = (char)((rwc >> 3) & 0xff),
+				     rshort[1] = (char)((rwc >> 11) & 0xff),
+				     rshort[2] = (char)((rwc >> 19) & 0xff),
+				     rshort[3] = '\0', rshort) :
+			(strs + (rwc >> 2));
+		    Wordcode rsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
+		    r_ok = psh_peek_word_value_site(rsite, raw, NULL, &rval, &rlen, rnum);
+		}
+	    }
+	    if (l_ok && r_ok) {
+		zlong lv = 0, rv = 0;
+		int lok = 0, rok = 0;
+		const char *p, *end;
+		int neg, dig;
+
+		p = lval; end = lval + llen;
+		if (p == end) {
+		    lv = 0; lok = 1;
+		} else {
+		    neg = 0; dig = 0;
+		    if (*p == '-') { neg = 1; p++; }
+		    else if (*p == '+') p++;
+		    while (p < end && (unsigned char)(*p - '0') <= 9U && dig < 18) {
+			lv = lv * 10 + (*p - '0');
+			p++; dig++;
+		    }
+		    if (p == end && dig > 0) { if (neg) lv = -lv; lok = 1; }
+		}
+		if (lok) {
+		    p = rval; end = rval + rlen;
+		    if (p == end) {
+			rv = 0; rok = 1;
+		    } else {
+			neg = 0; dig = 0;
+			if (*p == '-') { neg = 1; p++; }
+			else if (*p == '+') p++;
+			while (p < end && (unsigned char)(*p - '0') <= 9U && dig < 18) {
+			    rv = rv * 10 + (*p - '0');
+			    p++; dig++;
+			}
+			if (p == end && dig > 0) { if (neg) rv = -rv; rok = 1; }
+		    }
+		}
+		if (lok && rok) {
+		    int res;
+		    state->pc += 2;
+		    switch (ctype) {
+		    case COND_EQ: res = (lv == rv); break;
+		    case COND_NE: res = (lv != rv); break;
+		    case COND_LT: res = (lv < rv);  break;
+		    case COND_GT: res = (lv > rv);  break;
+		    case COND_LE: res = (lv <= rv); break;
+		    default:      res = (lv >= rv); break;
+		    }
+		    return !res;
 		}
 	    }
 	} else if ((ctype == COND_STREQ || ctype == COND_STRDEQ ||

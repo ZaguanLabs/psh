@@ -106,6 +106,21 @@ static int psh_pparams_pool_count;
 /**/
 unsigned long psh_pparams_mut_gen;
 
+/* Currently borrowed (caller-heap-backed) pparams vector, if any. */
+/**/
+mod_export char **psh_borrowed_pparams;
+
+/**/
+mod_export void
+psh_pparams_cow_materialize(void)
+{
+    if (psh_borrowed_pparams && pparams == psh_borrowed_pparams) {
+	pparams = zarrdup(pparams);
+	psh_borrowed_pparams = NULL;
+	psh_pparams_mut_gen++;
+    }
+}
+
 /* Currently borrowed (funcheap-owned) argzero pointer, if any. */
 /**/
 char *psh_borrowed_argzero;
@@ -3714,14 +3729,70 @@ addvars(Estate state, Wordcode pc, int addflags)
 	    !isset(ALLEXPORT) && !isset(GLOBASSIGN) && !isset(AUTONAMEDIRS)) {
 	    wordcode nwc = state->pc[0];
 	    wordcode vwc = state->pc[1];
+	    char *strs = state->prog->strs;
+	    char nshort[4], vshort[4], vnum[32];
+	    const char *rhs = NULL;
+	    size_t rlen = 0;
+	    int r_ok = 0;
+
 	    if (!(nwc & 1)) {
-		char *strs = state->prog->strs;
-		char nshort[4], vshort[4], vnum[32];
 		const char *nm = psh_decode_wc_str(strs, nwc, nshort);
-		if (!strchr(nm, '[')) {
-		    const char *rhs = NULL;
-		    size_t rlen = 0;
-		    int r_ok = 0;
+		if (!(vwc & 1)) {
+		    rhs = psh_decode_wc_str(strs, vwc, vshort);
+		    rlen = strlen(rhs);
+		    r_ok = 1;
+		} else {
+		    const char *raw_v = psh_decode_wc_str(strs, vwc, vshort);
+		    Wordcode vsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
+		    r_ok = psh_peek_word_value_site(vsite, raw_v, NULL, &rhs, &rlen, vnum);
+		}
+		if (r_ok) {
+		    int is_inc = (WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC);
+		    if (!strchr(nm, '[')) {
+			if (psh_fast_assign_word_site(
+				!(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL,
+				nm, rhs, rlen, is_inc)) {
+			    state->pc += 2;
+			    continue;
+			}
+		    } else if (psh_fast_subscript_assign(nm, rhs, rlen, is_inc)) {
+			state->pc += 2;
+			continue;
+		    }
+		}
+	    } else {
+		/* Subscripted LHS with tokenized brackets/params (e.g. arr[$i]=v, map[$k]+=v) */
+		const char *raw_n = psh_decode_wc_str(strs, nwc, nshort);
+		char nbuf[256];
+		size_t ni = 0;
+		const char *np = raw_n;
+		int saw_br = 0, tok_ok = 1;
+		while (*np) {
+		    unsigned char ch = (unsigned char)*np++;
+		    if (ni + 1 >= sizeof(nbuf)) { tok_ok = 0; break; }
+		    if (ch == (unsigned char)Inbrack) {
+			nbuf[ni++] = '[';
+			saw_br = 1;
+		    } else if (ch == (unsigned char)Outbrack) {
+			nbuf[ni++] = ']';
+		    } else if (ch == (unsigned char)String || ch == (unsigned char)Qstring) {
+			nbuf[ni++] = '$';
+		    } else if (ch == (unsigned char)Inbrace) {
+			nbuf[ni++] = '{';
+		    } else if (ch == (unsigned char)Outbrace) {
+			nbuf[ni++] = '}';
+		    } else if (ch == (unsigned char)Dash) {
+			nbuf[ni++] = '-';
+		    } else if (ch == (unsigned char)Meta || itok((char)ch)) {
+			tok_ok = 0;
+			break;
+		    } else {
+			if (ch == '[') saw_br = 1;
+			nbuf[ni++] = (char)ch;
+		    }
+		}
+		if (tok_ok && saw_br) {
+		    nbuf[ni] = '\0';
 		    if (!(vwc & 1)) {
 			rhs = psh_decode_wc_str(strs, vwc, vshort);
 			rlen = strlen(rhs);
@@ -3731,9 +3802,8 @@ addvars(Estate state, Wordcode pc, int addflags)
 			Wordcode vsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
 			r_ok = psh_peek_word_value_site(vsite, raw_v, NULL, &rhs, &rlen, vnum);
 		    }
-		    if (r_ok && psh_fast_assign_word_site(
-			    !(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL,
-			    nm, rhs, rlen,
+		    if (r_ok && psh_fast_subscript_assign(
+			    nbuf, rhs, rlen,
 			    WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)) {
 			state->pc += 2;
 			continue;
@@ -6216,6 +6286,7 @@ static LinkList
 psh_try_nofork_getoutput(Eprog prog, int qt)
 {
     Wordcode pc = prog->prog;
+    Wordcode argpc;
     int ltype, argc;
     char shortcmd[4];
     const char *cmdname;
@@ -6231,20 +6302,28 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
     if (wc_code(pc[0]) != WC_LIST)
 	return NULL;
     ltype = WC_LIST_TYPE(pc[0]);
-    if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN | Z_SIMPLE)))
+    if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN)))
 	return NULL;
-    if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
-	WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
-	return NULL;
-    if (wc_code(pc[2]) != WC_PIPE || WC_PIPE_TYPE(pc[2]) != WC_PIPE_END)
-	return NULL;
-    if (wc_code(pc[3]) != WC_SIMPLE)
-	return NULL;
-    argc = WC_SIMPLE_ARGC(pc[3]);
-    if (argc < 1 || (pc[4] & 1))
+    if (ltype & Z_SIMPLE) {
+	if (wc_code(pc[1]) != WC_SIMPLE)
+	    return NULL;
+	argc = WC_SIMPLE_ARGC(pc[1]);
+	argpc = pc + 2;
+    } else {
+	if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
+	    WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
+	    return NULL;
+	if (wc_code(pc[2]) != WC_PIPE || WC_PIPE_TYPE(pc[2]) != WC_PIPE_END)
+	    return NULL;
+	if (wc_code(pc[3]) != WC_SIMPLE)
+	    return NULL;
+	argc = WC_SIMPLE_ARGC(pc[3]);
+	argpc = pc + 4;
+    }
+    if (argc < 1 || (argpc[0] & 1))
 	return NULL;
 
-    cmdname = psh_decode_wc_str(prog->strs, pc[4], shortcmd);
+    cmdname = psh_decode_wc_str(prog->strs, argpc[0], shortcmd);
 
     /* Fast filter on first char before any hash lookup. */
     if (cmdname[0] == 'e') {
@@ -6279,7 +6358,7 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
 		return NULL;
 	    if (argc == 2) {
 		char shortopt[4];
-		const char *opt = psh_decode_wc_str(prog->strs, pc[5], shortopt);
+		const char *opt = psh_decode_wc_str(prog->strs, argpc[1], shortopt);
 		if ((opt[0] != '-' && opt[0] != Dash) || opt[2] != '\0')
 		    return NULL;
 		if (opt[1] == 'P' || opt[1] == 'r')
@@ -6320,7 +6399,7 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
 
     /* Verify every argument word is pure read-only before expanding. */
     for (int i = 1; i < argc; i++) {
-	wordcode wc = pc[4 + i];
+	wordcode wc = argpc[i];
 	if (wc & 1) {
 	    char shortarg[4];
 	    const char *raw = psh_decode_wc_str(prog->strs, wc, shortarg);
@@ -6339,7 +6418,7 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
 	FILE *ms, *saved_cap;
 
 	s.prog = prog;
-	s.pc = pc + 4;
+	s.pc = argpc;
 	s.strs = prog->strs;
 	args = ecgetlist(&s, argc, EC_DUP, &htok);
 	if (errflag || !args)
@@ -6497,27 +6576,122 @@ psh_try_posix_spawn_getoutput(Eprog prog, int qt)
 }
 #endif
 
+/* Bounded 32-entry Eprog parse cache for repeated short $(...) command
+ * substitutions, keyed by (cmd text, parse-affecting options, alias_gen). */
+#define PSH_CMDSUBST_CACHE_SIZE 32
+#define PSH_CMDSUBST_MAX_LEN    256
+
+struct psh_cmdsubst_cache_entry {
+    unsigned hash;
+    unsigned short len;
+    unsigned int parse_key;
+    unsigned long alias_gen;
+    Eprog prog;
+    char cmd[PSH_CMDSUBST_MAX_LEN];
+};
+
+static struct psh_cmdsubst_cache_entry *psh_cmdsubst_cache;
+
+static inline unsigned int
+psh_cmdsubst_parse_key(int nc)
+{
+    unsigned int k = (unsigned int)(emulation & 0xff);
+    k |= (unsigned int)(!!nc) << 8;
+    k |= (unsigned int)(!!opts[ALIASESOPT]) << 9;
+    k |= (unsigned int)(!!opts[RCQUOTES]) << 10;
+    k |= (unsigned int)(!!opts[EXTENDEDGLOB]) << 11;
+    k |= (unsigned int)(!!opts[KSHGLOB]) << 12;
+    k |= (unsigned int)(!!opts[SHGLOB]) << 13;
+    k |= (unsigned int)(!!opts[SHORTLOOPS]) << 14;
+    k |= (unsigned int)(!!opts[POSIXIDENTIFIERS]) << 15;
+    k |= (unsigned int)(!!opts[CPRECEDENCES]) << 16;
+    k |= (unsigned int)(!!opts[SHFILEEXPANSION]) << 17;
+    k |= (unsigned int)(!!opts[BAREGLOBQUAL]) << 18;
+    k |= (unsigned int)(!!opts[INTERACTIVECOMMENTS]) << 19;
+    k |= (unsigned int)(!!opts[KSHARRAYS]) << 20;
+    k |= (unsigned int)(!!opts[IGNOREBRACES]) << 21;
+    k |= (unsigned int)(!!opts[IGNORECLOSEBRACES]) << 22;
+    k |= (unsigned int)(!!opts[SHNULLCMD]) << 23;
+    return k;
+}
+
 /* $(...) */
 
 /**/
 LinkList
 getoutput(char *cmd, int qt)
 {
-    Eprog prog;
+    Eprog prog = NULL;
+    int cached_ref = 0;
     int pipes[2];
     pid_t pid;
     char *s;
+    LinkList retlist = NULL;
 
     int onc = nocomments;
-    nocomments = (interact && !sourcelevel && unset(INTERACTIVECOMMENTS));
-    prog = parse_string(cmd, 0);
-    nocomments = onc;
+    int nc = (interact && !sourcelevel && unset(INTERACTIVECOMMENTS));
+    size_t cmdlen = strlen(cmd);
+
+    if (cmdlen > 0 && cmdlen <= PSH_CMDSUBST_MAX_LEN &&
+	!isset(SHINSTDIN) && !isset(VERBOSE)) {
+	unsigned h = 2166136261U;
+	size_t i;
+	unsigned int pkey = psh_cmdsubst_parse_key(nc);
+	unsigned slot;
+	for (i = 0; i < cmdlen; i++)
+	    h = (h ^ (unsigned char)cmd[i]) * 16777619U;
+	slot = (h ^ (h >> 5)) & (PSH_CMDSUBST_CACHE_SIZE - 1);
+	if (psh_cmdsubst_cache) {
+	    struct psh_cmdsubst_cache_entry *ce = &psh_cmdsubst_cache[slot];
+	    if (ce->prog && ce->hash == h && ce->len == (unsigned short)cmdlen &&
+		ce->parse_key == pkey && ce->alias_gen == psh_alias_gen &&
+		memcmp(ce->cmd, cmd, cmdlen) == 0) {
+		prog = ce->prog;
+		useeprog(prog);
+		cached_ref = 1;
+	    }
+	}
+	if (!prog) {
+	    nocomments = nc;
+	    prog = parse_string(cmd, 0);
+	    nocomments = onc;
+	    if (prog && prog != &dummy_eprog && !errflag &&
+		!(prog->flags & EF_MAP)) {
+		queue_signals();
+		if (!psh_cmdsubst_cache)
+		    psh_cmdsubst_cache = (struct psh_cmdsubst_cache_entry *)
+			zshcalloc(PSH_CMDSUBST_CACHE_SIZE * sizeof(*psh_cmdsubst_cache));
+		if (psh_cmdsubst_cache) {
+		    struct psh_cmdsubst_cache_entry *ce = &psh_cmdsubst_cache[slot];
+		    Eprog perm = dupeprog(prog, 0);
+		    if (perm) {
+			if (ce->prog)
+			    freeeprog(ce->prog);
+			ce->prog = perm;
+			ce->hash = h;
+			ce->len = (unsigned short)cmdlen;
+			ce->parse_key = pkey;
+			ce->alias_gen = psh_alias_gen;
+			memcpy(ce->cmd, cmd, cmdlen);
+		    }
+		}
+		unqueue_signals();
+	    }
+	}
+    } else {
+	nocomments = nc;
+	prog = parse_string(cmd, 0);
+	nocomments = onc;
+    }
 
     if (!prog)
 	return NULL;
 
-    if (!isset(EXECOPT))
+    if (!isset(EXECOPT)) {
+	if (cached_ref)
+	    freeeprog(prog);
 	return newlinklist();
+    }
 
     if ((s = simple_redir_name(prog, REDIR_READ))) {
 	/* $(< word) */
@@ -6528,12 +6702,17 @@ getoutput(char *cmd, int qt)
 	struct stat st;
 
 	singsub(&s);
-	if (errflag)
+	if (errflag) {
+	    if (cached_ref)
+		freeeprog(prog);
 	    return NULL;
+	}
 	untokenize(s);
 	if ((stream = open(unmeta(s), O_RDONLY | O_NOCTTY)) == -1) {
 	    zwarn("%e: %s", errno, s);
 	    lastval = cmdoutval = 1;
+	    if (cached_ref)
+		freeeprog(prog);
 	    return newlinklist();
 	}
 	if (fstat(stream, &st) == 0 && S_ISREG(st.st_mode) &&
@@ -6544,21 +6723,31 @@ getoutput(char *cmd, int qt)
 	  zwarn("error when reading %s: %e", s, readerror);
 	  lastval = cmdoutval = 1;
 	}
+	if (cached_ref)
+	    freeeprog(prog);
 	return retval;
     }
     {
 	LinkList fast = psh_try_nofork_getoutput(prog, qt);
-	if (fast)
+	if (fast) {
+	    if (cached_ref)
+		freeeprog(prog);
 	    return fast;
+	}
 #ifdef PSH_HAVE_POSIX_SPAWN
 	fast = psh_try_posix_spawn_getoutput(prog, qt);
-	if (fast)
+	if (fast) {
+	    if (cached_ref)
+		freeeprog(prog);
 	    return fast;
+	}
 #endif
     }
     if (mpipe(pipes) < 0) {
 	errflag |= ERRFLAG_ERROR;
 	cmdoutpid = 0;
+	if (cached_ref)
+	    freeeprog(prog);
 	return NULL;
     }
     child_block();
@@ -6570,16 +6759,18 @@ getoutput(char *cmd, int qt)
 	errflag |= ERRFLAG_ERROR;
 	cmdoutpid = 0;
 	child_unblock();
+	if (cached_ref)
+	    freeeprog(prog);
 	return NULL;
     } else if (pid) {
-	LinkList retval;
-
 	zclose(pipes[1]);
-	retval = readoutput(pipes[0], qt, NULL);
+	retlist = readoutput(pipes[0], qt, NULL);
 	fdtable[pipes[0]] = FDT_UNUSED;
 	waitforpid(pid, 0);		/* unblocks */
 	lastval = cmdoutval;
-	return retval;
+	if (cached_ref)
+	    freeeprog(prog);
+	return retlist;
     }
     /* pid == 0 */
     child_unblock();
@@ -7730,6 +7921,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	struct funcsave funcsave_buf;
 	Funcsave funcsave = &funcsave_buf;
 	char **pooled_pp = NULL;
+	char **old_borrowed_pp = psh_borrowed_pparams;
 	unsigned long entry_pp_mut_gen = psh_pparams_mut_gen;
 	char *old_borrowed_argzero = psh_borrowed_argzero;
 	int opts_on_cow = 0;
@@ -7876,9 +8068,17 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 		    pooled_pp = (char **)zalloc(
 			(PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
 		pparams = x = pooled_pp;
+		for (; argnode; argnode = argnode->next, x++)
+		    *x = (char *)getdata(argnode);
+		*x = NULL;
+		psh_borrowed_pparams = pooled_pp;
 	    } else {
 		pparams = x = (char **)zshcalloc(
 		    sizeof *x * countlinknodes(doshargs));
+		psh_borrowed_pparams = NULL;
+		for (; argnode; argnode = argnode->next, x++)
+		    *x = ztrdup(getdata(argnode));
+		*x = NULL;
 	    }
 	    if (isset(FUNCTIONARGZERO)) {
 		char *a0 = (char *)getdata(node);
@@ -7889,9 +8089,6 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 		else
 		    argzero = psh_borrowed_argzero = dupstring(a0);
 	    }
-	    for (; argnode; argnode = argnode->next, x++)
-		*x = ztrdup(getdata(argnode));
-	    *x = NULL;
 	} else {
 	    if (psh_pparams_pool_count > 0)
 		pooled_pp = psh_pparams_pool[--psh_pparams_pool_count];
@@ -7899,7 +8096,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 		pooled_pp = (char **)zalloc(
 		    (PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
 	    pooled_pp[0] = NULL;
-	    pparams = pooled_pp;
+	    pparams = psh_borrowed_pparams = pooled_pp;
 	    if (isset(FUNCTIONARGZERO)) {
 		funcsave->argv0 = argzero;
 		argzero = psh_borrowed_argzero = dupstring(argzero);
@@ -7964,18 +8161,29 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    this_noerrexit = 0;
 	    breaks = funcsave->breaks;
 	}
-	if (pooled_pp && pparams == pooled_pp &&
-	    psh_pparams_mut_gen == entry_pp_mut_gen) {
-	    for (x = pparams; *x; x++)
-		zsfree(*x);
-	    if (psh_pparams_pool_count < PSH_PPARAMS_POOL_SLOTS)
-		psh_pparams_pool[psh_pparams_pool_count++] = pooled_pp;
-	    else
-		zfree(pooled_pp,
-		      (PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
+	if (pooled_pp) {
+	    if (pparams == pooled_pp && psh_borrowed_pparams == pooled_pp) {
+		/* Borrowed elements untouched: return vector directly to pool. */
+	    } else if (pparams == pooled_pp &&
+		       psh_pparams_mut_gen == entry_pp_mut_gen) {
+		for (x = pparams; *x; x++)
+		    zsfree(*x);
+	    } else {
+		freearray(pparams);
+		if (pparams == pooled_pp)
+		    pooled_pp = NULL;
+	    }
+	    if (pooled_pp) {
+		if (psh_pparams_pool_count < PSH_PPARAMS_POOL_SLOTS)
+		    psh_pparams_pool[psh_pparams_pool_count++] = pooled_pp;
+		else
+		    zfree(pooled_pp,
+			  (PSH_PPARAMS_POOL_MAXARGS + 1) * sizeof(char *));
+	    }
 	} else {
 	    freearray(pparams);
 	}
+	psh_borrowed_pparams = old_borrowed_pp;
 	if (funcsave->argv0) {
 	    if (argzero != psh_borrowed_argzero)
 		zsfree(argzero);

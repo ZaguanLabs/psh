@@ -4595,9 +4595,15 @@ bin_print(char *name, char **args, Options ops, int func)
 	ops->ind['E'] = 1;
     else if (OPT_HASARG(ops,'f'))
 	fmt = OPT_ARG(ops,'f');
-    if (fmt)
-	fmt = getkeystring(fmt, &flen, OPT_ISSET(ops,'b') ? GETKEYS_BINDKEY :
-			   GETKEYS_PRINTF_FMT, &fmttrunc);
+    if (fmt) {
+	if (!OPT_ISSET(ops,'b') && !strchr(fmt, '\\')) {
+	    unmetafy(fmt, &flen);
+	    fmttrunc = 0;
+	} else {
+	    fmt = getkeystring(fmt, &flen, OPT_ISSET(ops,'b') ? GETKEYS_BINDKEY :
+			       GETKEYS_PRINTF_FMT, &fmttrunc);
+	}
+    }
 
     first = args;
 
@@ -4636,7 +4642,9 @@ bin_print(char *name, char **args, Options ops, int func)
 	    (!OPT_ISSET(ops,'e') &&
 	     (OPT_ISSET(ops,'R') || OPT_ISSET(ops,'r') || OPT_ISSET(ops,'E'))))
 	    unmetafy(args[n], &len[n]);
-	else {
+	else if (!OPT_ISSET(ops,'b') && !strchr(args[n], '\\')) {
+	    unmetafy(args[n], &len[n]);
+	} else {
 	    int escape_how;
 	    if (OPT_ISSET(ops,'b'))
 		escape_how = GETKEYS_BINDKEY;
@@ -4740,6 +4748,71 @@ bin_print(char *name, char **args, Options ops, int func)
 	    close(fd);
 	    zwarnnam(name, "bad mode on fd %d", fd);
 	    return 1;
+	}
+    }
+
+    /* Direct fast path for `print -v var` (no columns/tabs): avoid
+     * open_memstream() + FILE* + fclose() + extra realloc overhead. */
+    if (!fmt && OPT_ISSET(ops, 'v') &&
+	!OPT_ISSET(ops, 'c') && !OPT_ISSET(ops, 'C') &&
+	!OPT_HASARG(ops, 'x') && !OPT_HASARG(ops, 'X')) {
+	size_t total = 0;
+	int add_trail = !(OPT_ISSET(ops, 'n') || nnl || !OPT_ISSET(ops, 'l'));
+	char sep = OPT_ISSET(ops, 'l') ? '\n' :
+		   (OPT_ISSET(ops, 'N') ? '\0' : ' ');
+	for (n = 0; n < argc; n++)
+	    total += (size_t)len[n];
+	if (argc > 1)
+	    total += (size_t)(argc - 1);
+	if (add_trail)
+	    total += 1;
+	if (total <= (size_t)INT_MAX) {
+	    char *vbuf = (char *)zalloc(total + 1);
+	    char *vp = vbuf;
+	    for (n = 0; n < argc; n++) {
+		if (len[n] > 0) {
+		    memcpy(vp, args[n], (size_t)len[n]);
+		    vp += len[n];
+		}
+		if (n + 1 < argc)
+		    *vp++ = sep;
+	    }
+	    if (add_trail)
+		*vp++ = OPT_ISSET(ops, 'N') ? '\0' : '\n';
+	    *vp = '\0';
+	    queue_signals();
+	    setsparam(OPT_ARG(ops, 'v'), metafy(vbuf, (int)total, META_REALLOC));
+	    unqueue_signals();
+	    return ret;
+	}
+    }
+
+    /* Fast path for `printf -v var '%s' arg` and `printf -v var '%s\n' arg`
+     * on non-array targets: bypass open_memstream() completely. */
+    if (fmt && OPT_ISSET(ops, 'v') && !fmttrunc && argc == 1 &&
+	((flen == 2 && fmt[0] == '%' && fmt[1] == 's') ||
+	 (flen == 3 && fmt[0] == '%' && fmt[1] == 's' && fmt[2] == '\n'))) {
+	struct value vbuf;
+	char *vs = OPT_ARG(ops, 'v');
+	Value vv = getvalue(&vbuf, &vs, 0);
+	if (!(vv && PM_TYPE(vv->pm->node.flags) == PM_ARRAY)) {
+	    if (flen == 2) {
+		queue_signals();
+		setsparam(OPT_ARG(ops, 'v'), metafy(args[0], len[0], META_DUP));
+		unqueue_signals();
+		return 0;
+	    } else if ((size_t)len[0] < (size_t)INT_MAX) {
+		size_t total = (size_t)len[0] + 1;
+		char *ob = (char *)zalloc(total + 1);
+		if (len[0] > 0)
+		    memcpy(ob, args[0], (size_t)len[0]);
+		ob[len[0]] = '\n';
+		ob[total] = '\0';
+		queue_signals();
+		setsparam(OPT_ARG(ops, 'v'), metafy(ob, (int)total, META_REALLOC));
+		unqueue_signals();
+		return 0;
+	    }
 	}
     }
 
@@ -5222,10 +5295,16 @@ bin_print(char *name, char **args, Options ops, int func)
 #endif
 
 		    if (*c == 'b') {
-			b = getkeystring(metafy(curarg, curlen, META_USEHEAP),
-					 &lbytes,
-					 OPT_ISSET(ops,'b') ? GETKEYS_BINDKEY :
-					 GETKEYS_PRINTF_ARG, &nnl);
+			if (!OPT_ISSET(ops,'b') && !memchr(curarg, '\\', curlen)) {
+			    b = curarg;
+			    lbytes = curlen;
+			    nnl = 0;
+			} else {
+			    b = getkeystring(metafy(curarg, curlen, META_USEHEAP),
+					     &lbytes,
+					     OPT_ISSET(ops,'b') ? GETKEYS_BINDKEY :
+					     GETKEYS_PRINTF_ARG, &nnl);
+			}
 		    } else {
 			b = curarg;
 			lbytes = curlen;
@@ -5234,48 +5313,55 @@ bin_print(char *name, char **args, Options ops, int func)
 		     * Handle width/precision here and use fwrite so that
 		     * nul characters can be output.
 		     *
-		     * First, examine width of string given that it
-		     * may contain multibyte characters.  The output
-		     * widths are for characters, so we need to count
-		     * (in lchars).  However, if we need to truncate
-		     * the string we need the width in bytes (in lbytes).
+		     * Only scan characters when width or precision actually
+		     * requires character counting or truncation.
 		     */
-		    ptr = b;
+		    lchars = lbytes;
+		    if (width != 0 || prec >= 0) {
+			int utf8_fast = 0;
+			ptr = b;
 #ifdef MULTIBYTE_SUPPORT
-		    memset(&mbs, 0, sizeof(mbs));
+			memset(&mbs, 0, sizeof(mbs));
+			utf8_fast = isset(MULTIBYTE) && psh_ctype_is_utf8();
 #endif
 
-		    for (lchars = 0, lleft = lbytes; lleft > 0; lchars++) {
-			int chars;
+			for (lchars = 0, lleft = lbytes; lleft > 0; lchars++) {
+			    int chars;
 
-			if (lchars == prec) {
-			    /* Truncate at this point. */
-			    lbytes = ptr - b;
-			    break;
-			}
-#ifdef MULTIBYTE_SUPPORT
-			if (isset(MULTIBYTE)) {
-			    chars = mbrlen(ptr, lleft, &mbs);
-			    if (chars < 0) {
-				/*
-				 * Invalid/incomplete character at this
-				 * point.  Assume all the rest are a
-				 * single byte.  That's about the best we
-				 * can do.
-				 */
-				lchars += lleft;
-				lbytes = (ptr - b) + lleft;
+			    if (lchars == prec) {
+				/* Truncate at this point. */
+				lbytes = ptr - b;
 				break;
-			    } else if (chars == 0) {
-				/* NUL, handle as real character */
-				chars = 1;
 			    }
-			}
-			else	/* use the non-multibyte code below */
+#ifdef MULTIBYTE_SUPPORT
+			    if (isset(MULTIBYTE)) {
+				if (utf8_fast && (unsigned char)*ptr < 0x80 &&
+				    mbsinit(&mbs)) {
+				    chars = 1;
+				} else {
+				    chars = mbrlen(ptr, lleft, &mbs);
+				    if (chars < 0) {
+					/*
+					 * Invalid/incomplete character at this
+					 * point.  Assume all the rest are a
+					 * single byte.  That's about the best we
+					 * can do.
+					 */
+					lchars += lleft;
+					lbytes = (ptr - b) + lleft;
+					break;
+				    } else if (chars == 0) {
+					/* NUL, handle as real character */
+					chars = 1;
+				    }
+				}
+			    }
+			    else	/* use the non-multibyte code below */
 #endif
-			    chars = 1; /* compiler can optimise this...*/
-			lleft -= chars;
-			ptr += chars;
+				chars = 1; /* compiler can optimise this...*/
+			    lleft -= chars;
+			    ptr += chars;
+			}
 		    }
 		    if (width > 0 && flags[3]) width = -width;
 		    if (width > 0 && lchars < width)
@@ -5537,7 +5623,10 @@ bin_shift(char *name, char **argv, Options ops, UNUSED(int func))
 	} else {
 	    int keep = l - num, i;
 	    size_t bytes = ((size_t)keep + 1) * sizeof(*pparams);
-	    char **survivors = pparams;
+	    char **survivors;
+
+	    psh_pparams_cow_materialize();
+	    survivors = pparams;
 
 	    if (OPT_ISSET(ops,'p')) {
 		for (i = keep; i < l; i++)
@@ -6687,6 +6776,161 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
        onto the last parameter.  If an array is specified, all the words become
        separate elements of the array. */
 
+    /* Buffered fast path for single-variable raw `read -r` from seekable
+     * regular files: reads 8 KiB chunks + memchr(delim) + lseek rewind to
+     * the exact byte after delim, avoiding 1-byte-per-syscall read() loops. */
+    if (OPT_ISSET(ops, 'r') && !izle && !OPT_ISSET(ops, 'z') &&
+	readchar < 0 && !*args && !OPT_ISSET(ops, 'A') &&
+	!OPT_ISSET(ops, 'e') && !OPT_ISSET(ops, 'E') &&
+	(unsigned int)delim < 128U &&
+	(!isset(MULTIBYTE) || psh_ctype_is_utf8())) {
+	struct stat rst;
+	off_t cur_pos;
+	if (fstat(readfd, &rst) == 0 && S_ISREG(rst.st_mode) &&
+	    rst.st_size > 0 && (cur_pos = lseek(readfd, 0, SEEK_CUR)) != (off_t)-1) {
+	    char rbuf[8192];
+	    char *raw = NULL;
+	    size_t raw_len = 0, raw_cap = 0;
+	    int got_delim = 0, retry = 0;
+	    sigset_t s = child_unblock();
+
+	    for (;;) {
+		ssize_t nr = read(readfd, rbuf, sizeof(rbuf));
+		if (nr > 0) {
+		    char *dp = (char *)memchr(rbuf, (unsigned char)delim, (size_t)nr);
+		    size_t take = dp ? (size_t)(dp - rbuf) : (size_t)nr;
+		    if (dp) {
+			size_t after = (size_t)nr - take - 1;
+			if (after > 0)
+			    (void)lseek(readfd, -(off_t)after, SEEK_CUR);
+			got_delim = 1;
+		    }
+		    if (take > 0) {
+			if (raw_len + take + 1 > raw_cap) {
+			    size_t nc = raw_cap ? raw_cap * 2 : (take + 64);
+			    while (nc < raw_len + take + 1) nc *= 2;
+			    raw = (char *)zrealloc(raw, nc);
+			    raw_cap = nc;
+			}
+			memcpy(raw + raw_len, rbuf, take);
+			raw_len += take;
+		    }
+		    if (got_delim)
+			break;
+		    continue;
+		}
+		if (nr == 0)
+		    break;
+#if defined(EAGAIN) || defined(EWOULDBLOCK)
+		if (!retry && readfd == 0 && (
+# ifdef EAGAIN
+		    errno == EAGAIN
+#  ifdef EWOULDBLOCK
+		    ||
+#  endif
+# endif
+# ifdef EWOULDBLOCK
+		    errno == EWOULDBLOCK
+# endif
+		    ) && setblock_stdin()) {
+		    retry = 1;
+		    continue;
+		}
+#endif
+		if (errno == EINTR && !(errflag || retflag || breaks || contflag))
+		    continue;
+		break;
+	    }
+	    signal_setmask(s);
+
+	    if (resettty && SHTTY != -1)
+		settyinfo(&saveti);
+
+	    if (!got_delim && raw_len == 0) {
+		free(raw);
+		setsparam(reply, ztrdup(""));
+		if (readfd == coprocin) {
+		    close(coprocin);
+		    close(coprocout);
+		    coprocin = coprocout = -1;
+		}
+		return 1;
+	    }
+
+#ifdef MULTIBYTE_SUPPORT
+	    /* Match byte-by-byte bin_read behavior: if EOF ended mid-UTF-8
+	     * sequence, drop the trailing incomplete sequence bytes. */
+	    if (!got_delim && isset(MULTIBYTE) && raw_len > 0 &&
+		(unsigned char)raw[raw_len - 1] >= 0x80) {
+		size_t scan = raw_len > 4 ? raw_len - 4 : 0;
+		mbstate_t tmbs;
+		memset(&tmbs, 0, sizeof(tmbs));
+		while (scan < raw_len) {
+		    size_t r = mbrtowc(NULL, raw + scan, raw_len - scan, &tmbs);
+		    if (r == MB_INCOMPLETE) {
+			raw_len = scan;
+			break;
+		    } else if (r == MB_INVALID) {
+			memset(&tmbs, 0, sizeof(tmbs));
+			scan++;
+		    } else {
+			scan += r ? r : 1;
+		    }
+		}
+	    }
+#endif
+
+	    {
+		size_t lo = 0, hi = raw_len;
+		char *out;
+		if (ifs && *ifs) {
+		    while (lo < hi && (unsigned char)raw[lo] < 128U &&
+			   iwsep((unsigned char)raw[lo]))
+			lo++;
+		    while (hi > lo && (unsigned char)raw[hi - 1] < 128U &&
+			   iwsep((unsigned char)raw[hi - 1]))
+			hi--;
+		}
+		{
+		    size_t slen = hi - lo;
+		    int has_meta = 0;
+		    size_t i;
+		    for (i = lo; i < hi; i++) {
+			if (imeta((unsigned char)raw[i])) {
+			    has_meta = 1;
+			    break;
+			}
+		    }
+		    if (!has_meta) {
+			if (lo == 0 && raw) {
+			    raw[slen] = '\0';
+			    out = raw;
+			    raw = NULL;
+			} else {
+			    out = (char *)zalloc(slen + 1);
+			    if (slen)
+				memcpy(out, raw + lo, slen);
+			    out[slen] = '\0';
+			}
+		    } else {
+			out = metafy(raw + lo, (int)slen, META_DUP);
+		    }
+		    free(raw);
+		}
+		setsparam(reply, out);
+	    }
+	    if (!got_delim) {
+		if (readfd == coprocin) {
+		    close(coprocin);
+		    close(coprocout);
+		    coprocin = coprocout = -1;
+		}
+		return 1;
+	    }
+	    return errflag;
+	}
+    }
+
     zbuforig = zbuf = (!OPT_ISSET(ops,'z')) ? NULL :
 	(nonempty(bufstack)) ? (char *) getlinknode(bufstack) : ztrdup("");
     first = 1;
@@ -6711,9 +6955,15 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
 	    }
 	    *bptr = (char)c;
 	    if (isset(MULTIBYTE)) {
-		ret = mbrtowc(&wc, bptr, 1, &mbs);
-		if (!ret)	/* NULL */
+		if ((unsigned char)c < 0x80 && psh_ctype_is_utf8() &&
+		    mbsinit(&mbs)) {
 		    ret = 1;
+		    wc = (wchar_t)c;
+		} else {
+		    ret = mbrtowc(&wc, bptr, 1, &mbs);
+		    if (!ret)	/* NULL */
+			ret = 1;
+		}
 	    } else {
 		ret = 1;
 		wc = (wchar_t)c;
@@ -6911,9 +7161,15 @@ bin_read(char *name, char **args, Options ops, UNUSED(int func))
 	    }
 	    *bptr = (char)c;
 	    if (isset(MULTIBYTE)) {
-		ret = mbrtowc(&wc, bptr, 1, &mbs);
-		if (!ret)	/* NULL */
+		if ((unsigned char)c < 0x80 && psh_ctype_is_utf8() &&
+		    mbsinit(&mbs)) {
 		    ret = 1;
+		    wc = (wchar_t)c;
+		} else {
+		    ret = mbrtowc(&wc, bptr, 1, &mbs);
+		    if (!ret)	/* NULL */
+			ret = 1;
+		}
 	    } else {
 		ret = 1;
 		wc = (wchar_t)c;

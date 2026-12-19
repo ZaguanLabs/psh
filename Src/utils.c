@@ -4363,6 +4363,12 @@ freearray(char **s)
 
     DPUTS(!s, "freearray() with zero argument");
 
+    if (s && s == psh_borrowed_pparams) {
+	psh_borrowed_pparams = NULL;
+	psh_pparams_mut_gen++;
+	return;
+    }
+
     while (*s)
 	zsfree(*s++);
     free(t);

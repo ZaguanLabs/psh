@@ -2815,13 +2815,15 @@ psh_fast_assign_word(const char *name, const char *rhs, size_t rlen,
 }
 
 /* Direct associative-array element assignment/append for map[key]=val / +=val.
- * Consumes owned_val on success (returning pm) and leaves it untouched on failure. */
+ * If owned_val != NULL, consumes owned_val on success (returning pm) and leaves
+ * it untouched on failure. Otherwise reads (rhs, rlen) with zero intermediate dup. */
 #ifdef __GNUC__
 __attribute__((noinline))
 #endif
 static Param
 psh_try_fast_hash_assign(const char *s, size_t slen, unsigned hv,
-			 const char *sub, char *owned_val, int augment)
+			 const char *sub, char *owned_val,
+			 const char *rhs, size_t rlen, int augment)
 {
     const char *q;
     size_t klen;
@@ -2996,25 +2998,85 @@ psh_try_fast_hash_assign(const char *s, size_t slen, unsigned hv,
 	    unqueue_signals();
 	    return NULL;
 	}
-	if (epm->node.flags & PM_UNSET) {
-	    epm->node.flags &= ~PM_UNSET;
-	    zsfree(epm->u.str);
-	    epm->u.str = owned_val;
-	} else if (!augment) {
-	    zsfree(epm->u.str);
-	    epm->u.str = owned_val;
-	} else if (!*owned_val) {
-	    zsfree(owned_val);
-	} else if (!epm->u.str || !*epm->u.str) {
-	    zsfree(epm->u.str);
-	    epm->u.str = owned_val;
+	if (owned_val) {
+	    if (epm->node.flags & PM_UNSET) {
+		epm->node.flags &= ~PM_UNSET;
+		invalidate_scalar_cursor(epm);
+		zsfree(epm->u.str);
+		epm->u.str = owned_val;
+	    } else if (!augment) {
+		invalidate_scalar_cursor(epm);
+		zsfree(epm->u.str);
+		epm->u.str = owned_val;
+	    } else if (!*owned_val) {
+		zsfree(owned_val);
+	    } else if (!epm->u.str || !*epm->u.str) {
+		invalidate_scalar_cursor(epm);
+		zsfree(epm->u.str);
+		epm->u.str = owned_val;
+#ifndef ZSH_MEM
+		psh_record_scalar_exact(epm, owned_val,
+					owned_val[1] ? strlen(owned_val) : 1);
+#endif
+	    } else {
+		size_t vlen = owned_val[1] ? strlen(owned_val) : 1;
+#ifndef ZSH_MEM
+		invalidate_scalar_cursor_only(epm);
+		psh_append_scalar_owned(epm, owned_val, vlen);
+#else
+		size_t olen = strlen(epm->u.str);
+		char *ns = (char *)zrealloc(epm->u.str, olen + vlen + 1);
+		memcpy(ns + olen, owned_val, vlen + 1);
+		invalidate_scalar_cursor(epm);
+		epm->u.str = ns;
+#endif
+		zsfree(owned_val);
+	    }
 	} else {
-	    size_t olen = strlen(epm->u.str);
-	    size_t vlen = strlen(owned_val);
-	    char *ns = (char *)zrealloc(epm->u.str, olen + vlen + 1);
-	    memcpy(ns + olen, owned_val, vlen + 1);
-	    epm->u.str = ns;
-	    zsfree(owned_val);
+	    if ((epm->node.flags & PM_UNSET) || !augment) {
+		char *ns = (char *)zalloc(rlen + 1);
+		if (rlen)
+		    memcpy(ns, rhs, rlen);
+		ns[rlen] = '\0';
+		epm->node.flags &= ~PM_UNSET;
+		invalidate_scalar_cursor(epm);
+		zsfree(epm->u.str);
+		epm->u.str = ns;
+	    } else if (rlen == 0) {
+		/* nothing to append */
+	    } else if (!epm->u.str || !*epm->u.str) {
+		char *ns = (char *)zalloc(rlen + 1);
+		memcpy(ns, rhs, rlen);
+		ns[rlen] = '\0';
+		invalidate_scalar_cursor(epm);
+		zsfree(epm->u.str);
+		epm->u.str = ns;
+#ifndef ZSH_MEM
+		psh_record_scalar_exact(epm, ns, rlen);
+#endif
+	    } else {
+#ifndef ZSH_MEM
+		invalidate_scalar_cursor_only(epm);
+		psh_append_scalar_owned(epm, rhs, rlen);
+#else
+		size_t olen = strlen(epm->u.str);
+		if (rhs >= epm->u.str && rhs <= epm->u.str + olen) {
+		    char *ns = (char *)zalloc(olen + rlen + 1);
+		    memcpy(ns, epm->u.str, olen);
+		    memcpy(ns + olen, rhs, rlen);
+		    ns[olen + rlen] = '\0';
+		    invalidate_scalar_cursor(epm);
+		    zsfree(epm->u.str);
+		    epm->u.str = ns;
+		} else {
+		    char *ns = (char *)zrealloc(epm->u.str, olen + rlen + 1);
+		    memcpy(ns + olen, rhs, rlen);
+		    ns[olen + rlen] = '\0';
+		    invalidate_scalar_cursor(epm);
+		    epm->u.str = ns;
+		}
+#endif
+	    }
 	}
 	unqueue_signals();
 	return pm;
@@ -3030,10 +3092,57 @@ psh_try_fast_hash_assign(const char *s, size_t slen, unsigned hv,
     }
     epm->node.flags = PM_SCALAR | PM_HASHELEM;
     epm->gsu.s = &stdscalar_gsu;
-    epm->u.str = owned_val;
+    if (owned_val) {
+	epm->u.str = owned_val;
+    } else {
+	char *ns = (char *)zalloc(rlen + 1);
+	if (rlen)
+	    memcpy(ns, rhs, rlen);
+	ns[rlen] = '\0';
+	epm->u.str = ns;
+    }
     addhashnode(ht, ztrdup(key), epm);
     unqueue_signals();
     return pm;
+}
+
+static Param psh_try_fast_arr_assign(const char *s, size_t slen, unsigned hv,
+				     const char *sub, char *owned_val,
+				     const char *rhs, size_t rlen, int augment);
+
+/* Direct WC_ASSIGN subscripted arr[idx]=val / map[key]=val fast path for addvars(). */
+/**/
+int
+psh_fast_subscript_assign(const char *nm, const char *rhs, size_t rlen,
+			  int augment)
+{
+    const char *p = nm;
+    unsigned hv = 0;
+    size_t slen;
+
+    if (unset(EXECOPT) || isset(WARNCREATEGLOBAL) || isset(WARNNESTEDVAR) ||
+	paramtab != realparamtab ||
+	paramtab->getnode != getparamnode ||
+	paramtab->hash != hasher ||
+	paramtab->cmpnodes != strcmp)
+	return 0;
+    if (!((unsigned char)*p <= 0x7f &&
+	  (typtab[(unsigned char)*p] & IIDENT) && !idigit(*p)))
+	return 0;
+    do {
+	hv += (hv << 5) + (unsigned char)*p;
+	p++;
+    } while ((unsigned char)*p <= 0x7f &&
+	     (typtab[(unsigned char)*p] & IIDENT));
+    if (*p != '[')
+	return 0;
+    slen = (size_t)(p - nm);
+    if (!isset(KSHARRAYS) &&
+	psh_try_fast_arr_assign(nm, slen, hv, p + 1, NULL, rhs, rlen, augment))
+	return 1;
+    if (psh_try_fast_hash_assign(nm, slen, hv, p + 1, NULL, rhs, rlen, augment))
+	return 1;
+    return 0;
 }
 
 /* Shared fast path for 1-based in-bounds array element assignment/append.
@@ -6646,7 +6755,7 @@ assignsparam(char *s, char *val, int flags)
 					      (flags & ASSPM_AUGMENT) != 0);
 	    if (!apm)
 		apm = psh_try_fast_hash_assign(s, (size_t)(p - s), hv, p + 1,
-					       val,
+					       val, NULL, 0,
 					       (flags & ASSPM_AUGMENT) != 0);
 	    if (apm)
 		return apm;

@@ -1596,6 +1596,23 @@ mod_export HashTable aliastab;
 /**/
 mod_export HashTable sufaliastab;
  
+/**/
+unsigned long psh_alias_gen = 1;
+
+static void
+psh_disable_aliasnode(HashNode hn, int flags)
+{
+    psh_alias_gen++;
+    disablehashnode(hn, flags);
+}
+
+static void
+psh_enable_aliasnode(HashNode hn, int flags)
+{
+    psh_alias_gen++;
+    enablehashnode(hn, flags);
+}
+
 /* Create new hash tables for aliases */
 
 /**/
@@ -1610,8 +1627,8 @@ createaliastable(HashTable ht)
     ht->getnode     = gethashnode;
     ht->getnode2    = gethashnode2;
     ht->removenode  = removehashnode;
-    ht->disablenode = disablehashnode;
-    ht->enablenode  = enablehashnode;
+    ht->disablenode = psh_disable_aliasnode;
+    ht->enablenode  = psh_enable_aliasnode;
     ht->freenode    = freealiasnode;
     ht->printnode   = printaliasnode;
 }
@@ -1650,6 +1667,7 @@ createaliasnode(char *txt, int flags)
     al->node.flags = flags;
     al->text = txt;
     al->inuse = 0;
+    psh_alias_gen++;
     return al;
 }
 
@@ -1658,7 +1676,8 @@ static void
 freealiasnode(HashNode hn)
 {
     Alias al = (Alias) hn;
- 
+
+    psh_alias_gen++;
     zsfree(al->node.nam);
     zsfree(al->text);
     zfree(al, sizeof(struct alias));

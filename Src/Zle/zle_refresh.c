@@ -1262,6 +1262,54 @@ zrefresh(void)
 
     rpms.s = nbuf[rpms.ln = 0] + lpromptw;
     rpms.sen = *nbuf + winw;
+    {
+	/* Precompute per-position highlight attributes in O(tmpll + sum(region lens))
+	 * instead of O(tmpll * n_region_highlights) when many highlight spans exist
+	 * (e.g. zsh-syntax-highlighting / fast-syntax-highlighting on long lines). */
+	zattr stack_on[512], stack_off[512];
+	zattr *pre_on = NULL, *pre_off = NULL;
+	int use_pre = (n_region_highlights > 8 && tmpll > 0);
+	if (use_pre) {
+	    if (tmpll <= 512) {
+		pre_on = stack_on;
+		pre_off = stack_off;
+	    } else {
+		pre_on = (zattr *)zalloc((size_t)tmpll * sizeof(zattr));
+		pre_off = (zattr *)zalloc((size_t)tmpll * sizeof(zattr));
+	    }
+	    for (tmppos = 0; tmppos < tmpll; tmppos++) {
+		pre_on[tmppos] = default_atr_on;
+		pre_off[tmppos] = 0;
+	    }
+	    {
+		unsigned ireg;
+		struct region_highlight *rhp;
+		for (ireg = 0, rhp = region_highlights;
+		     ireg < n_region_highlights;
+		     ireg++, rhp++) {
+		    int offset = (rhp->flags & ZRH_PREDISPLAY) ? 0 : predisplaylen;
+		    int rstart = rhp->start + offset;
+		    int rend = rhp->end + offset;
+		    int pos;
+		    if (rstart < 0)
+			rstart = 0;
+		    if (rend > tmpll)
+			rend = tmpll;
+		    if (rstart >= rend)
+			continue;
+		    if (rhp->atr & (TXTFGCOLOUR|TXTBGCOLOUR)) {
+			zattr ratr = rhp->atr;
+			for (pos = rstart; pos < rend; pos++)
+			    pre_on[pos] = (pre_on[pos] & ~TXT_ATTR_ON_VALUES_MASK) | ratr;
+		    } else {
+			zattr ratr = rhp->atr;
+			for (pos = rstart; pos < rend; pos++)
+			    pre_on[pos] |= ratr;
+		    }
+		    pre_off[rend - 1] |= TXT_ATTR_OFF_FROM_ON(rhp->atr);
+		}
+	    }
+	}
     for (t = tmpline, tmppos = 0; tmppos < tmpll; t++, tmppos++) {
 	unsigned ireg;
 	zattr base_atr_on = default_atr_on, base_atr_off = 0;
@@ -1270,27 +1318,32 @@ zrefresh(void)
 	/*
 	 * Calculate attribute based on region.
 	 */
-	for (ireg = 0, rhp = region_highlights;
-	     ireg < n_region_highlights;
-	     ireg++, rhp++) {
-	    int offset;
-	    if (rhp->flags & ZRH_PREDISPLAY)
-		offset = 0;	/* include predisplay in start end */
-	    else
-		offset = predisplaylen; /* increment over it */
-	    if (rhp->start + offset <= tmppos &&
-		tmppos < rhp->end + offset) {
-		if (rhp->atr & (TXTFGCOLOUR|TXTBGCOLOUR)) {
-		    /* override colour with later entry */
-		    base_atr_on = (base_atr_on & ~TXT_ATTR_ON_VALUES_MASK) |
-			rhp->atr;
-		} else {
-		    /* no colour set yet */
-		    base_atr_on |= rhp->atr;
+	if (use_pre) {
+	    base_atr_on = pre_on[tmppos];
+	    base_atr_off = pre_off[tmppos];
+	} else {
+	    for (ireg = 0, rhp = region_highlights;
+		 ireg < n_region_highlights;
+		 ireg++, rhp++) {
+		int offset;
+		if (rhp->flags & ZRH_PREDISPLAY)
+		    offset = 0;	/* include predisplay in start end */
+		else
+		    offset = predisplaylen; /* increment over it */
+		if (rhp->start + offset <= tmppos &&
+		    tmppos < rhp->end + offset) {
+		    if (rhp->atr & (TXTFGCOLOUR|TXTBGCOLOUR)) {
+			/* override colour with later entry */
+			base_atr_on = (base_atr_on & ~TXT_ATTR_ON_VALUES_MASK) |
+			    rhp->atr;
+		    } else {
+			/* no colour set yet */
+			base_atr_on |= rhp->atr;
+		    }
+		    if (tmppos == rhp->end + offset - 1 ||
+			tmppos == tmpll - 1)
+			base_atr_off |= TXT_ATTR_OFF_FROM_ON(rhp->atr);
 		}
-		if (tmppos == rhp->end + offset - 1 ||
-		    tmppos == tmpll - 1)
-		    base_atr_off |= TXT_ATTR_OFF_FROM_ON(rhp->atr);
 	    }
 	}
 	if (special_atr_on & (TXTFGCOLOUR|TXTBGCOLOUR)) {
@@ -1481,6 +1534,11 @@ zrefresh(void)
 	    /* text wrapped */
 	    if (nextline(&rpms, 1))
 		break;
+	}
+    }
+	if (pre_on && pre_on != stack_on) {
+	    zfree(pre_on, (size_t)tmpll * sizeof(zattr));
+	    zfree(pre_off, (size_t)tmpll * sizeof(zattr));
 	}
     }
 

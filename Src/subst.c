@@ -983,7 +983,28 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
     if (inbrace && (*s == '(' || *s == Inpar))
 	return try_simple_arr_join(l, n, str, qt, s);
 
-    if (inbrace && (*s == Pound || *s == '#')) {
+    if (*s == Quest || *s == '?') {
+	char next = s[1];
+	if (inbrace) {
+	    if (next != Outbrace)
+		return 0;
+	    fstr = s + 2;
+	} else {
+	    if (!(next == '\0' ||
+		  ((unsigned char)next <= 0x7f && next != '[' && next != ':') ||
+		  (next != Inbrack && itok(next))))
+		return 0;
+	    fstr = s + 1;
+	}
+	val = subst_format_zlong((zlong)lastval, numbuf + sizeof(numbuf) - 1, &vlen);
+    } else if ((*s == Pound || *s == '#') &&
+	       (inbrace ? s[1] == Outbrace :
+		(s[1] == '\0' || s[1] == Dnull || s[1] == ' ' ||
+		 s[1] == '\t' || s[1] == '\n'))) {
+	fstr = inbrace ? (s + 2) : (s + 1);
+	val = subst_format_zlong((zlong)(pparams ? arrlen(pparams) : 0),
+				 numbuf + sizeof(numbuf) - 1, &vlen);
+    } else if (inbrace && (*s == Pound || *s == '#')) {
 	const char *idbeg;
 	unsigned hv = 0;
 	Param pm;
@@ -1265,6 +1286,67 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 			return 0;
 		}
 	    }
+	} else if (inbrace && *s == ':' && idigit(s[1])) {
+	    /* Fast ${var:off} and ${var:off:len} substring extraction for
+	     * non-negative decimal offset/length on plain ASCII scalars. */
+	    char *sp = s + 1;
+	    zlong off = 0, sublen = -1;
+	    int has_sublen = 0, digits = 0;
+	    while (idigit(*sp) && digits < 15) {
+		off = off * 10 + (*sp - '0');
+		sp++;
+		digits++;
+	    }
+	    if (*sp == ':') {
+		sp++;
+		if (!idigit(*sp))
+		    return 0;
+		sublen = 0;
+		digits = 0;
+		while (idigit(*sp) && digits < 15) {
+		    sublen = sublen * 10 + (*sp - '0');
+		    sp++;
+		    digits++;
+		}
+		has_sublen = 1;
+	    }
+	    if (*sp != Outbrace)
+		return 0;
+	    fstr = sp + 1;
+	    pm = subst_lookup_param(idbeg, idlen, hv);
+	    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+					  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					  PM_LOWER|PM_UPPER)) ||
+		PM_TYPE(pm->node.flags) != PM_SCALAR ||
+		pm->gsu.s != &stdscalar_gsu)
+		return 0;
+	    val = pm->u.str ? pm->u.str : "";
+	    {
+		const unsigned char *vp = (const unsigned char *)val;
+		if (isset(MULTIBYTE)) {
+		    while (*vp) {
+			if (*vp >= 0x80)
+			    return 0;
+			vp++;
+		    }
+		} else {
+		    while (*vp) {
+			if (*vp == (unsigned char)Meta)
+			    return 0;
+			vp++;
+		    }
+		}
+		vlen = (size_t)(vp - (const unsigned char *)val);
+	    }
+	    if ((size_t)off >= vlen) {
+		val = "";
+		vlen = 0;
+	    } else {
+		val += (size_t)off;
+		vlen -= (size_t)off;
+		if (has_sublen && (size_t)sublen < vlen)
+		    vlen = (size_t)sublen;
+	    }
 	} else {
 	    int has_def = 0, is_plus = 0, colon = 0;
 	    const char *def = NULL;
@@ -1510,23 +1592,52 @@ psh_append_zlong(char *dst, zlong v)
 
 /* Single-pass double-quoted template interpolation for words containing
  * multiple $var / $arr[expr] / $((expr)) expansions, eliminating quadratic
- * per-substitution heap reallocations and redundant matheval()/convbase(). */
+ * per-substitution heap reallocations and redundant matheval()/convbase().
+ * Uses a 512-byte stack buffer for short strings and grows dynamically up to
+ * 64 KiB on demand. */
+#define PSH_DQUOTE_GROW(need_extra) do { \
+    size_t _need = (size_t)(out - outbuf) + (size_t)(need_extra) + 24u; \
+    if (_need > out_cap) { \
+	size_t _nc = out_cap * 2u; \
+	char *_nb; \
+	if (_need > 65536u) { if (heap_buf) free(heap_buf); return 0; } \
+	while (_nc < _need) _nc *= 2u; \
+	if (_nc > 65536u) _nc = 65536u; \
+	if (heap_buf) { \
+	    _nb = (char *)realloc(heap_buf, _nc); \
+	} else { \
+	    _nb = (char *)malloc(_nc); \
+	    if (_nb) memcpy(_nb, outbuf, (size_t)(out - outbuf)); \
+	} \
+	if (!_nb) { if (heap_buf) free(heap_buf); return 0; } \
+	out = _nb + (out - outbuf); \
+	outbuf = heap_buf = _nb; \
+	out_cap = _nc; \
+	out_lim = outbuf + out_cap - 24u; \
+    } \
+} while (0)
+
 PSH_NOINLINE int
 psh_try_fast_dquote_interp(LinkNode node, char *str3)
 {
-    char outbuf[512];
+    char stack_buf[512];
+    char *heap_buf = NULL;
+    char *outbuf = stack_buf;
+    size_t out_cap = sizeof(stack_buf);
     char *out = outbuf;
-    char *out_lim = outbuf + sizeof(outbuf) - 24;
+    char *out_lim = outbuf + out_cap - 24;
     char *p = str3 + 1;
     int did_math = 0;
 
     while (*p != Dnull) {
 	unsigned char c = (unsigned char)*p;
 	if (!c)
-	    return 0;
+	    goto bail;
 	if (c == (unsigned char)Meta) {
-	    if (!p[1] || out + 2 >= out_lim)
-		return 0;
+	    if (!p[1])
+		goto bail;
+	    if (out + 2 >= out_lim)
+		PSH_DQUOTE_GROW(2);
 	    *out++ = *p++;
 	    *out++ = *p++;
 	    continue;
@@ -1542,15 +1653,15 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 			(qc >= (unsigned char)Pound &&
 			 qc <= (unsigned char)Marker &&
 			 qc != (unsigned char)Dash))
-			return 0;
+			goto bail;
 		    q++;
 		}
 		if (*q != Outparmath || q <= p + 3 || q[-1] != ')')
-		    return 0;
+		    goto bail;
 		if (!psh_eval_simple_int_arith(p + 3, q - 1, &ival))
-		    return 0;
+		    goto bail;
 		if (out >= out_lim)
-		    return 0;
+		    PSH_DQUOTE_GROW(24);
 		out = psh_append_zlong(out, ival);
 		did_math = 1;
 		p = q + 1;
@@ -1568,7 +1679,7 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 
 		if (!((unsigned char)*s <= 0x7f &&
 		      (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
-		    return 0;
+		    goto bail;
 		idbeg = s;
 		do {
 		    hv += (hv << 5) + (unsigned char)*s;
@@ -1583,11 +1694,11 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 		    zlong idx = 0;
 		    if (!subst_parse_sub_expr(&sub, &idx) || idx == 0 ||
 			*sub != close_br)
-			return 0;
+			goto bail;
 		    s = sub + 1;
 		    if (inbrace) {
 			if (*s != Outbrace)
-			    return 0;
+			    goto bail;
 			s++;
 		    } else {
 			unsigned char next = (unsigned char)*s;
@@ -1595,18 +1706,18 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 			      (next <= 0x7f && next != '[' && next != ':') ||
 			      (next != (unsigned char)Inbrack &&
 			       itok((char)next))))
-			    return 0;
+			    goto bail;
 		    }
 		    pm = subst_lookup_param(idbeg, idlen, hv);
 		    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|
 						  PM_LEFT|PM_RIGHT_B|
 						  PM_RIGHT_Z|PM_LOWER|
 						  PM_UPPER)))
-			return 0;
+			goto bail;
 		    if (!psh_fast_param_elem(pm, idx, &val, &vlen))
-			return 0;
+			goto bail;
 		    if (vlen > (size_t)(out_lim - out))
-			return 0;
+			PSH_DQUOTE_GROW(vlen);
 		    if (vlen) {
 			memcpy(out, val, vlen);
 			out += vlen;
@@ -1616,7 +1727,7 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 		} else {
 		    if (inbrace) {
 			if (*s != Outbrace)
-			    return 0;
+			    goto bail;
 			s++;
 		    } else {
 			unsigned char next = (unsigned char)*s;
@@ -1624,25 +1735,25 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 			      (next <= 0x7f && next != '[' && next != ':') ||
 			      (next != (unsigned char)Inbrack &&
 			       itok((char)next))))
-			    return 0;
+			    goto bail;
 		    }
 		    pm = subst_lookup_param(idbeg, idlen, hv);
 		    if (!pm || (pm->node.flags & PM_UNSET)) {
 			if (unset(UNSET) ||
 			    (pm && (pm->node.flags & (PM_AUTOLOAD|PM_SPECIAL))))
-			    return 0;
+			    goto bail;
 			p = s;
 			continue;
 		    }
 		    if (pm->node.flags & (PM_AUTOLOAD|PM_LEFT|PM_RIGHT_B|
 					  PM_RIGHT_Z|PM_LOWER|PM_UPPER))
-			return 0;
+			goto bail;
 		    if (PM_TYPE(pm->node.flags) == PM_SCALAR &&
 			pm->gsu.s == &stdscalar_gsu) {
 			val = pm->u.str ? pm->u.str : "";
 			vlen = strlen(val);
 			if (vlen > (size_t)(out_lim - out))
-			    return 0;
+			    PSH_DQUOTE_GROW(vlen);
 			if (vlen) {
 			    memcpy(out, val, vlen);
 			    out += vlen;
@@ -1654,24 +1765,24 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 			pm->gsu.i == &stdinteger_gsu &&
 			!pm->base && !pm->width) {
 			if (out >= out_lim)
-			    return 0;
+			    PSH_DQUOTE_GROW(24);
 			out = psh_append_zlong(out, pm->u.val);
 			p = s;
 			continue;
 		    }
-		    return 0;
+		    goto bail;
 		}
 	    }
 	}
 	if (c >= (unsigned char)Pound && c <= (unsigned char)Marker)
-	    return 0;
+	    goto bail;
 	if (out >= out_lim)
-	    return 0;
+	    PSH_DQUOTE_GROW(1);
 	*out++ = (char)c;
 	p++;
     }
     if (p[1] != '\0')
-	return 0;
+	goto bail;
 
     if (did_math)
 	outputradix = outputunderscore = 0;
@@ -1686,10 +1797,18 @@ psh_try_fast_dquote_interp(LinkNode node, char *str3)
 	    memcpy(res, outbuf, outlen);
 	    res[outlen] = '\0';
 	}
+	if (heap_buf)
+	    free(heap_buf);
 	setdata(node, (void *)res);
     }
     return 1;
+
+bail:
+    if (heap_buf)
+	free(heap_buf);
+    return 0;
 }
+#undef PSH_DQUOTE_GROW
 
 /**/
 static LinkNode
