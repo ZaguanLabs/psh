@@ -574,7 +574,7 @@ bin_syserror(char *nam, char **args, Options ops, UNUSED(int func))
 static int
 bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 {
-    int cloexec = 1, unlock = 0, readlock = 0;
+    int cloexec = 1, unlock = 0, readlock = 0, by_fd = 0;
     double timeout = -1;
     long timeout_interval = 1e6;
     mnumber timeout_param;
@@ -592,6 +592,11 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 	    break;
 	while ((opt = *optptr)) {
 	    switch (opt) {
+	    case 'd':
+		/* lock or unlock an already-open file descriptor directly */
+		by_fd = 1;
+		break;
+
 	    case 'e':
 		/* keep lock on "exec" */
 		cloexec = 0;
@@ -715,6 +720,19 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 	    return 1;
 	}
 	flock_fd = (fdnum.type & MN_FLOAT) ? (int)fdnum.u.d : (int)fdnum.u.l;
+	if (by_fd) {
+	    lck.l_type = F_UNLCK;
+	    lck.l_whence = SEEK_SET;
+	    lck.l_start = 0;
+	    lck.l_len = 0;
+	    while (fcntl(flock_fd, F_SETLK, &lck) < 0) {
+		if (errno == EINTR)
+		    continue;
+		zwarnnam(nam, "failed to unlock fd %d: %e", flock_fd, errno);
+		return 1;
+	    }
+	    return 0;
+	}
 	if (zcloselockfd(flock_fd) < 0) {
 	    zwarnnam(nam, "flock: file descriptor %d not in use for locking",
 		     flock_fd);
@@ -723,27 +741,41 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 	return 0;
     }
 
-    if (readlock)
-	flags = O_RDONLY | O_NOCTTY;
-    else
-	flags = O_RDWR | O_NOCTTY;
-    if ((flock_fd = open(unmeta(args[0]), flags)) < 0) {
-	zwarnnam(nam, "failed to open %s for %sing: %e", args[0],
-		 readlock ? "read" : "writ", errno);
-	return 1;
-    }
-    flock_fd = movefd(flock_fd);
-    if (flock_fd == -1)
-	return 1;
+    if (by_fd) {
+	mnumber fdnum = matheval(args[0]);
+	if (errflag)
+	    return 1;
+	if (((fdnum.type & MN_FLOAT) &&
+	     !(fdnum.u.d >= 0.0 && fdnum.u.d < (double)INT_MAX + 1.0)) ||
+	    (!(fdnum.type & MN_FLOAT) &&
+	     (fdnum.u.l < 0 || fdnum.u.l > INT_MAX))) {
+	    zwarnnam(nam, "flock: file descriptor out of range: %s", args[0]);
+	    return 1;
+	}
+	flock_fd = (fdnum.type & MN_FLOAT) ? (int)fdnum.u.d : (int)fdnum.u.l;
+    } else {
+	if (readlock)
+	    flags = O_RDONLY | O_NOCTTY;
+	else
+	    flags = O_RDWR | O_NOCTTY;
+	if ((flock_fd = open(unmeta(args[0]), flags)) < 0) {
+	    zwarnnam(nam, "failed to open %s for %sing: %e", args[0],
+		     readlock ? "read" : "writ", errno);
+	    return 1;
+	}
+	flock_fd = movefd(flock_fd);
+	if (flock_fd == -1)
+	    return 1;
 #ifdef FD_CLOEXEC
-    if (cloexec)
-    {
-	long fdflags = fcntl(flock_fd, F_GETFD, 0);
-	if (fdflags != (long)-1)
-	    fcntl(flock_fd, F_SETFD, fdflags | FD_CLOEXEC);
-    }
+	if (cloexec)
+	{
+	    long fdflags = fcntl(flock_fd, F_GETFD, 0);
+	    if (fdflags != (long)-1)
+		fcntl(flock_fd, F_SETFD, fdflags | FD_CLOEXEC);
+	}
 #endif
-    addlockfd(flock_fd, cloexec);
+	addlockfd(flock_fd, cloexec);
+    }
 
     lck.l_type = readlock ? F_RDLCK : F_WRLCK;
     lck.l_whence = SEEK_SET;
@@ -771,20 +803,21 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 	/* Try acquiring lock, loop until timeout. */
 	while (fcntl(flock_fd, F_SETLK, &lck) < 0) {
 	    if (errflag) {
-                zclose(flock_fd);
+		if (!by_fd) zclose(flock_fd);
 		return 1;
-            }
+	    }
 	    if (errno != EINTR && errno != EACCES && errno != EAGAIN) {
-                zclose(flock_fd);
-		zwarnnam(nam, "failed to lock file %s: %e", args[0], errno);
+		if (!by_fd) zclose(flock_fd);
+		zwarnnam(nam, "failed to lock %s %s: %e",
+			 by_fd ? "fd" : "file", args[0], errno);
 		return 1;
 	    }
 	    zgettime_monotonic_if_available(&now);
 	    remaining_us = timespec_diff_us(&now, &end);
 	    if (remaining_us <= 0) {
-                zclose(flock_fd);
+		if (!by_fd) zclose(flock_fd);
 		return 2;
-            }
+	    }
 	    if (remaining_us <= timeout_interval) {
 		timeout_interval = remaining_us;
 	    }
@@ -793,13 +826,14 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
     } else {
 	while (fcntl(flock_fd, timeout == 0 ? F_SETLK : F_SETLKW, &lck) < 0) {
 	    if (errflag) {
-                zclose(flock_fd);
+		if (!by_fd) zclose(flock_fd);
 		return 1;
-            }
+	    }
 	    if (errno == EINTR)
 		continue;
-            zclose(flock_fd);
-	    zwarnnam(nam, "failed to lock file %s: %e", args[0], errno);
+	    if (!by_fd) zclose(flock_fd);
+	    zwarnnam(nam, "failed to lock %s %s: %e",
+		     by_fd ? "fd" : "file", args[0], errno);
 	    return 1;
 	}
     }
@@ -812,6 +846,94 @@ bin_zsystem_flock(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
     zwarnnam(nam, "flock: not implemented on this system");
     return 255;
 #endif /* HAVE_FCNTL_H */
+}
+
+
+/*
+ * Truncate an open file descriptor to an exact byte length.
+ * Usage: zsystem ftruncate <fd> <bytes>
+ */
+/**/
+static int
+bin_zsystem_ftruncate(char *nam, char **args,
+		      UNUSED(Options ops), UNUSED(int func))
+{
+    zlong fdval, szval;
+    int fd;
+
+    if (!args[0] || !args[1] || args[2]) {
+	zwarnnam(nam, "ftruncate: usage: zsystem ftruncate <fd> <bytes>");
+	return 1;
+    }
+    fdval = mathevali(args[0]);
+    if (errflag || fdval < 0 || fdval > INT_MAX) {
+	if (!errflag)
+	    zwarnnam(nam, "ftruncate: invalid file descriptor: %s", args[0]);
+	return 1;
+    }
+    szval = mathevali(args[1]);
+    if (errflag || szval < 0) {
+	if (!errflag)
+	    zwarnnam(nam, "ftruncate: invalid length: %s", args[1]);
+	return 1;
+    }
+    fd = (int)fdval;
+    while (ftruncate(fd, (off_t)szval) < 0) {
+	if (errno == EINTR)
+	    continue;
+	zwarnnam(nam, "ftruncate failed on fd %d: %e", fd, errno);
+	return 1;
+    }
+    return 0;
+}
+
+/*
+ * Flush kernel buffers for an open file descriptor to storage.
+ * Usage: zsystem fsync [-d] <fd>
+ */
+/**/
+static int
+bin_zsystem_fsync(char *nam, char **args,
+		  UNUSED(Options ops), UNUSED(int func))
+{
+    int data_only = 0;
+    zlong fdval;
+    int fd;
+
+    while (*args && **args == '-') {
+	if (!strcmp(*args, "--")) { args++; break; }
+	if (!strcmp(*args, "-d")) { data_only = 1; args++; }
+	else {
+	    zwarnnam(nam, "fsync: unknown option: %s", *args);
+	    return 1;
+	}
+    }
+    if (!args[0] || args[1]) {
+	zwarnnam(nam, "fsync: usage: zsystem fsync [-d] <fd>");
+	return 1;
+    }
+    fdval = mathevali(args[0]);
+    if (errflag || fdval < 0 || fdval > INT_MAX) {
+	if (!errflag)
+	    zwarnnam(nam, "fsync: invalid file descriptor: %s", args[0]);
+	return 1;
+    }
+    fd = (int)fdval;
+    for (;;) {
+	int rc;
+#if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
+	rc = data_only ? fdatasync(fd) : fsync(fd);
+#else
+	(void)data_only;
+	rc = fsync(fd);
+#endif
+	if (rc == 0)
+	    return 0;
+	if (errno == EINTR)
+	    continue;
+	zwarnnam(nam, "fsync failed on fd %d: %e", fd, errno);
+	return 1;
+    }
 }
 
 
@@ -834,7 +956,9 @@ bin_zsystem_supports(char *nam, char **args,
     }
 
     /* stupid but logically this should work... */
-    if (!strcmp(*args, "supports"))
+    if (!strcmp(*args, "supports") ||
+	!strcmp(*args, "ftruncate") ||
+	!strcmp(*args, "fsync"))
 	return 0;
 #ifdef HAVE_FCNTL_H
     if (!strcmp(*args, "flock"))
@@ -851,6 +975,10 @@ bin_zsystem(char *nam, char **args, Options ops, int func)
     /* If more commands are implemented, this can be more sophisticated */
     if (!strcmp(*args, "flock")) {
 	return bin_zsystem_flock(nam, args+1, ops, func);
+    } else if (!strcmp(*args, "ftruncate")) {
+	return bin_zsystem_ftruncate(nam, args+1, ops, func);
+    } else if (!strcmp(*args, "fsync")) {
+	return bin_zsystem_fsync(nam, args+1, ops, func);
     } else if (!strcmp(*args, "supports")) {
 	return bin_zsystem_supports(nam, args+1, ops, func);
     }

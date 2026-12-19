@@ -1761,6 +1761,306 @@ def test_rusage_batch_poll_and_vfork_edge_cases():
         assert "R153_OK total=1000" in r.stdout, r.stdout
 
 
+def test_v5_demux_cancel_drain_clean_env_stdin_nul_content_length():
+    """Protocol v5 core: -I demux, cancel auto-drain, -E clean env >64 & non-ident keys,
+    --stdin/--stdin-file, -0 NUL records, and --content-length LSP/MCP framing."""
+    with tempfile.TemporaryDirectory() as td:
+        infile = os.path.join(td, "in.txt")
+        with open(infile, "wb") as f:
+            f.write(b"line1\nline2\n" * 1000)
+        sock_path = os.path.join(td, "cl.sock")
+        env = os.environ.copy()
+        env["SECRET_SHOULD_NOT_LEAK"] = "topsecret"
+
+        r = run_psh(f'''
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+
+            # 1. Clean env (-E), non-identifier keys, and >64 env vars (80 vars)
+            typeset -a eargs=(-E -e "FOO-BAR=baz=qux" -e "a.b=42" -e "PATH=/usr/bin:/bin")
+            for i in {{1..80}}; do eargs+=(-e "V${{i}}=${{i}}"); done
+            pshd_exec "${{eargs[@]}}" -- python3 -c 'import os; assert "SECRET_SHOULD_NOT_LEAK" not in os.environ; assert os.environ["FOO-BAR"] == "baz=qux"; assert os.environ["a.b"] == "42"; assert os.environ["V80"] == "80"; ks = set(os.environ.keys()) - {{"LC_CTYPE"}}; assert len(ks) == 83, len(ks); print("CLEAN_ENV_OK")' || exit 2
+            [[ "$REPLY" == $'CLEAN_ENV_OK\\n' ]] || exit 3
+
+            # 2. One-shot --stdin (binary-safe with NUL + newlines) and --stdin-file
+            pshd_exec --stdin $'alpha\\0beta\\ngamma' -- python3 -c 'import sys; d = sys.stdin.buffer.read(); assert d == b"alpha\\x00beta\\ngamma", repr(d); print("STDIN_OK")' || exit 4
+            [[ "$REPLY" == $'STDIN_OK\\n' ]] || exit 5
+
+            pshd_exec --stdin-file "{infile}" -- python3 -c 'import sys; d = sys.stdin.buffer.read(); assert len(d) == 12000; print("SFILE_OK")' || exit 6
+            [[ "$REPLY" == $'SFILE_OK\\n' ]] || exit 7
+
+            # 3. Client-side demux: pshd_poll -I <id> preserves other IDs in FIFO order
+            pshd_submit -- /bin/echo jobA || exit 8
+            ja=$REPLY
+            pshd_submit -- /bin/echo jobB || exit 9
+            jb=$REPLY
+            # Specifically wait/poll only for jb first
+            pshd_poll -I "$jb" -t 5000 || exit 10
+            [[ $PSHD_EVENT == done && $PSHD_ID == $jb && $PSHD_OUTPUT == $'jobB\\n' ]] || exit 11
+            # ja must still be queued and immediately retrievable!
+            pshd_poll -I "$ja" -t 5000 || exit 12
+            [[ $PSHD_EVENT == done && $PSHD_ID == $ja && $PSHD_OUTPUT == $'jobA\\n' ]] || exit 13
+
+            # 4. Cancel auto-drain: purge buffered & in-flight stream_data on pshd_cancel
+            pshd_stream -l -t 10000 -- python3 -c 'import sys, time
+for i in range(500):
+    sys.stdout.write(f"burst-{{i}}\\n")
+sys.stdout.flush()
+time.sleep(5)
+' || exit 14
+            sc=$REPLY
+            # Read just 1 line so hundreds more are buffered in socket/evq
+            pshd_poll -I "$sc" -t 5000 || exit 15
+            [[ $PSHD_EVENT == stream_data ]] || exit 16
+            pshd_cancel "$sc" || exit 17
+            # Next event for sc MUST be terminal done with PSHD_CANCELLED=1 (zero stale stream_data!)
+            pshd_poll -I "$sc" -t 5000 || exit 18
+            [[ $PSHD_EVENT == done && $PSHD_ID == $sc && $PSHD_CANCELLED == 1 ]] || {{ print -r -- "BAD_CANCEL ev=$PSHD_EVENT id=$PSHD_ID c=$PSHD_CANCELLED"; exit 19; }}
+
+            # 5. NUL-delimited framing (-0) on pshd_stream + batch -b
+            pshd_stream -0 -t 5000 -- python3 -c 'import sys; sys.stdout.buffer.write(b"a b\\0line1\\nline2\\0\\0last\\0"); sys.stdout.buffer.flush()' || exit 20
+            sn=$REPLY
+            typeset -a got_nul=() batch=()
+            while true; do
+                pshd_poll -I "$sn" -b batch -t 5000 || exit 21
+                if [[ $PSHD_EVENT == stream_data ]]; then
+                    got_nul+=("${{batch[@]}}")
+                    pshd_credit "$sn" "$(( PSHD_BYTES + PSHD_BATCH_COUNT ))"
+                elif [[ $PSHD_EVENT == done ]]; then
+                    break
+                fi
+            done
+            (( $#got_nul == 4 )) || {{ print -r -- "BAD_NUL_CNT=$#got_nul"; exit 22; }}
+            [[ "${{got_nul[1]}}" == "a b" && "${{got_nul[2]}}" == $'line1\\nline2' && "${{got_nul[3]}}" == "" && "${{got_nul[4]}}" == "last" ]] || exit 23
+
+            # 6. Content-Length framing (--content-length + pshd_send -L) on pshd_stream (UTF-8 multi-byte + split writes)
+            pshd_stream --content-length -t 5000 -- python3 -c 'import sys
+def read_msg():
+    hdr = b""
+    while b"\\r\\n\\r\\n" not in hdr:
+        ch = sys.stdin.buffer.read(1)
+        if not ch: return None
+        hdr += ch
+    cl = int([l for l in hdr.decode().splitlines() if l.lower().startswith("content-length:")][0].split(":")[1].strip())
+    return sys.stdin.buffer.read(cl)
+m = read_msg()
+assert m == "hello \u00e5\u00e4\u00f6!".encode("utf-8"), repr(m)
+resp1 = b"{{\\"ok\\":1,\\"txt\\":\\"caf\\xc3\\xa9\\"}}"
+hdr1 = f"Content-Type: application/json\\r\\nContent-Length: {{len(resp1)}}\\r\\n\\r\\n".encode()
+# Write in tiny fragmented chunks to stress reassembly
+for part in (hdr1[:12], hdr1[12:], resp1[:5], resp1[5:]):
+    sys.stdout.buffer.write(part); sys.stdout.buffer.flush()
+resp2 = b"{{\\"ok\\":2}}"
+sys.stdout.buffer.write(f"content-length: {{len(resp2)}}\\n\\n".encode() + resp2)
+sys.stdout.buffer.flush()
+' || exit 24
+            slsp=$REPLY
+            pshd_send "$slsp" -L -e $'hello \u00e5\u00e4\u00f6!' || exit 25
+            typeset -a lsp_msgs=()
+            while true; do
+                pshd_poll -I "$slsp" -t 5000 || exit 26
+                if [[ $PSHD_EVENT == stream_data ]]; then
+                    lsp_msgs+=("$PSHD_OUTPUT")
+                    pshd_credit "$slsp" "${{#PSHD_OUTPUT}}"
+                elif [[ $PSHD_EVENT == done ]]; then
+                    break
+                fi
+            done
+            (( $#lsp_msgs == 2 )) || {{ print -r -- "BAD_LSP_CNT=$#lsp_msgs"; exit 27; }}
+            [[ "${{lsp_msgs[1]}}" == $'{{"ok":1,"txt":"caf\u00e9"}}' && "${{lsp_msgs[2]}}" == '{{"ok":2}}' ]] || exit 28
+
+            # 7. Content-Length framing on AF_UNIX sockets (pshd_listen --content-length + pshd_sock_send -L)
+            pshd_listen --content-length -r "{sock_path}" || exit 29
+            lid=$REPLY
+            pshd_connect --content-length "{sock_path}" || exit 30
+            cid=$REPLY
+            pshd_poll -I "$lid" -t 5000 || exit 31
+            [[ $PSHD_EVENT == sock_accept && $PSHD_LISTENER_ID == $lid ]] || exit 32
+            scid=$PSHD_CONN_ID
+            pshd_sock_send "$cid" -L '{{"rpc":"ping"}}' || exit 33
+            pshd_poll -I "$scid" -t 5000 || exit 34
+            [[ $PSHD_EVENT == sock_data && $PSHD_OUTPUT == '{{"rpc":"ping"}}' ]] || exit 35
+            pshd_sock_close "$cid"
+            pshd_sock_close "$scid"
+            pshd_sock_close "$lid"
+
+            print -r -- "R158_V5_CORE_OK"
+            pshd_close
+        ''', env=env)
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "R158_V5_CORE_OK" in r.stdout, r.stdout
+
+
+def test_v5_http_sse_proxy_memfd_and_tcp_http_server():
+    """Protocol v5 Round 159: native --sse coalescing, --proxy/--noproxy/--compressed,
+    zero-copy >1 MiB bidirectional memfd (jobs & HTTP), TCP sockets, and HTTP/1.1 server mode."""
+    import gzip
+    import http.server
+    import threading
+
+    class TestHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("http://example.invalid/via-proxy"):
+                body = b"PROXY_OK:" + self.path.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                # Event 1: BOM + comment + retry + id + event + multi-line data
+                self.wfile.write(
+                    b"\xef\xbb\xbf: keepalive comment\r\n"
+                    b"retry: 2500\r\n"
+                    b"id: evt-1\r\n"
+                    b"event: delta\r\n"
+                    b"data: hello\r\n"
+                    b"data: world\r\n"
+                    b"\r\n"
+                )
+                self.wfile.flush()
+                # Event 2: default event ("message"), persistent id ("evt-1")
+                self.wfile.write(b"data: second\n\n")
+                self.wfile.flush()
+                return
+            if self.path == "/gzip":
+                raw = b"compressed-payload-" * 200
+                gz = gzip.compress(raw)
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
+                return
+            if self.path == "/direct":
+                body = b"DIRECT_OK"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            cl = int(self.headers.get("Content-Length", "0"))
+            data = self.rfile.read(cl) if cl > 0 else b""
+            if self.path == "/echo-big":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        r = run_psh(f'''
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+            (( (PSHD_CAPS & 128) != 0 )) || exit 2
+
+            # 1. Native --sse coalescing (BOM, comment, retry, id persistence, multi-line data)
+            pshd_http --sse -t 5000 "http://127.0.0.1:{port}/sse" || exit 3
+            hsse=$REPLY
+            typeset -a sse_evs=() sse_ids=() sse_data=() sse_retries=()
+            while true; do
+                pshd_poll -I "$hsse" -t 5000 || exit 4
+                if [[ $PSHD_EVENT == http_sse ]]; then
+                    sse_evs+=("$PSHD_SSE_EVENT")
+                    sse_ids+=("$PSHD_SSE_ID")
+                    sse_data+=("$PSHD_OUTPUT")
+                    sse_retries+=("$PSHD_SSE_RETRY")
+                    pshd_credit "$hsse" "$(( PSHD_BYTES + 16 ))"
+                elif [[ $PSHD_EVENT == http_done ]]; then
+                    (( PSHD_HTTP_STATUS == 200 )) || exit 5
+                    break
+                fi
+            done
+            (( $#sse_evs == 2 )) || {{ print -r -- "BAD_SSE_CNT=$#sse_evs"; exit 6; }}
+            [[ "${{sse_evs[1]}}" == "delta" && "${{sse_ids[1]}}" == "evt-1" && "${{sse_retries[1]}}" == "2500" && "${{sse_data[1]}}" == $'hello\\nworld' ]] || exit 7
+            [[ "${{sse_evs[2]}}" == "message" && "${{sse_ids[2]}}" == "evt-1" && "${{sse_data[2]}}" == "second" ]] || exit 8
+
+            # 2. --compressed + --proxy + --noproxy
+            pshd_http --compressed -t 5000 "http://127.0.0.1:{port}/gzip" || exit 9
+            pshd_wait "$REPLY" -t 5000 || exit 10
+            (( PSHD_HTTP_STATUS == 200 && $#PSHD_OUTPUT == 3800 )) || exit 11
+
+            pshd_http --proxy "http://127.0.0.1:{port}" -t 5000 "http://example.invalid/via-proxy" || exit 12
+            pshd_wait "$REPLY" -t 5000 || exit 13
+            [[ "$PSHD_OUTPUT" == "PROXY_OK:http://example.invalid/via-proxy" ]] || {{ print -r -- "BAD_PROXY=$PSHD_OUTPUT err=$PSHD_ERROR"; exit 14; }}
+
+            pshd_http --proxy "http://127.0.0.1:1" --noproxy "127.0.0.1" -t 5000 "http://127.0.0.1:{port}/direct" || exit 15
+            pshd_wait "$REPLY" -t 5000 || exit 16
+            [[ "$PSHD_OUTPUT" == "DIRECT_OK" ]] || exit 17
+
+            # 3. Zero-copy bidirectional >1 MiB memfd on job (--stdin 1.5 MiB -> cat -> -m 4 MiB stdout)
+            typeset bigchunk="${{(l:1024::A:)}}"
+            typeset big=""
+            for i in {{1..1536}}; do big+="$bigchunk"; done
+            big+="TAILMARK"
+            integer expect_len=$#big
+            (( expect_len == 1572872 )) || exit 18
+            pshd_exec -m 4194304 -t 10000 --stdin "$big" -- /bin/cat || exit 19
+            (( $#REPLY == expect_len )) || {{ print -r -- "BAD_JOB_MEMFD got=$#REPLY exp=$expect_len"; exit 20; }}
+            [[ "${{REPLY[-8,-1]}}" == "TAILMARK" ]] || exit 21
+
+            # 4. Zero-copy bidirectional >1 MiB memfd on HTTP POST & response (-d 1.5 MiB -> -m 4 MiB)
+            pshd_http -X POST -d "$big" -m 4194304 -t 10000 "http://127.0.0.1:{port}/echo-big" || exit 22
+            pshd_wait "$REPLY" -t 10000 || exit 23
+            (( PSHD_HTTP_STATUS == 200 && $#PSHD_OUTPUT == expect_len )) || {{ print -r -- "BAD_HTTP_MEMFD st=$PSHD_HTTP_STATUS len=$#PSHD_OUTPUT err=$PSHD_ERROR"; exit 24; }}
+            [[ "${{PSHD_OUTPUT[-8,-1]}}" == "TAILMARK" ]] || exit 25
+
+            # 5. TCP socket listener & client (ephemeral port + PSHD_LISTEN_PORT + PSHD_PEER_ADDR)
+            pshd_listen -l "tcp://127.0.0.1:0" || exit 26
+            tlid=$REPLY
+            tport=$PSHD_LISTEN_PORT
+            (( tport > 0 )) || exit 27
+            pshd_connect -l "tcp://127.0.0.1:${{tport}}" || exit 28
+            tcid=$REPLY
+            pshd_poll -I "$tlid" -t 5000 || exit 29
+            [[ $PSHD_EVENT == sock_accept && "$PSHD_PEER_ADDR" == 127.0.0.1:* ]] || exit 30
+            tscid=$PSHD_CONN_ID
+            pshd_sock_send "$tcid" $'ping-tcp\\n' || exit 31
+            pshd_poll -I "$tscid" -t 5000 || exit 32
+            [[ $PSHD_EVENT == sock_data && "$PSHD_OUTPUT" == $'ping-tcp\\n' ]] || exit 33
+            pshd_sock_close "$tcid"; pshd_sock_close "$tscid"; pshd_sock_close "$tlid"
+
+            # 6. Lightweight HTTP/1.1 Server mode (pshd_listen --http + pshd_http_reply, zero forks!)
+            pshd_listen --http "tcp://127.0.0.1:0" || exit 34
+            hlid=$REPLY
+            hport=$PSHD_LISTEN_PORT
+            (( hport > 0 )) || exit 35
+            pshd_http -X POST -H "X-Token: abc" -d '{{"msg":"hi"}}' -t 5000 "http://127.0.0.1:${{hport}}/api/echo" || exit 36
+            hcli=$REPLY
+            # Wait for the incoming HTTP request on our in-shell server listener
+            pshd_poll -I "$hlid" -t 5000 || exit 37
+            [[ $PSHD_EVENT == http_req && "$PSHD_HTTP_METHOD" == "POST" && "$PSHD_HTTP_PATH" == "/api/echo" && "$PSHD_OUTPUT" == '{{"msg":"hi"}}' ]] || {{ print -r -- "BAD_HTTP_REQ ev=$PSHD_EVENT m=$PSHD_HTTP_METHOD p=$PSHD_HTTP_PATH b=$PSHD_OUTPUT"; exit 38; }}
+            pshd_http_reply "$PSHD_CONN_ID" -s 201 -H "Content-Type: application/json" -H "X-Served: pshd" -c '{{"echo":"hi"}}' || exit 39
+            # Wait for our HTTP client to receive our server's reply
+            pshd_wait "$hcli" -t 5000 || exit 40
+            (( PSHD_HTTP_STATUS == 201 )) || exit 41
+            [[ "$PSHD_OUTPUT" == '{{"echo":"hi"}}' && "$PSHD_HTTP_HEADERS" == *"X-Served: pshd"* ]] || exit 42
+            pshd_sock_close "$hlid"
+
+            print -r -- "R159_ALL_OK"
+            pshd_close
+        ''')
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "R159_ALL_OK" in r.stdout, r.stdout
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1792,6 +2092,8 @@ def main():
         test_pshd_exec_oneshot_and_interleaved_queue,
         test_error_dirty_burst_lines_and_zle_detach_safety,
         test_rusage_batch_poll_and_vfork_edge_cases,
+        test_v5_demux_cancel_drain_clean_env_stdin_nul_content_length,
+        test_v5_http_sse_proxy_memfd_and_tcp_http_server,
     ]
     for fn in tests:
         t0 = time.monotonic()

@@ -64,8 +64,12 @@ void pshd_set_cap_bit(uint32_t bit);
 int pshd_client_active(int ci);
 int pshd_client_push_framev(int ci, uint32_t type, uint32_t req_id,
                             const struct iovec *iov, int iovcnt);
+int pshd_client_push_framev_fd(int ci, uint32_t type, uint32_t req_id,
+                               const struct iovec *iov, int iovcnt, int pass_fd);
 int pshd_client_push_frame(int ci, uint32_t type, uint32_t req_id,
                            const void *pl, uint32_t plen);
+int pshd_create_memfd(const uint8_t *data, size_t len);
+int pshd_has_cap(uint32_t bit);
 void pshd_bq_free(byte_queue_t *q);
 int pshd_bq_push(byte_queue_t *q, const void *data, size_t len, size_t limit);
 void pshd_bq_consume(byte_queue_t *q, size_t n);
@@ -76,6 +80,7 @@ void pshd_sock_handle_listen(int ci, uint32_t req_id, const uint8_t *pl, uint32_
 void pshd_sock_handle_connect(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 void pshd_sock_handle_send(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 void pshd_sock_handle_close(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_sock_handle_http_reply(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 int  pshd_sock_add_credits(int ci, uint32_t id, uint32_t add);
 void pshd_sock_close_client(int ci);
 void pshd_sock_teardown_all(void);
@@ -84,7 +89,7 @@ void pshd_sock_on_io(uint32_t slot, uint32_t revents);
 
 /* Lazy-dlopen libcurl HTTP/SSE & WebSocket subsystem (pshd_http.c) */
 void pshd_http_init(void);
-void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen, int passed_fd);
 void pshd_ws_handle_open(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 void pshd_ws_handle_send(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
 void pshd_ws_handle_close(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);

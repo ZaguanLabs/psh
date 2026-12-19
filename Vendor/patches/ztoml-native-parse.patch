@@ -1,0 +1,13 @@
+--- a/ztoml.zsh
++++ b/ztoml.zsh
+@@ -70,6 +70,10 @@
+ }
+ 
+ function _ztoml_parse {
++  if builtin zmodload -F psh/toml b:_psh_ztoml_parse 2>/dev/null &&
++     builtin _psh_ztoml_parse -- "$1" "$2"; then
++    return 0
++  fi
+   setopt extendedglob
+   unsetopt multibyte
+   local LC_ALL=C

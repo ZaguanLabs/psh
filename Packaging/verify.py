@@ -253,7 +253,7 @@ setopt errexit
 [[ $ZSH_VERSION == 5.9.2 ]]
 [[ $module_path == "$PSH_PREFIX/lib/psh/5.9.2" ]]
 [[ ${(j.:.)fpath} == "/usr/local/psh/site-functions:$PSH_PREFIX/share/psh/5.9.2/functions" ]]
-zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/pshd psh/util psh/prof
+zmodload zsh/system zsh/parameter zsh/curses zsh/pcre zdraw zcurl zmdown psh/pshd psh/json psh/toml psh/util psh/prof
 pshd_submit -t 5000 -- /bin/echo pshd-verify-ok
 pshd_poll -t 5000
 [[ $PSHD_EVENT == done && $PSHD_EXIT == 0 && $PSHD_OUTPUT == $'pshd-verify-ok\n' ]]

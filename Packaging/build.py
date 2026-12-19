@@ -89,8 +89,11 @@ def main():
     psh_sources = [
         "Src/psh_version.h",
         "Src/psh_pshd_defaults.h",
+        "Src/psh_pow10_table.h",
         "Src/Modules/psh_json.c",
         "Src/Modules/psh_json.mdd",
+        "Src/Modules/psh_toml.c",
+        "Src/Modules/psh_toml.mdd",
         "Src/Modules/psh_pshd.c",
         "Src/Modules/psh_pshd.mdd",
         "Src/Modules/psh_util.c",
@@ -254,6 +257,7 @@ def main():
             else:
                 copy(src, dst)
     apply_vendor_patches(sources["zjson"], {"lib/document.zsh": scripts / "zjson/lib/document.zsh"})
+    apply_vendor_patches(sources["ztoml"], {"ztoml.zsh": scripts / "ztoml/ztoml.zsh"})
     # Keep the zcurl source loader's documented relative module location.
     target = scripts / "zcurl/build/zcurl.so"
     target.parent.mkdir()

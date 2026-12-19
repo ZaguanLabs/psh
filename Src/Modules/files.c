@@ -176,6 +176,36 @@ bin_rmdir(char *nam, char **args, UNUSED(Options ops), UNUSED(int func))
 #define MV_ASKNW		(1<<3)
 #define MV_ATOMIC		(1<<4)
 #define MV_NOCHASETARGET	(1<<5)
+#define MV_NOTARGETDIR		(1<<6)
+#define MV_NOCLOBBER		(1<<7)
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
+#endif
+
+static int
+psh_rename_noreplace(const char *oldpath, const char *newpath)
+{
+#if defined(__linux__) && defined(SYS_renameat2)
+    long rc = syscall(SYS_renameat2, AT_FDCWD, oldpath, AT_FDCWD, newpath,
+		      (unsigned int)RENAME_NOREPLACE);
+    if (rc == 0)
+	return 0;
+    if (errno != ENOSYS && errno != EINVAL)
+	return -1;
+#endif
+    {
+	struct stat st;
+	if (!lstat(newpath, &st)) {
+	    errno = EEXIST;
+	    return -1;
+	}
+    }
+    return rename(oldpath, newpath);
+}
 
 /*
  * bin_ln actually does three related jobs: hard linking, symbolic
@@ -207,9 +237,16 @@ bin_ln(char *nam, char **args, Options ops, int func)
 
 
     if(func == BIN_MV) {
-	movefn = (MoveFunc) rename;
-	flags = OPT_ISSET(ops,'f') ? 0 : MV_ASKNW;
-	flags |= MV_ATOMIC;
+	if (OPT_ISSET(ops,'n')) {
+	    movefn = (MoveFunc) psh_rename_noreplace;
+	    flags = MV_ATOMIC | MV_NOCLOBBER;
+	} else {
+	    movefn = (MoveFunc) rename;
+	    flags = OPT_ISSET(ops,'f') ? 0 : MV_ASKNW;
+	    flags |= MV_ATOMIC;
+	}
+	if (OPT_ISSET(ops,'T'))
+	    flags |= MV_NOTARGETDIR;
     } else {
 	flags = OPT_ISSET(ops,'f') ? MV_FORCE : 0;
 #ifdef HAVE_LSTAT
@@ -225,10 +262,14 @@ bin_ln(char *nam, char **args, Options ops, int func)
 		flags |= MV_NODIRS;
 	}
     }
-    if(OPT_ISSET(ops,'i') && !OPT_ISSET(ops,'f'))
+    if(OPT_ISSET(ops,'i') && !OPT_ISSET(ops,'f') && !(flags & MV_NOCLOBBER))
 	flags |= MV_INTERACTIVE;
+    if ((flags & MV_NOTARGETDIR) && args[2]) {
+	zwarnnam(nam, "extra operand with -T");
+	return 1;
+    }
     for(a = args; a[1]; a++) ;
-    if(a != args) {
+    if(a != args && !(flags & MV_NOTARGETDIR)) {
 	rp = unmeta(*a);
 	if(rp && !stat(rp, &st) && S_ISDIR(st.st_mode)) {
 	    have_dir = 1;
@@ -310,7 +351,7 @@ domove(char *nam, MoveFunc movefn, char *p, char *q, int flags)
 	    return 1;
 	}
     }
-    if(!lstat(qbuf, &st)) {
+    if(!(flags & MV_NOCLOBBER) && !lstat(qbuf, &st)) {
 	int doit = flags & MV_FORCE;
 	if(S_ISDIR(st.st_mode)) {
 	    zwarnnam(nam, "%s: cannot overwrite directory", q);
@@ -808,7 +849,7 @@ static struct builtin bintab[] = {
     BUILTIN("chown", 0, bin_chown, 2, -1, BIN_CHOWN, "hRs",    NULL),
     BUILTIN("ln",    0, bin_ln,    1, -1, BIN_LN,    LN_OPTS, NULL),
     BUILTIN("mkdir", 0, bin_mkdir, 1, -1, 0,         "pm:",   NULL),
-    BUILTIN("mv",    0, bin_ln,    2, -1, BIN_MV,    "fi",    NULL),
+    BUILTIN("mv",    0, bin_ln,    2, -1, BIN_MV,    "finT",   NULL),
     BUILTIN("rm",    0, bin_rm,    1, -1, 0,         "dfiRrs", NULL),
     BUILTIN("rmdir", 0, bin_rmdir, 1, -1, 0,         NULL,    NULL),
     BUILTIN("sync",  0, bin_sync,  0,  0, 0,         NULL,    NULL),
@@ -818,7 +859,7 @@ static struct builtin bintab[] = {
     BUILTIN("zf_chown", 0, bin_chown, 2, -1, BIN_CHOWN, "hRs",    NULL),
     BUILTIN("zf_ln",    0, bin_ln,    1, -1, BIN_LN,    LN_OPTS, NULL),
     BUILTIN("zf_mkdir", 0, bin_mkdir, 1, -1, 0,         "pm:",   NULL),
-    BUILTIN("zf_mv",    0, bin_ln,    2, -1, BIN_MV,    "fi",    NULL),
+    BUILTIN("zf_mv",    0, bin_ln,    2, -1, BIN_MV,    "finT",   NULL),
     BUILTIN("zf_rm",    0, bin_rm,    1, -1, 0,         "dfiRrs", NULL),
     BUILTIN("zf_rmdir", 0, bin_rmdir, 1, -1, 0,         NULL,    NULL),
     BUILTIN("zf_sync",  0, bin_sync,  0,  0, 0,         NULL,    NULL),

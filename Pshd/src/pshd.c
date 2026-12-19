@@ -40,6 +40,9 @@
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 #elif defined(__APPLE__)
 #include <sys/ptrace.h>
 #include <util.h>
@@ -68,11 +71,22 @@ typedef struct {
     int pending_fd;
 } in_frame_t;
 
+#define CLIENT_OUT_FDS_MAX 16
+
+typedef struct {
+    uint64_t seq;
+    int fd;
+} out_fd_ent_t;
+
 typedef struct {
     int active;
     int is_primary;
     int fd;
     byte_queue_t outq;
+    uint64_t out_seq_sent;
+    uint64_t out_seq_pushed;
+    out_fd_ent_t out_fds[CLIENT_OUT_FDS_MAX];
+    int out_fds_count;
     in_frame_t inf;
     uint8_t *rbuf;
     size_t rpos;
@@ -111,6 +125,7 @@ typedef struct {
     int64_t spawn_at_ms;
     uint8_t *deferred_pl;
     uint32_t deferred_plen;
+    int stdin_memfd;
 
     pid_t pid;
     int pidfd;
@@ -225,6 +240,35 @@ void pshd_set_cap_bit(uint32_t bit) {
     daemon_caps |= bit;
 }
 
+int pshd_has_cap(uint32_t bit) {
+    return (daemon_caps & bit) != 0;
+}
+
+int pshd_create_memfd(const uint8_t *data, size_t len) {
+#if defined(__linux__) && defined(SYS_memfd_create)
+    int fd = (int)syscall(SYS_memfd_create, "pshd-buf", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+#else
+    (void)data; (void)len;
+    return -1;
+#endif
+}
+
 int pshd_client_active(int ci) {
     return ci >= 0 && ci < clients_cap && clients[ci] != NULL;
 }
@@ -236,12 +280,21 @@ static void client_sync_io(int ci) {
     pshd_io_set(clients[ci]->fd, mask, PSHD_IO_CLIENT, (uint32_t)ci);
 }
 
+#define JOB_FRAMED(j) (((j)->flags & (PSHD_JOB_LINE_MODE | PSHD_JOB_NUL_MODE | PSHD_JOB_CONTENT_LENGTH)) != 0)
+
+static size_t job_buf_limit(const job_t *j) {
+    size_t lim = j->max_chunk ? (size_t)j->max_chunk : PSHD_DEFAULT_CHUNK;
+    if (j->flags & PSHD_JOB_CONTENT_LENGTH) lim += 16384u;
+    return lim;
+}
+
 static void job_sync_io(job_t *j) {
     if (!j || j->debouncing) return;
+    size_t blim = job_buf_limit(j);
     if (j->out_fd >= 0) {
         uint32_t mask = 0;
-        if (!j->is_bidir ||
-            (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->out_line.len >= j->max_chunk))) {
+        if (!j->is_bidir || j->cancelled ||
+            (j->stream_credits > 0 && !(JOB_FRAMED(j) && j->out_line.len >= blim))) {
             mask |= PSHD_IO_IN;
         }
         if (j->is_pty && pshd_bq_len(&j->stdin_q) > 0) mask |= PSHD_IO_OUT;
@@ -249,8 +302,8 @@ static void job_sync_io(job_t *j) {
     }
     if (j->err_fd >= 0) {
         uint32_t mask = 0;
-        if (!j->is_bidir ||
-            (j->stream_credits > 0 && !(j->flags & PSHD_JOB_LINE_MODE && j->err_line.len >= j->max_chunk))) {
+        if (!j->is_bidir || j->cancelled ||
+            (j->stream_credits > 0 && !(JOB_FRAMED(j) && j->err_line.len >= blim))) {
             mask |= PSHD_IO_IN;
         }
         pshd_io_set(j->err_fd, mask, PSHD_IO_JOB_ERR, (uint32_t)j->slot);
@@ -349,17 +402,31 @@ void pshd_bq_consume(byte_queue_t *q, size_t n) {
     }
 }
 
-int pshd_client_push_framev(int ci, uint32_t type, uint32_t req_id,
-                            const struct iovec *iov, int iovcnt) {
-    if (!pshd_client_active(ci) || iovcnt < 0 || iovcnt > 8) return -1;
+int pshd_client_push_framev_fd(int ci, uint32_t type, uint32_t req_id,
+                               const struct iovec *iov, int iovcnt, int pass_fd) {
+    if (!pshd_client_active(ci) || iovcnt < 0 || iovcnt > 8) {
+        if (pass_fd >= 0) close(pass_fd);
+        return -1;
+    }
     size_t plen = 0;
     for (int i = 0; i < iovcnt; i++) plen += iov[i].iov_len;
-    if (plen > PSHD_MAX_FRAME) return -1;
+    if (plen > PSHD_MAX_FRAME) {
+        if (pass_fd >= 0) close(pass_fd);
+        return -1;
+    }
     size_t total = PSHD_HDR_LEN + plen;
 
     client_t *cl = clients[ci];
-    if (bq_reserve(&cl->outq, total, PSHD_OUTQ_LIMIT) < 0) return -1;
+    if (pass_fd >= 0 && cl->out_fds_count >= CLIENT_OUT_FDS_MAX) {
+        close(pass_fd);
+        return -1;
+    }
+    if (bq_reserve(&cl->outq, total, PSHD_OUTQ_LIMIT) < 0) {
+        if (pass_fd >= 0) close(pass_fd);
+        return -1;
+    }
 
+    uint64_t frame_seq = cl->out_seq_pushed;
     uint8_t *dst = cl->outq.data + cl->outq.tail;
     pshd_put_u32(dst + 0, (uint32_t)plen);
     pshd_put_u32(dst + 4, type);
@@ -372,7 +439,18 @@ int pshd_client_push_framev(int ci, uint32_t type, uint32_t req_id,
         }
     }
     cl->outq.tail += total;
+    cl->out_seq_pushed += total;
+    if (pass_fd >= 0) {
+        cl->out_fds[cl->out_fds_count].seq = frame_seq;
+        cl->out_fds[cl->out_fds_count].fd  = pass_fd;
+        cl->out_fds_count++;
+    }
     return 0;
+}
+
+int pshd_client_push_framev(int ci, uint32_t type, uint32_t req_id,
+                            const struct iovec *iov, int iovcnt) {
+    return pshd_client_push_framev_fd(ci, type, req_id, iov, iovcnt, -1);
 }
 
 int pshd_client_push_frame(int ci, uint32_t type, uint32_t req_id, const void *pl, uint32_t plen) {
@@ -397,8 +475,48 @@ static int client_flush_outq(int ci) {
     client_t *cl = clients[ci];
     int drained = 0;
     while (pshd_bq_len(&cl->outq) > 0) {
-        ssize_t w = send(cl->fd, cl->outq.data + cl->outq.head,
-                         pshd_bq_len(&cl->outq), MSG_NOSIGNAL);
+        size_t avail = pshd_bq_len(&cl->outq);
+        ssize_t w;
+        if (cl->out_fds_count > 0 && cl->out_seq_sent == cl->out_fds[0].seq) {
+            size_t chunk = avail;
+            if (cl->out_fds_count > 1 && cl->out_fds[1].seq > cl->out_seq_sent) {
+                uint64_t diff = cl->out_fds[1].seq - cl->out_seq_sent;
+                if (diff < chunk) chunk = (size_t)diff;
+            }
+            struct iovec iv = { cl->outq.data + cl->outq.head, chunk };
+            union {
+                struct cmsghdr align;
+                char buf[CMSG_SPACE(sizeof(int))];
+            } cbuf;
+            memset(&cbuf, 0, sizeof(cbuf));
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iv;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.buf;
+            msg.msg_controllen = sizeof(cbuf.buf);
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cm), &cl->out_fds[0].fd, sizeof(int));
+            w = sendmsg(cl->fd, &msg, MSG_NOSIGNAL);
+            if (w > 0) {
+                close(cl->out_fds[0].fd);
+                cl->out_fds_count--;
+                if (cl->out_fds_count > 0) {
+                    memmove(&cl->out_fds[0], &cl->out_fds[1],
+                            (size_t)cl->out_fds_count * sizeof(out_fd_ent_t));
+                }
+            }
+        } else {
+            size_t chunk = avail;
+            if (cl->out_fds_count > 0 && cl->out_fds[0].seq > cl->out_seq_sent) {
+                uint64_t diff = cl->out_fds[0].seq - cl->out_seq_sent;
+                if (diff < chunk) chunk = (size_t)diff;
+            }
+            w = send(cl->fd, cl->outq.data + cl->outq.head, chunk, MSG_NOSIGNAL);
+        }
         if (w < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -407,6 +525,7 @@ static int client_flush_outq(int ci) {
             return -1;
         }
         if (w == 0) return -1;
+        cl->out_seq_sent += (uint64_t)w;
         pshd_bq_consume(&cl->outq, (size_t)w);
         drained = 1;
     }
@@ -580,49 +699,123 @@ static uint8_t *capture_assemble(const capture_t *c, size_t *out_len) {
 
 #define PSHD_MAX_STREAM_DATA (PSHD_MAX_FRAME - 12u)
 
-static int emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data, size_t len) {
-    if (len == 0 || j->silent_cancel) return 0;
+static int emit_stream_data_ex(job_t *j, uint32_t stream_idx, const uint8_t *data, size_t len, int allow_empty) {
+    if ((len == 0 && !allow_empty) || j->silent_cancel || j->cancelled) return 0;
     if (!pshd_client_active(j->owner) || len > PSHD_MAX_STREAM_DATA) return -1;
     uint8_t hdr[12];
     pshd_put_u32(hdr + 0, j->id);
     pshd_put_u32(hdr + 4, stream_idx);
     pshd_put_u32(hdr + 8, (uint32_t)len);
-    struct iovec iov[2] = {
-        { hdr, sizeof(hdr) },
-        { (void *)data, len },
-    };
-    if (pshd_client_push_framev(j->owner, PSHD_MSG_STREAM_DATA, j->id, iov, 2) < 0)
+    struct iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len  = sizeof(hdr);
+    int n = 1;
+    if (len > 0 && data) {
+        iov[1].iov_base = (void *)data;
+        iov[1].iov_len  = len;
+        n = 2;
+    }
+    if (pshd_client_push_framev(j->owner, PSHD_MSG_STREAM_DATA, j->id, iov, n) < 0)
         return -1;
-    j->stream_credits = (len >= j->stream_credits) ? 0 : (j->stream_credits - (uint32_t)len);
+    size_t cost = len ? len : 1u;
+    j->stream_credits = (cost >= j->stream_credits) ? 0 : (j->stream_credits - (uint32_t)cost);
     if (stream_idx == 0) j->out.total_bytes += (uint64_t)len;
     else j->err.total_bytes += (uint64_t)len;
     return 0;
 }
 
+static int emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data, size_t len) {
+    return emit_stream_data_ex(j, stream_idx, data, len, 0);
+}
+
 static void flush_bidir_lines(job_t *j, line_buf_t *lb, uint32_t stream_idx, int force_flush) {
+    if (j->cancelled || j->silent_cancel) {
+        lb->len = 0;
+        return;
+    }
     size_t max_chunk = j->max_chunk;
     if (max_chunk == 0 || max_chunk > PSHD_MAX_STREAM_DATA) max_chunk = PSHD_MAX_STREAM_DATA;
     size_t off = 0;
-    while (off < lb->len && (j->stream_credits > 0 || force_flush)) {
-        size_t rem = lb->len - off;
-        uint8_t *cur = lb->buf + off;
-        uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
-        size_t emit = 0;
-        if (nl) emit = (size_t)(nl - cur) + 1;
-        else if (force_flush || rem >= max_chunk) emit = rem;
-        else break;
 
-        int oversized = (!nl && rem >= max_chunk) || (emit > max_chunk);
-        if (oversized) {
-            if (emit > max_chunk) emit = max_chunk;
-            if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
-        } else if (!force_flush && emit > j->stream_credits) {
-            break;
+    if (j->flags & PSHD_JOB_CONTENT_LENGTH) {
+        while (off < lb->len && (j->stream_credits > 0 || force_flush)) {
+            size_t rem = lb->len - off;
+            uint8_t *cur = lb->buf + off;
+            size_t hdr_total = 0, body_len = 0;
+            int hr = pshd_parse_content_length_hdr(cur, rem, &hdr_total, &body_len);
+            if (hr == 0) {
+                break;
+            }
+            if (hr < 0 || body_len > max_chunk) {
+                /* Skip malformed header line/block to avoid stalling */
+                uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
+                if (nl) off += (size_t)(nl - cur) + 1u;
+                else if (force_flush) off = lb->len;
+                else break;
+                continue;
+            }
+            if (rem < hdr_total + body_len) {
+                break;
+            }
+            size_t cost = body_len ? body_len : 1u;
+            if (!force_flush && cost > j->stream_credits) {
+                break;
+            }
+            if (emit_stream_data_ex(j, stream_idx, cur + hdr_total, body_len, 1) < 0) break;
+            off += hdr_total + body_len;
         }
-        if (emit == 0) break;
-        if (emit_stream_data(j, stream_idx, cur, emit) < 0) break;
-        off += emit;
+    } else if (j->flags & PSHD_JOB_NUL_MODE) {
+        while (off < lb->len && (j->stream_credits > 0 || force_flush)) {
+            size_t rem = lb->len - off;
+            uint8_t *cur = lb->buf + off;
+            uint8_t *nul = (uint8_t *)memchr(cur, '\0', rem);
+            if (nul) {
+                size_t rec_len = (size_t)(nul - cur);
+                if (rec_len <= max_chunk) {
+                    size_t cost = rec_len ? rec_len : 1u;
+                    if (!force_flush && cost > j->stream_credits) break;
+                    if (emit_stream_data_ex(j, stream_idx, cur, rec_len, 1) < 0) break;
+                    off += rec_len + 1u;
+                } else {
+                    size_t emit = max_chunk;
+                    if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
+                    if (emit == 0) break;
+                    if (emit_stream_data_ex(j, stream_idx, cur, emit, 0) < 0) break;
+                    off += emit;
+                }
+            } else if (force_flush || rem >= max_chunk) {
+                size_t emit = rem > max_chunk ? max_chunk : rem;
+                if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
+                if (emit == 0) break;
+                if (emit_stream_data_ex(j, stream_idx, cur, emit, 0) < 0) break;
+                off += emit;
+            } else {
+                break;
+            }
+        }
+    } else {
+        while (off < lb->len && (j->stream_credits > 0 || force_flush)) {
+            size_t rem = lb->len - off;
+            uint8_t *cur = lb->buf + off;
+            uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
+            size_t emit = 0;
+            if (nl) emit = (size_t)(nl - cur) + 1;
+            else if (force_flush || rem >= max_chunk) emit = rem;
+            else break;
+
+            int oversized = (!nl && rem >= max_chunk) || (emit > max_chunk);
+            if (oversized) {
+                if (emit > max_chunk) emit = max_chunk;
+                if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
+            } else if (!force_flush && emit > j->stream_credits) {
+                break;
+            }
+            if (emit == 0) break;
+            if (emit_stream_data(j, stream_idx, cur, emit) < 0) break;
+            off += emit;
+        }
     }
+
     if (off > 0) {
         if (off < lb->len) {
             memmove(lb->buf, lb->buf + off, lb->len - off);
@@ -771,6 +964,7 @@ static void job_free(job_t *j) {
     if (j->err_fd >= 0) { pshd_io_del(j->err_fd); close(j->err_fd); }
     if (j->in_fd >= 0)  { pshd_io_del(j->in_fd);  close(j->in_fd); }
     if (j->out_file_fd >= 0) close(j->out_file_fd);
+    if (j->stdin_memfd >= 0) { close(j->stdin_memfd); j->stdin_memfd = -1; }
     free(j->deferred_pl);
     free(j->out_line.buf);
     free(j->err_line.buf);
@@ -807,10 +1001,22 @@ static void emit_job_done(job_t *j) {
         const uint8_t *obuf = (j->is_bidir || j->out_file_fd >= 0) ? NULL : capture_view(&j->out, &olen, &o_owned);
         const uint8_t *ebuf = j->is_bidir ? NULL : capture_view(&j->err, &elen, &e_owned);
 
-        /* Ensure headers + payloads + 28-byte rusage trailer fit within PSHD_MAX_FRAME */
+        /* Ensure headers + payloads + 28-byte rusage trailer fit within PSHD_MAX_FRAME,
+         * spilling large stdout payloads zero-copy via SCM_RIGHTS memfd when available. */
         size_t max_payloads = PSHD_MAX_FRAME - 56u;
-        if (olen > max_payloads) olen = max_payloads;
-        if (elen > max_payloads - olen) elen = max_payloads - olen;
+        int out_memfd = -1;
+        if (olen > max_payloads && obuf && pshd_has_cap(PSHD_CAP_MEMFD)) {
+            out_memfd = pshd_create_memfd(obuf, olen);
+            if (out_memfd >= 0) {
+                dflags |= PSHD_DONE_MEMFD;
+            }
+        }
+        if (out_memfd < 0) {
+            if (olen > max_payloads) olen = max_payloads;
+            if (elen > max_payloads - olen) elen = max_payloads - olen;
+        } else {
+            if (elen > max_payloads) elen = max_payloads;
+        }
 
         uint8_t h1[24], h2[4], ru_buf[28];
         uint32_t code = (uint32_t)(j->timed_out ? 124 : (j->cancelled ? 130 : j->exit_code));
@@ -829,11 +1035,11 @@ static void emit_job_done(job_t *j) {
         struct iovec iov[5];
         int n = 0;
         iov[n].iov_base = h1; iov[n].iov_len = sizeof(h1); n++;
-        if (olen > 0 && obuf) { iov[n].iov_base = (void *)obuf; iov[n].iov_len = olen; n++; }
+        if (out_memfd < 0 && olen > 0 && obuf) { iov[n].iov_base = (void *)obuf; iov[n].iov_len = olen; n++; }
         iov[n].iov_base = h2; iov[n].iov_len = sizeof(h2); n++;
         if (elen > 0 && ebuf) { iov[n].iov_base = (void *)ebuf; iov[n].iov_len = elen; n++; }
         iov[n].iov_base = ru_buf; iov[n].iov_len = sizeof(ru_buf); n++;
-        pshd_client_push_framev(j->owner, PSHD_MSG_DONE, j->id, iov, n);
+        pshd_client_push_framev_fd(j->owner, PSHD_MSG_DONE, j->id, iov, n, out_memfd);
         free(o_owned);
         free(e_owned);
     }
@@ -885,6 +1091,7 @@ static void cancel_job(job_t *j, int graceful, int silent) {
             j->terminating = 1;
             kill(-j->pid, SIGTERM);
             j->kill_at_ms = pshd_now_ms() + (int64_t)j->grace_ms;
+            job_sync_io(j);
             return;
         }
         kill(-j->pid, SIGKILL);
@@ -898,18 +1105,20 @@ static void cancel_job(job_t *j, int graceful, int silent) {
         if (j->reaped) job_free(j);
     } else if (j->reaped && job_io_closed(j)) {
         emit_job_done(j);
+    } else {
+        job_sync_io(j);
     }
     sweep_orphan_children(0);
 }
 
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
-static char **build_child_envp(char **env_strs, uint32_t env_count, int *out_owned) {
-    if (env_count == 0) {
+static char **build_child_envp(char **env_strs, uint32_t env_count, int clean_env, int *out_owned) {
+    if (!clean_env && env_count == 0) {
         *out_owned = 0;
         return environ;
     }
     size_t base_n = 0;
-    if (environ) {
+    if (!clean_env && environ) {
         while (environ[base_n]) base_n++;
     }
     char **envp = (char **)malloc((base_n + env_count + 1u) * sizeof(char *));
@@ -1021,6 +1230,7 @@ typedef struct {
     int out_p[2];
     int err_p[2];
     int in_p[2];
+    int stdin_file_fd;
     int devnull_fd;
     uint64_t rlimit_fsize;
     const char *cwd;
@@ -1062,7 +1272,10 @@ static int vfork_child_fn(void *arg) {
         if (ctx->pty_s > 2) close(ctx->pty_s);
         close(ctx->pty_m);
     } else {
-        if (ctx->use_in) {
+        if (ctx->stdin_file_fd >= 0) {
+            dup2(ctx->stdin_file_fd, 0);
+            if (ctx->stdin_file_fd == 0) fcntl(0, F_SETFD, 0);
+        } else if (ctx->use_in) {
             dup2(ctx->in_p[0], 0);
             close(ctx->in_p[0]);
             close(ctx->in_p[1]);
@@ -1145,11 +1358,15 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
     int use_pty = (sp->flags & PSHD_JOB_PTY) != 0;
     int bidir   = (sp->flags & PSHD_JOB_STREAM_BIDIR) != 0;
     int sep_err = (sp->flags & PSHD_JOB_SEPARATE_STDERR) != 0 && !use_pty;
-    int use_in  = ((sp->flags & PSHD_JOB_STDIN_PIPE) != 0 || bidir) && !use_pty;
+    int has_stdin_memfd = ((sp->flags & PSHD_JOB_STDIN_MEMFD) != 0 && j->stdin_memfd >= 0 && !use_pty);
+    int has_stdin_file  = (sp->stdin_file_len > 0) && !use_pty && !has_stdin_memfd;
+    int has_stdin_data  = (sp->stdin_data_len > 0) && !use_pty && !has_stdin_file && !has_stdin_memfd;
+    int use_in  = (((sp->flags & PSHD_JOB_STDIN_PIPE) != 0 || bidir || has_stdin_data) &&
+                   !use_pty && !has_stdin_file && !has_stdin_memfd);
 
     int out_p[2] = {-1, -1}, err_p[2] = {-1, -1}, in_p[2] = {-1, -1};
     int pty_m = -1, pty_s = -1;
-    int ofd = -1;
+    int ofd = -1, ifd = -1;
 
     if (sp->out_file_len > 0 && !use_pty && !bidir) {
         char *ofp = (char *)malloc(sp->out_file_len + 1);
@@ -1159,6 +1376,20 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
         ofd = open(ofp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         free(ofp);
         if (ofd < 0) goto fail_fds;
+    }
+
+    if (has_stdin_memfd) {
+        ifd = j->stdin_memfd;
+        j->stdin_memfd = -1;
+        lseek(ifd, 0, SEEK_SET);
+    } else if (has_stdin_file) {
+        char *ifp = (char *)malloc(sp->stdin_file_len + 1);
+        if (!ifp) goto fail_fds;
+        memcpy(ifp, sp->stdin_file, sp->stdin_file_len);
+        ifp[sp->stdin_file_len] = '\0';
+        ifd = open(ifp, O_RDONLY | O_CLOEXEC);
+        free(ifp);
+        if (ifd < 0) goto fail_fds;
     }
 
     if (use_pty) {
@@ -1206,8 +1437,9 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
     }
     if (vfork_stack) {
         int env_owned = 0, path_owned = 0, resolve_errno = 0;
-        char **child_envp = build_child_envp(env_strs, sp->env_count, &env_owned);
-        if (!child_envp && sp->env_count > 0) goto fail_fds;
+        int clean_env = (sp->flags & PSHD_JOB_CLEAN_ENV) != 0;
+        char **child_envp = build_child_envp(env_strs, sp->env_count, clean_env, &env_owned);
+        if (!child_envp && (sp->env_count > 0 || clean_env)) goto fail_fds;
         char *exec_path = resolve_exec_path(argv[0], child_envp, cwd, &path_owned, &resolve_errno);
 
         vfork_ctx_t ctx;
@@ -1221,6 +1453,7 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
         ctx.out_p[0] = out_p[0]; ctx.out_p[1] = out_p[1];
         ctx.err_p[0] = err_p[0]; ctx.err_p[1] = err_p[1];
         ctx.in_p[0]  = in_p[0];  ctx.in_p[1]  = in_p[1];
+        ctx.stdin_file_fd = ifd;
         ctx.devnull_fd = devnull_fd;
         ctx.rlimit_fsize = sp->rlimit_fsize;
         ctx.cwd = cwd;
@@ -1277,7 +1510,10 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
                 if (pty_s > 2) close(pty_s);
                 close(pty_m);
             } else {
-                if (use_in) {
+                if (ifd >= 0) {
+                    dup2(ifd, 0);
+                    if (ifd == 0) fcntl(0, F_SETFD, 0);
+                } else if (use_in) {
                     dup2(in_p[0], 0);
                     close(in_p[0]); close(in_p[1]);
                 } else if (devnull_fd >= 0) {
@@ -1297,6 +1533,10 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
             }
             close(exec_err_p[0]);
 
+            if (sp->flags & PSHD_JOB_CLEAN_ENV) {
+                static char *empty_env[1] = { NULL };
+                environ = empty_env;
+            }
             for (uint32_t i = 0; i < sp->env_count; i++) {
                 char *eq = strchr(env_strs[i], '=');
                 if (eq) { *eq = '\0'; setenv(env_strs[i], eq + 1, 1); }
@@ -1330,6 +1570,7 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
         if (er == (ssize_t)sizeof(ce)) child_errno = ce;
     }
 
+    if (ifd >= 0) { close(ifd); ifd = -1; }
     if (use_pty) {
         close(pty_s);
         j->out_fd = pty_m;
@@ -1372,10 +1613,18 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
     for (uint32_t i = 0; i < sp->env_count; i++) free(env_strs[i]);
     for (uint32_t i = 0; i < sp->argc; i++) free(argv[i]);
     free(cwd);
+    if (has_stdin_data && j->in_fd >= 0) {
+        if (pshd_bq_push(&j->stdin_q, sp->stdin_data, sp->stdin_data_len, PSHD_STDINQ_LIMIT) == 0) {
+            if (!(sp->flags & PSHD_JOB_STDIN_PIPE) && !bidir)
+                j->stdin_eof_pending = 1;
+            job_flush_stdin(j);
+        }
+    }
     job_sync_io(j);
     return 0;
 
 fail_fds:
+    if (ifd >= 0) close(ifd);
     if (ofd >= 0) close(ofd);
     if (pty_m >= 0) close(pty_m);
     if (pty_s >= 0) close(pty_s);
@@ -1489,6 +1738,10 @@ static void close_client(int ci) {
     pshd_http_close_client(ci);
     pshd_tw_close_client(ci);
     if (cl->inf.pending_fd >= 0) close(cl->inf.pending_fd);
+    for (int i = 0; i < cl->out_fds_count; i++) {
+        if (cl->out_fds[i].fd >= 0) close(cl->out_fds[i].fd);
+    }
+    cl->out_fds_count = 0;
     free(cl->inf.pl);
     free(cl->rbuf);
     pshd_bq_free(&cl->outq);
@@ -1496,11 +1749,20 @@ static void close_client(int ci) {
     free(cl);
 }
 
-static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen) {
+static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen, int passed_fd) {
     pshd_submit_spec_t sp;
     if (pshd_parse_submit(pl, plen, &sp) < 0) {
+        if (passed_fd >= 0) close(passed_fd);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "invalid submit payload", 22);
         return;
+    }
+    if ((sp.flags & PSHD_JOB_STDIN_MEMFD) && passed_fd < 0) {
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "missing stdin memfd", 19);
+        return;
+    }
+    if (!(sp.flags & PSHD_JOB_STDIN_MEMFD) && passed_fd >= 0) {
+        close(passed_fd);
+        passed_fd = -1;
     }
 
     if (sp.slot_len > 0) {
@@ -1516,12 +1778,14 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
 
     int idx = alloc_job_slot();
     if (idx < 0) {
+        if (passed_fd >= 0) close(passed_fd);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "job table full", 14);
         return;
     }
 
     job_t *j = (job_t *)calloc(1, sizeof(*j));
     if (!j) {
+        if (passed_fd >= 0) close(passed_fd);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "out of memory", 13);
         return;
     }
@@ -1534,6 +1798,7 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     j->err_fd = -1;
     j->in_fd  = -1;
     j->out_file_fd = -1;
+    j->stdin_memfd = passed_fd;
     jobs[idx] = j;
     jobs_count++;
     if (sp.slot_len > 0) {
@@ -1683,12 +1948,18 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
         handle_add_client(ci, req_id, passed_fd);
         return;
     }
+    if (type == PSHD_MSG_SUBMIT) {
+        handle_submit(ci, req_id, pl, plen, passed_fd);
+        return;
+    }
+    if (type == PSHD_MSG_HTTP_REQ) {
+        pshd_http_handle_req(ci, req_id, pl, plen, passed_fd);
+        pshd_secure_wipe(pl, plen);
+        return;
+    }
     if (passed_fd >= 0) close(passed_fd);
 
     switch (type) {
-    case PSHD_MSG_SUBMIT:
-        handle_submit(ci, req_id, pl, plen);
-        break;
     case PSHD_MSG_CANCEL:
         if (plen == 8u) {
             uint32_t id = pshd_get_u32(pl);
@@ -1716,8 +1987,8 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
             if (j) {
                 if (j->is_bidir) {
                     uint64_t next = (uint64_t)j->stream_credits + (uint64_t)add;
-                    j->stream_credits = next > PSHD_MAX_CAPTURE ? PSHD_MAX_CAPTURE : (uint32_t)next;
-                    if (j->flags & PSHD_JOB_LINE_MODE) {
+                    j->stream_credits = next > PSHD_MAX_FRAME ? (PSHD_MAX_FRAME - 32u) : (uint32_t)next;
+                    if (JOB_FRAMED(j)) {
                         flush_bidir_lines(j, &j->out_line, 0, 0);
                         flush_bidir_lines(j, &j->err_line, 1, 0);
                     }
@@ -1776,9 +2047,8 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
     case PSHD_MSG_SOCK_CLOSE:
         pshd_sock_handle_close(ci, req_id, pl, plen);
         break;
-    case PSHD_MSG_HTTP_REQ:
-        pshd_http_handle_req(ci, req_id, pl, plen);
-        pshd_secure_wipe(pl, plen);
+    case PSHD_MSG_HTTP_SRV_REPLY:
+        pshd_sock_handle_http_reply(ci, req_id, pl, plen);
         break;
     case PSHD_MSG_WS_OPEN:
         pshd_ws_handle_open(ci, req_id, pl, plen);
@@ -2000,13 +2270,14 @@ static int perform_handshake(void) {
 static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
                          uint32_t stream_idx, int64_t now) {
     uint8_t tmp[32768];
+    size_t blim = job_buf_limit(j);
     for (;;) {
         size_t want = sizeof(tmp);
-        if (j->is_bidir) {
+        if (j->is_bidir && !j->cancelled) {
             if (j->stream_credits == 0) break;
-            if (j->flags & PSHD_JOB_LINE_MODE) {
-                if (lb->len >= j->max_chunk) break;
-                if (want > j->max_chunk - lb->len) want = j->max_chunk - lb->len;
+            if (JOB_FRAMED(j)) {
+                if (lb->len >= blim) break;
+                if (want > blim - lb->len) want = blim - lb->len;
             } else {
                 if (want > j->stream_credits) want = j->stream_credits;
                 if (want > j->max_chunk) want = j->max_chunk;
@@ -2015,7 +2286,10 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
         ssize_t r = read(*fd_ptr, tmp, want);
         if (r > 0) {
             if (j->is_bidir) {
-                if (j->flags & PSHD_JOB_LINE_MODE) {
+                if (j->cancelled) {
+                    continue;
+                }
+                if (JOB_FRAMED(j)) {
                     if (lb->len + (size_t)r > lb->cap) {
                         size_t nc = lb->cap ? lb->cap * 2 : 4096;
                         while (nc < lb->len + (size_t)r) nc *= 2;
@@ -2046,7 +2320,7 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
                 if (stream_idx == 0) maybe_emit_progress(j, now);
             }
         } else if (r == 0) {
-            if (j->is_bidir && (j->flags & PSHD_JOB_LINE_MODE)) {
+            if (j->is_bidir && JOB_FRAMED(j)) {
                 flush_bidir_lines(j, lb, stream_idx, 1);
             }
             pshd_io_del(*fd_ptr);
@@ -2096,6 +2370,15 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
         if (test_pfd >= 0) {
             close(test_pfd);
             daemon_caps |= PSHD_CAP_PIDFD;
+        }
+    }
+#endif
+#if defined(__linux__) && defined(SYS_memfd_create)
+    {
+        int test_mfd = (int)syscall(SYS_memfd_create, "pshd-probe", MFD_CLOEXEC);
+        if (test_mfd >= 0) {
+            close(test_mfd);
+            daemon_caps |= PSHD_CAP_MEMFD;
         }
     }
 #endif

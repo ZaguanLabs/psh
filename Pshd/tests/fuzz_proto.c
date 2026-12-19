@@ -88,6 +88,8 @@ static size_t build_valid_submit(uint8_t *buf) {
     pshd_put_u32(buf + off, 7); off += 4; memcpy(buf + off, "preview", 7); off += 7;
     pshd_put_u32(buf + off, 4); off += 4; memcpy(buf + off, "/tmp", 4); off += 4;
     pshd_put_u32(buf + off, 0); off += 4; /* out_file */
+    pshd_put_u32(buf + off, 0); off += 4; /* stdin_file */
+    pshd_put_u32(buf + off, 5); off += 4; memcpy(buf + off, "a\0b\nc", 5); off += 5; /* stdin_data (binary) */
     pshd_put_u32(buf + off, 1); off += 4;
     pshd_put_u32(buf + off, 7); off += 4; memcpy(buf + off, "FOO=bar", 7); off += 7;
     pshd_put_u32(buf + off, 2); off += 4;
@@ -117,6 +119,8 @@ static size_t build_valid_http(uint8_t *buf) {
     pshd_put_u32(buf + off, 0); off += 4; /* unix_sock */
     pshd_put_u32(buf + off, 0); off += 4; /* in_file */
     pshd_put_u32(buf + off, 0); off += 4; /* out_file */
+    pshd_put_u32(buf + off, 0); off += 4; /* proxy */
+    pshd_put_u32(buf + off, 0); off += 4; /* noproxy */
     pshd_put_u32(buf + off, 1); off += 4; /* hdrs */
     pshd_put_u32(buf + off, 13); off += 4; memcpy(buf + off, "X-Test: value", 13); off += 13;
     pshd_put_u32(buf + off, 9); off += 4; memcpy(buf + off, "{\"a\":1}\0!", 9); off += 9; /* binary body w/ NUL */
@@ -168,11 +172,25 @@ int main(int argc, char **argv) {
     pshd_timer_spec_t tsp;
     pshd_watch_spec_t wsp;
 
-    assert(pshd_parse_submit(b_sub, (uint32_t)l_sub, &sp) == 0);
+    assert(pshd_parse_submit(b_sub, (uint32_t)l_sub, &sp) == 0 && sp.stdin_data_len == 5);
     assert(pshd_parse_sock(b_sock, (uint32_t)l_sock, &ssp) == 0);
     assert(pshd_parse_http(b_http, (uint32_t)l_http, &hsp) == 0 && hsp.body_len == 9);
     assert(pshd_parse_timer(b_tmr, (uint32_t)l_tmr, &tsp) == 0);
     assert(pshd_parse_watch(b_wat, (uint32_t)l_wat, &wsp) == 0);
+
+    {
+        size_t ht = 0, bl = 0;
+        const char *cl1 = "Content-Length: 5\r\n\r\nhello";
+        assert(pshd_parse_content_length_hdr((const uint8_t *)cl1, strlen(cl1), &ht, &bl) == 1);
+        assert(ht == 21u && bl == 5u);
+        const char *cl2 = "Content-Type: application/json\r\ncontent-length: 0\r\n\r\n";
+        assert(pshd_parse_content_length_hdr((const uint8_t *)cl2, strlen(cl2), &ht, &bl) == 1);
+        assert(ht == strlen(cl2) && bl == 0u);
+        const char *cl3 = "Content-Length: 10\r\n";
+        assert(pshd_parse_content_length_hdr((const uint8_t *)cl3, strlen(cl3), &ht, &bl) == 0);
+        const char *cl4 = "X-Other: 1\r\n\r\n";
+        assert(pshd_parse_content_length_hdr((const uint8_t *)cl4, strlen(cl4), &ht, &bl) == -1);
+    }
 
     for (size_t t = 0; t < l_sub; t++) assert(pshd_parse_submit(b_sub, (uint32_t)t, &sp) == -1);
     for (size_t t = 0; t < l_sock; t++) assert(pshd_parse_sock(b_sock, (uint32_t)t, &ssp) == -1);
@@ -200,6 +218,8 @@ int main(int argc, char **argv) {
                 assert(sp.slot >= buf && sp.slot + sp.slot_len <= buf + len);
                 assert(sp.cwd >= buf && sp.cwd + sp.cwd_len <= buf + len);
                 assert(sp.out_file >= buf && sp.out_file + sp.out_file_len <= buf + len);
+                assert(sp.stdin_file >= buf && sp.stdin_file + sp.stdin_file_len <= buf + len);
+                assert(sp.stdin_data >= buf && sp.stdin_data + sp.stdin_data_len <= buf + len);
                 for (uint32_t a = 0; a < sp.argc; a++) {
                     assert(sp.argv_ptrs[a] >= buf && sp.argv_ptrs[a] + sp.argv_lens[a] <= buf + len);
                     assert(!pshd_has_nul(sp.argv_ptrs[a], sp.argv_lens[a]));
@@ -220,6 +240,8 @@ int main(int argc, char **argv) {
                 assert(hsp.url >= buf && hsp.url + hsp.url_len <= buf + len);
                 assert(hsp.in_file >= buf && hsp.in_file + hsp.in_file_len <= buf + len);
                 assert(hsp.out_file >= buf && hsp.out_file + hsp.out_file_len <= buf + len);
+                assert(hsp.proxy >= buf && hsp.proxy + hsp.proxy_len <= buf + len);
+                assert(hsp.noproxy >= buf && hsp.noproxy + hsp.noproxy_len <= buf + len);
                 assert(hsp.body >= buf && hsp.body + hsp.body_len <= buf + len);
                 for (uint32_t h = 0; h < hsp.hdr_count; h++) {
                     assert(hsp.hdr_ptrs[h] >= buf && hsp.hdr_ptrs[h] + hsp.hdr_lens[h] <= buf + len);
@@ -245,6 +267,13 @@ int main(int argc, char **argv) {
             for (size_t k = 0; k < len; k++) buf[k] = (uint8_t)xorshift32();
             assert(pshd_trim_head_safe(buf, len) <= len);
             assert(pshd_trim_tail_safe(buf, len) <= len);
+            {
+                size_t ht = 0, bl = 0;
+                int hr = pshd_parse_content_length_hdr(buf, len, &ht, &bl);
+                if (hr == 1) {
+                    assert(ht <= len && bl <= PSHD_MAX_FRAME);
+                }
+            }
         }
     }
 
