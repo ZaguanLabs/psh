@@ -122,6 +122,7 @@ def main():
             with log.open("wb") as out:
                 try:
                     result = subprocess.run(command, cwd=cwd, env=dict(env, **overrides),
+                                            stdin=subprocess.DEVNULL,
                                             stdout=out, stderr=subprocess.STDOUT, timeout=1800)
                     status = result.returncode
                 except subprocess.TimeoutExpired:

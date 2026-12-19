@@ -124,11 +124,14 @@ def main():
         if manifest(prefix) != previous:
             raise RuntimeError("installed candidate was changed outside this installer")
         allowed = {f"lib/psh/5.9.2/{name}.so" for name in ["zdraw", "zcurl", "zmdown"]}
+        if b.get("settings", {}).get("symbols") == "split":
+            allowed |= {f"lib/psh/5.9.2/.debug/{name}.so.debug" for name in ["zdraw", "zcurl", "zmdown"]}
         differences = {p for p in set(previous) | set(expected) if previous.get(p) != expected.get(p)}
         if not differences <= allowed:
             raise RuntimeError(f"non-module payload changes: {differences - allowed}")
         for name in differences:
             destination = prefix / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
             temporary = destination.with_name(destination.name + ".new")
             shutil.copy2(payload / name, temporary)
             os.replace(temporary, destination)

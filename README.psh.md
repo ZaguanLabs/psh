@@ -1,5 +1,10 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc12** fixes split-symbol `.debug` module allowlisting in
+`Packaging/install.py refresh-modules`, guards the Landlock post-check in
+`Pshd/tests/test_pshd.py` on kernels without Landlock, and isolates suite stdin
+(`stdin=DEVNULL`) in `Packaging/test.py`. [rc12 release notes](Releases/1.0.0-rc12.md)
+
 psh **1.0.0-rc11** delivers twenty rounds (**Rounds 147–166**) across five waves:
 strictly `libc.so.6`-only `bin/psh` (0.417 ms / 81 syscalls cold startup, −61.4%
 non-debug `lib/`), unified Clinger/Eisel-Lemire float parsing, Phase E2 mixed
@@ -54,7 +59,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc11 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc12 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

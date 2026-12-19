@@ -2323,7 +2323,9 @@ def test_job_dags_pools_and_linux_sandbox():
             pshd_close
         ''')
         assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
-        assert "R163_ALL_OK" in r.stdout, r.stdout
+        m_caps = re.search(r"R163_ALL_OK caps=(\d+)", r.stdout)
+        assert m_caps is not None, r.stdout
+        caps = int(m_caps.group(1))
 
         # Verify pool concurrency never exceeded 2!
         cur, peak = 0, 0
@@ -2340,7 +2342,8 @@ def test_job_dags_pools_and_linux_sandbox():
         assert "SHOULD_NOT_RUN" not in dag_lines and "SHOULD_NOT_RUN2" not in dag_lines, dag_lines
         assert dag_lines.index("C") > dag_lines.index("A") and dag_lines.index("C") > dag_lines.index("B"), dag_lines
         assert "AFTER_ANY" in dag_lines, dag_lines
-        assert Path(rw_dir, "out.txt").read_text() == "WRITTEN"
+        if (caps & 256) != 0:
+            assert Path(rw_dir, "out.txt").read_text() == "WRITTEN"
 
 
 def test_vterm_headless_pty_screen_and_auto_reply():
