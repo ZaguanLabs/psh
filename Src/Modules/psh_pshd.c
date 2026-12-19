@@ -471,6 +471,7 @@ static int ensure_connected(void) {
             unsetenv("PSHD_INHERITED_FD");
             setiparam("PSHD_FD", (zlong)client_fd);
             setiparam("PSHD_PID", dpid);
+            setiparam("PSHD_CAPS", (zlong)0);
             return 0;
         }
     }
@@ -957,6 +958,7 @@ static int submit_common_id(char *nam, char **args, uint32_t base_flags, uint32_
                     rc = 0;
                 } else {
                     setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+                    err_param_dirty = 1;
                     rc = 1;
                 }
                 free(rpl);
@@ -1025,6 +1027,7 @@ static int bin_pshd_listen(char *nam, char **args, UNUSED(Options ops), UNUSED(i
         rc = 0;
     } else {
         setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+        err_param_dirty = 1;
     }
     free(rpl);
     return rc;
@@ -1073,6 +1076,7 @@ static int bin_pshd_connect(char *nam, char **args, UNUSED(Options ops), UNUSED(
         rc = 0;
     } else {
         setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+        err_param_dirty = 1;
     }
     free(rpl);
     return rc;
@@ -1517,6 +1521,7 @@ static int bin_pshd_timer(char *nam, char **args, UNUSED(Options ops), UNUSED(in
                     rc = 0;
                 } else {
                     setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+                    err_param_dirty = 1;
                 }
                 free(rpl);
             }
@@ -1564,6 +1569,7 @@ static int bin_pshd_watch(char *nam, char **args, UNUSED(Options ops), UNUSED(in
                     rc = 0;
                 } else {
                     setsparam("PSHD_ERROR", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
+                    err_param_dirty = 1;
                 }
                 free(rpl);
             }
@@ -1643,6 +1649,16 @@ static int bin_pshd_stats(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options
     int rr = wait_sync_reply(req, &rtype, &rpl, &rlen);
     if (rr <= 0) { free(rpl); return 2; }
     if (rtype != PSHD_MSG_STATS) { free(rpl); return 1; }
+    if (rpl && rlen > 0) {
+        char *tmp = (char *)malloc((size_t)rlen + 1);
+        if (tmp) {
+            memcpy(tmp, rpl, (size_t)rlen);
+            tmp[rlen] = '\0';
+            const char *cp = strstr(tmp, "caps=");
+            if (cp) setiparam("PSHD_CAPS", (zlong)strtoul(cp + 5, NULL, 10));
+            free(tmp);
+        }
+    }
     setsparam("REPLY", metafy(rpl ? (char *)rpl : "", (int)rlen, META_DUP));
     free(rpl);
     return 0;
@@ -1650,6 +1666,8 @@ static int bin_pshd_stats(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options
 
 static int bin_pshd_close(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options ops), UNUSED(int func)) {
     close_daemon();
+    setiparam("PSHD_FD", (zlong)-1);
+    setiparam("PSHD_PID", (zlong)0);
     return 0;
 }
 

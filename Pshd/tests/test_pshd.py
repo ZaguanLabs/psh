@@ -1633,6 +1633,61 @@ def test_pshd_exec_oneshot_and_interleaved_queue():
     assert "TIMER:ev=timer:tag=bg-ping" in r.stdout, r.stdout
 
 
+def test_error_dirty_burst_lines_and_zle_detach_safety():
+    """Verify PSHD_ERROR resets cleanly after sync errors, O(N) burst line
+    streaming works at scale, and _pshd_zle_dispatch handles nval/closed FD
+    without respawning pshd or spinning."""
+    fn_dir = str((Path(__file__).resolve().parent.parent / "functions").resolve())
+    r = run_psh(f'''
+        pshd_open "$PSHD_BIN" "$PSHD_BUILD_ID" || exit 1
+        # 1. Trigger sync errors on watch & listen, then verify next poll clears PSHD_ERROR
+        pshd_watch /nonexistent/psh/path/xyzzy >/dev/null 2>&1
+        [[ -n "$PSHD_ERROR" ]] || exit 2
+        pshd_timer 1 ok-tag || exit 3
+        pshd_poll -t 3000 || exit 4
+        [[ "$PSHD_EVENT" == timer && -z "$PSHD_ERROR" ]] || exit 5
+
+        pshd_listen /nonexistent/dir/sock.sock >/dev/null 2>&1
+        [[ -n "$PSHD_ERROR" ]] || exit 6
+        pshd_exec -t 3000 -- /bin/echo hi || exit 7
+        [[ -z "$PSHD_ERROR" && "$REPLY" == $'hi\\n' ]] || exit 8
+
+        # 2. Burst 10,000 tiny 2-byte lines exercising single-memmove line flusher
+        pshd_stream -l -m 65536 -t 10000 -- python3 -c 'import sys; sys.stdout.write("x\\n"*10000); sys.stdout.flush()' || exit 9
+        sid=$REPLY
+        integer n=0
+        while true; do
+            pshd_poll -t 5000 || exit 10
+            if [[ $PSHD_EVENT == stream_data ]]; then
+                (( n++ ))
+                (( n % 1024 == 0 )) && pshd_credit "$sid" 65536
+            elif [[ $PSHD_EVENT == done && $PSHD_JOB_ID == $sid ]]; then
+                break
+            fi
+        done
+        (( n == 10000 )) || exit 11
+
+        # 3. Verify _pshd_zle_dispatch does not respawn pshd on closed/nval FD
+        fpath=("{fn_dir}" $fpath)
+        autoload -Uz pshd_zle_attach pshd_zle_detach
+        integer cb_calls=0
+        _test_cb() {{ (( cb_calls++ )); }}
+        # Stub zle builtin for non-interactive unit check
+        zle() {{ return 0; }}
+        pshd_zle_attach _test_cb || exit 12
+        local old_fd="$PSHD_FD"
+        pshd_close
+        (( PSHD_FD < 0 && PSHD_PID == 0 )) || exit 13
+        _pshd_zle_dispatch "$old_fd" nval
+        (( PSHD_FD < 0 )) && [[ -z "${{_PSHD_ZLE_FD:-}}" && $cb_calls -eq 0 ]] || exit 14
+        _pshd_zle_dispatch "$old_fd" ""
+        (( PSHD_FD < 0 )) && [[ -z "${{_PSHD_ZLE_FD:-}}" && $cb_calls -eq 0 ]] || exit 15
+        print "OK:n=${{n}}:cb=${{cb_calls}}"
+    ''')
+    assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+    assert "OK:n=10000:cb=0" in r.stdout, r.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1662,6 +1717,7 @@ def main():
         test_chaos_sigkill_orphan_blocked_backpressure_dual,
         test_500_job_soak_and_flight_recorder,
         test_pshd_exec_oneshot_and_interleaved_queue,
+        test_error_dirty_burst_lines_and_zle_detach_safety,
     ]
     for fn in tests:
         t0 = time.monotonic()

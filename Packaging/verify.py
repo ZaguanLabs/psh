@@ -16,7 +16,7 @@ import subprocess
 
 from audit import stable_snapshot
 from install import manifest
-from elf import allocated_sections, dynamic_exports
+from elf import allocated_sections, dynamic_exports, split_symbols
 
 ROOT = Path(__file__).resolve().parent.parent
 SUITES = ["core", "pshd", "zdraw", "zmdown", "zcurl", "zjson", "zhtml2md", "zoup", "ztoml"]
@@ -169,7 +169,10 @@ def main():
     modules = Path("lib/psh/5.9.2")
     if args.action == "stage-modules":
         for name, path in tested.items():
-            shutil.copy2(path, payload / modules / (name + ".so"))
+            dst = payload / modules / (name + ".so")
+            shutil.copy2(path, dst)
+            if b.get("settings", {}).get("symbols") == "split":
+                split_symbols(dst, dst.parent / ".debug" / (dst.name + ".debug"))
         print("Staged the three exact native modules exercised by the project suites")
         return
     before = json.loads((work / "stable-before.json").read_text())
@@ -223,7 +226,15 @@ def main():
             assert subprocess.check_output([str(prefix / "bin/psh-config"), option],
                                            env=version_env, text=True).strip() == expected_value
     for name, file in tested.items():
-        assert sha(file) == sha(prefix / modules / (name + ".so")) == sha(payload / modules / (name + ".so"))
+        installed_mod = prefix / modules / (name + ".so")
+        staged_mod = payload / modules / (name + ".so")
+        assert sha(installed_mod) == sha(staged_mod)
+        if b.get("settings", {}).get("symbols") == "split":
+            assert allocated_sections(file) == allocated_sections(installed_mod)
+            assert dynamic_exports(file) == dynamic_exports(installed_mod)
+            assert (prefix / modules / ".debug" / (name + ".so.debug")).is_file()
+        else:
+            assert sha(file) == sha(installed_mod)
     expected = manifest(payload)
     assert manifest(prefix) == expected
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "PSH_PREFIX": str(prefix)}

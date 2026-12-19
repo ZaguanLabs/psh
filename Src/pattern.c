@@ -2599,20 +2599,24 @@ char *patallocstr(Patprog prog, char *string, int stringlen, int unmetalen,
 	    ptr = string;
 	    ncopy = patstralloc->unmetalen;
 	}
-	for (icopy = 0; icopy < 2; icopy++) {
-	    for (i = 0; i < ncopy; i++) {
-		if (*ptr == Meta) {
-		    ptr++;
-		    *dst++ = *ptr++ ^ 32;
-		} else {
-		    *dst++ = *ptr++;
+	if (!needfullpath && patstralloc->unmetalen == stringlen) {
+	    memcpy(dst, string, stringlen);
+	} else {
+	    for (icopy = 0; icopy < 2; icopy++) {
+		for (i = 0; i < ncopy; i++) {
+		    if (*ptr == Meta) {
+			ptr++;
+			*dst++ = *ptr++ ^ 32;
+		    } else {
+			*dst++ = *ptr++;
+		    }
 		}
+		if (!needfullpath)
+		    break;
+		/* next time append test string to path so far */
+		ptr = string;
+		ncopy = patstralloc->unmetalen;
 	    }
-	    if (!needfullpath)
-		break;
-	    /* next time append test string to path so far */
-	    ptr = string;
-	    ncopy = patstralloc->unmetalen;
 	}
     }
     else
@@ -2898,15 +2902,21 @@ pattryrefs_impl(Patprog prog, char *string, int stringlen, int unmetalenin,
 	    if (patlen > stringlen) {
 		/* Too long, can't match. */
 		ret = 0;
+	    } else if (patlen == 1) {
+		if (!memchr(patinstart, (unsigned char)patptr[0],
+			    (size_t)stringlen))
+		    ret = 0;
 	    } else {
-		teststop = patinend - patlen;
-
-		for (testptr = patinstart; testptr <= teststop; testptr++)
-		{
-		    if (!memcmp(testptr, patptr, patlen)) {
+		unsigned char c0 = (unsigned char)patptr[0];
+		teststop = patinend - patlen + 1;
+		testptr = patinstart;
+		while ((testptr = (char *)memchr(testptr, c0,
+						 (size_t)(teststop - testptr))) != NULL) {
+		    if (!memcmp(testptr + 1, patptr + 1, (size_t)(patlen - 1))) {
 			found = 1;
 			break;
 		    }
+		    testptr++;
 		}
 
 		if (!found)
@@ -3769,6 +3779,25 @@ patmatch(Upat prog)
 		    patinput = patinend;
 		return 1;
 	    }
+	    if ((op == P_ONEHASH || op == P_TWOHASH) && P_OP(next) == P_END &&
+		!(patglobflags & 0xff)
+#ifndef USE_STACK_ALLOCATION
+		&& queue_signal_level()
+#endif
+		) {
+		/* A terminal single-char closure cannot backtrack: match greedily
+		 * without allocating a per-byte charstart bitmap on the heap. */
+		if (!globdots && P_NOTDOT(P_OPERAND(scan)) &&
+		    patinput == patinstart && patinput < patinend &&
+		    CHARREF(patinput, patinend) == ZWC('.'))
+		    return 0;
+		no = patrepeat(P_OPERAND(scan), NULL);
+		if (no < ((op == P_TWOHASH) ? 1 : 0))
+		    return 0;
+		if (patinput < patinend && !(patflags & PAT_NOANCH))
+		    return 0;
+		return 1;
+	    }
 	    /* Note that no counts possibly metafied characters */
 	    start = patinput;
 	    {
@@ -4597,7 +4626,8 @@ static int patrepeat(Upat p, char *charstart)
 	tch = CHARREF(P_LS_STR(p), P_LS_STR(p) + P_LS_LEN(p));
 	while (scan < patinend &&
 	       CHARMATCH_EXPR(CHARREF(scan, patinend), tch)) {
-	    charstart[scan-patinput] = 1;
+	    if (charstart)
+		charstart[scan-patinput] = 1;
 	    count++;
 	    CHARINC(scan, patinend);
 	}
@@ -4620,7 +4650,8 @@ static int patrepeat(Upat p, char *charstart)
 		(P_OP(p) == P_ANYOF))
 		break;
 #endif
-	    charstart[scan-patinput] = 1;
+	    if (charstart)
+		charstart[scan-patinput] = 1;
 	    count++;
 	    CHARINC(scan, patinend);
 	}
@@ -4635,6 +4666,131 @@ static int patrepeat(Upat p, char *charstart)
 
     patinput = scan;
     return count;
+}
+
+/* Classify simple compiled patterns for O(N) / O(1)-memory fast paths in
+ * igetmatch(). Returns PSH_PAT_* without mutating Patprog layout or state. */
+
+/**/
+int
+psh_pat_classify(Patprog p, const char **litp, long *litlenp, int *pure_metafiedp)
+{
+    Upat br, u;
+
+    *litp = NULL;
+    *litlenp = 0;
+    *pure_metafiedp = 0;
+
+    if (!p || p->patnpar ||
+	(p->globflags & ~GF_MULTIBYTE) ||
+	(p->globend & ~GF_MULTIBYTE) ||
+	(p->flags & (PAT_FILE | PAT_NOGLD | PAT_LCMATCHUC | PAT_HAS_EXCLUDP)))
+	return PSH_PAT_NONE;
+
+    if (p->flags & PAT_PURES) {
+	*litp = (const char *)p + p->startoff;
+	*litlenp = p->patmlen;
+	*pure_metafiedp = 1;
+	return PSH_PAT_PURE;
+    }
+    if (p->flags & PAT_ANY)
+	return PSH_PAT_NONE;
+
+    br = (Upat)((char *)p + p->startoff);
+    if (P_OP(br) != P_BRANCH || P_OP(PATNEXT(br)) != P_END)
+	return PSH_PAT_NONE;
+
+    u = P_OPERAND(br);
+    if (P_OP(u) == P_STAR) {
+	while (P_OP(u) == P_STAR)
+	    u = PATNEXT(u);
+	if (P_OP(u) == P_EXACTLY && P_LS_LEN(u) > 0 &&
+	    P_OP(PATNEXT(u)) == P_END) {
+	    *litp = P_LS_STR(u);
+	    *litlenp = P_LS_LEN(u);
+	    return PSH_PAT_STAR_LIT;
+	}
+	return PSH_PAT_NONE;
+    }
+    if (P_OP(u) == P_EXACTLY && P_LS_LEN(u) > 0) {
+	Upat nxt = PATNEXT(u);
+	if (P_OP(nxt) == P_STAR) {
+	    while (P_OP(nxt) == P_STAR)
+		nxt = PATNEXT(nxt);
+	    if (P_OP(nxt) == P_END) {
+		*litp = P_LS_STR(u);
+		*litlenp = P_LS_LEN(u);
+		return PSH_PAT_LIT_STAR;
+	    }
+	}
+	return PSH_PAT_NONE;
+    }
+    if ((P_OP(u) == P_ONEHASH || P_OP(u) == P_TWOHASH) &&
+	P_OP(PATNEXT(u)) == P_END) {
+	Upat opnd = P_OPERAND(u);
+	if ((P_OP(opnd) == P_EXACTLY && P_LS_LEN(opnd) == 1) ||
+	    P_OP(opnd) == P_ANYOF || P_OP(opnd) == P_ANYBUT)
+	    return PSH_PAT_REPEAT_END;
+    }
+    return PSH_PAT_NONE;
+}
+
+/* Reverse-scan longest suffix for PSH_PAT_REPEAT_END ([class]# / [class]##).
+ * Returns 1 on match (*start_off_out set), -1 on definitive non-match, or 0
+ * to fall back to the forward matcher (e.g. non-ASCII multibyte tail). */
+
+/**/
+int
+psh_pat_suffix_repeat(Patprog p, const char *s, int umltot, int *start_off_out)
+{
+    Upat br = (Upat)((char *)p + p->startoff);
+    Upat u = P_OPERAND(br);
+    Upat opnd = P_OPERAND(u);
+    int min = (P_OP(u) == P_TWOHASH) ? 1 : 0;
+    int op = P_OP(opnd);
+#ifdef MULTIBYTE_SUPPORT
+    int mb = (p->globflags & GF_MULTIBYTE) != 0;
+#else
+    int mb = 0;
+#endif
+    const char *q = s + umltot;
+    char *range = (op == P_ANYOF || op == P_ANYBUT) ? (char *)P_OPERAND(opnd) : NULL;
+    unsigned char exact_ch = (op == P_EXACTLY) ? (unsigned char)P_LS_STR(opnd)[0] : 0;
+    int matched = 0;
+
+#ifdef MULTIBYTE_SUPPORT
+    if (mb && !psh_ctype_is_utf8())
+	return 0;
+    if (op == P_EXACTLY && mb && (exact_ch & 0x80))
+	return 0;
+#endif
+
+    while (q > s) {
+	unsigned char ch = (unsigned char)q[-1];
+	int ok;
+	if (mb && (ch & 0x80))
+	    return 0;
+	if (op == P_EXACTLY) {
+	    ok = (ch == exact_ch);
+	} else {
+#ifdef MULTIBYTE_SUPPORT
+	    if (mb)
+		ok = mb_patmatchrange(range, (wchar_t)ch, ZMB_VALID, NULL, NULL);
+	    else
+#endif
+		ok = patmatchrange(range, (int)ch, NULL, NULL);
+	    if (op == P_ANYBUT)
+		ok = !ok;
+	}
+	if (!ok)
+	    break;
+	q--;
+	matched++;
+    }
+    if (matched < min)
+	return -1;
+    *start_off_out = (int)(q - s);
+    return 1;
 }
 
 /* Free a patprog. */

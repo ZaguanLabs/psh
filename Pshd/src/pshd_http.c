@@ -674,28 +674,37 @@ static int emit_http_data(http_req_t *r, const uint8_t *data, size_t len) {
 
 static int flush_http_chunks(http_req_t *r, int force_flush) {
     size_t max_chunk = http_max_frame_chunk(r);
-    while (r->buf_len > 0 && (r->credits > 0 || force_flush)) {
-        size_t take = r->buf_len;
+    size_t off = 0;
+    int rc = 0;
+    while (off < r->buf_len && (r->credits > 0 || force_flush)) {
+        size_t take = r->buf_len - off;
         if (take > max_chunk) take = max_chunk;
         if (!force_flush && take > r->credits) take = r->credits;
         if (take == 0) break;
-        if (emit_http_data(r, r->buf, take) < 0) return -1;
-        if (take < r->buf_len) memmove(r->buf, r->buf + take, r->buf_len - take);
-        r->buf_len -= take;
+        if (emit_http_data(r, r->buf + off, take) < 0) { rc = -1; break; }
+        off += take;
     }
-    return 0;
+    if (off > 0) {
+        if (off < r->buf_len) memmove(r->buf, r->buf + off, r->buf_len - off);
+        r->buf_len -= off;
+    }
+    return rc;
 }
 
 static int flush_http_lines(http_req_t *r, int force_flush) {
     size_t max_chunk = http_max_frame_chunk(r);
-    while (r->buf_len > 0 && (r->credits > 0 || force_flush)) {
-        uint8_t *nl = (uint8_t *)memchr(r->buf, '\n', r->buf_len);
+    size_t off = 0;
+    int rc = 0;
+    while (off < r->buf_len && (r->credits > 0 || force_flush)) {
+        size_t rem = r->buf_len - off;
+        uint8_t *cur = r->buf + off;
+        uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
         size_t emit = 0;
-        if (nl) emit = (size_t)(nl - r->buf) + 1;
-        else if (force_flush || r->buf_len >= max_chunk) emit = r->buf_len;
+        if (nl) emit = (size_t)(nl - cur) + 1;
+        else if (force_flush || rem >= max_chunk) emit = rem;
         else break;
 
-        int oversized = (!nl && r->buf_len >= max_chunk) || (emit > max_chunk);
+        int oversized = (!nl && rem >= max_chunk) || (emit > max_chunk);
         if (oversized) {
             if (emit > max_chunk) emit = max_chunk;
             if (!force_flush && emit > r->credits) emit = r->credits;
@@ -703,11 +712,14 @@ static int flush_http_lines(http_req_t *r, int force_flush) {
             break;
         }
         if (emit == 0) break;
-        if (emit_http_data(r, r->buf, emit) < 0) return -1;
-        if (emit < r->buf_len) memmove(r->buf, r->buf + emit, r->buf_len - emit);
-        r->buf_len -= emit;
+        if (emit_http_data(r, cur, emit) < 0) { rc = -1; break; }
+        off += emit;
     }
-    return 0;
+    if (off > 0) {
+        if (off < r->buf_len) memmove(r->buf, r->buf + off, r->buf_len - off);
+        r->buf_len -= off;
+    }
+    return rc;
 }
 
 static size_t cb_read_file(char *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -961,6 +973,8 @@ static void drain_curl_completions(void) {
             }
             int sfd = -1;
             curl.easy_getinfo(ws->easy, C_INFO_ACTIVESOCKET, &sfd);
+            /* Keep ws->easy attached to curl.multi: libcurl owns the CONNECT_ONLY=2L
+             * connection in the multi handle's connection cache until cleanup. */
             if (sfd < 0) {
                 free_ws_conn(ws, 1, 1006u, "no active websocket fd");
                 continue;

@@ -237,6 +237,9 @@ def main():
         zcurl_make.append("LDFLAGS=" + h_ldflags)
     run(zcurl_make, curl_source, logs / "zcurl-build.log")
     copy(curl_source / "build/zcurl.so", modules / "zcurl.so")
+    if args.symbols == "split":
+        for so in sorted(modules.rglob("*.so")):
+            split_symbols(so, so.parent / ".debug" / (so.name + ".debug"))
     runtime = {"zjson": ["zjson.zsh", "lib"], "zhtml2md": ["zhtml2md.zsh", "lib", "data"],
                "zoup": ["functions", "bin"], "ztoml": ["ztoml.zsh"],
                "zdraw": ["lib", "VERSION", "examples/components"],
@@ -295,6 +298,20 @@ def main():
             draw_functions.add(function or traditional)
     for file in (ROOT / "Vendor/zdraw/lib").glob("*.zsh"):
         loader(file.stem, "zdraw/lib/" + file.name, file.stem in draw_functions)
+    # Precompile read-only mmap (.zwc) wordcode digests for autoloaded functions
+    # and bundled scripts (shared page-cache across processes, faster autoload/source).
+    fn_files = [str(p) for p in sorted(functions.iterdir()) if p.is_file()]
+    if fn_files:
+        fn_zwc = functions.with_suffix(".zwc")
+        run([shell, "-dfc", 'zcompile -U -z -M -- "$@"', "_", fn_zwc, *fn_files],
+            core, logs / "zcompile-functions.log")
+        fn_zwc.chmod(0o644)
+    script_zsh_files = [str(p) for p in sorted(scripts.rglob("*.zsh")) if p.is_file()]
+    if script_zsh_files:
+        run([shell, "-dfc", 'for f in "$@"; do zcompile -U -M -- "$f" || exit 1; done',
+             "_", *script_zsh_files], core, logs / "zcompile-scripts.log")
+        for zwc in scripts.rglob("*.zwc"):
+            zwc.chmod(0o644)
     include = payload / "include/psh"
     for file in [core / "config.h", *(core / "Src").glob("*.h"),
                  *(core / "Src").glob("*.mdh"), *(core / "Src").glob("*.epro")]:

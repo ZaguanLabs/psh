@@ -1634,6 +1634,13 @@ struct patstralloc {
 #define PAT_HAS_EXCLUDP	0x0800	/* (internal): top-level path1~path2. */
 #define PAT_LCMATCHUC   0x1000  /* equivalent to setting (#l) */
 
+/* Internal fast-path classification for igetmatch() in glob.c */
+#define PSH_PAT_NONE       0
+#define PSH_PAT_PURE       1
+#define PSH_PAT_STAR_LIT   2
+#define PSH_PAT_LIT_STAR   3
+#define PSH_PAT_REPEAT_END 4
+
 /**
  * Indexes into the array of active pattern characters.
  * This must match the array zpc_chars in pattern.c.

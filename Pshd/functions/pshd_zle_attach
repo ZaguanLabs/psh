@@ -3,15 +3,25 @@
 # timers, file watches, HTTP requests, and sockets invoke a shell callback
 # automatically while the user is editing a prompt.
 #
-# Usage: pshd_zle_attach <callback_function>
+# Usage: pshd_zle_attach [-w] <callback_function>
+#   -w  Register as a ZLE widget handler (zle -F -w) with BUFFER/CURSOR access.
 # The callback runs once per delivered event with PSHD_EVENT, PSHD_ID,
 # PSHD_OUTPUT, PSHD_EXIT, etc. already populated.
 
 emulate -L zsh
 
+local -a zle_opts=()
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        -w) zle_opts=(-w); shift ;;
+        --) shift; break ;;
+        *) print -u2 "usage: pshd_zle_attach [-w] <callback_function>"; return 1 ;;
+    esac
+done
+
 local cb="${1:-}"
 if [[ -z "$cb" ]]; then
-    print -u2 "usage: pshd_zle_attach <callback_function>"
+    print -u2 "usage: pshd_zle_attach [-w] <callback_function>"
     return 1
 fi
 
@@ -20,14 +30,25 @@ if [[ -z "${PSHD_FD:-}" || "$PSHD_FD" -lt 3 ]]; then
     pshd_open || return $?
 fi
 
+if [[ -n "${_PSHD_ZLE_FD:-}" ]]; then
+    zle -F "$_PSHD_ZLE_FD" 2>/dev/null
+fi
+
 typeset -g _PSHD_ZLE_CALLBACK="$cb"
 typeset -gi _PSHD_ZLE_FD="$PSHD_FD"
 
 _pshd_zle_dispatch() {
     emulate -L zsh
-    local fd="$1"
-    local rc
-    while true; do
+    local fd="$1" ev="${2:-}"
+    if [[ "$ev" == (nval|err|hup) || -z "${PSHD_FD:-}" || "$fd" != "$PSHD_FD" ]]; then
+        zle -F "$fd" 2>/dev/null
+        if [[ "${_PSHD_ZLE_FD:-}" == "$fd" ]]; then
+            unset _PSHD_ZLE_FD
+        fi
+        return 0
+    fi
+    local -i rc _n=0
+    while (( _n < 32 )); do
         pshd_poll -t 0
         rc=$?
         if (( rc == 4 )); then
@@ -39,11 +60,17 @@ _pshd_zle_dispatch() {
                 "$_PSHD_ZLE_CALLBACK"
             fi
             break
+        elif (( rc != 0 )); then
+            break
         fi
+        (( _n++ ))
         if (( $+functions[$_PSHD_ZLE_CALLBACK] )); then
             "$_PSHD_ZLE_CALLBACK"
         fi
     done
 }
 
-zle -F "$_PSHD_ZLE_FD" _pshd_zle_dispatch
+zle -F "${zle_opts[@]}" "$_PSHD_ZLE_FD" _pshd_zle_dispatch
+
+# Drain any async events already buffered in the client queue prior to attach.
+_pshd_zle_dispatch "$_PSHD_ZLE_FD" ""

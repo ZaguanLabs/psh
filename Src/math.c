@@ -4985,6 +4985,7 @@ psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
 {
     struct mbc_compile_ctx ctx;
     const char *q;
+    unsigned start_op;
 
     if (b->failed || !expr)
 	return 0;
@@ -4996,6 +4997,7 @@ psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
 	    return 0;
 	}
     }
+    start_op = b->vw.h->nops;
     ctx.vw = &b->vw;
     ctx.ptab = b->ptab;
     ctx.p = expr;
@@ -5027,7 +5029,7 @@ psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
     }
     {
 	unsigned k;
-	for (k = 0; k < b->vw.h->nops; k++) {
+	for (k = start_op; k < b->vw.h->nops; k++) {
 	    unsigned op = b->vw.ops[k] >> 8;
 	    if (op == MBC_POWER || op == MBC_PUSH_FCONST ||
 		op == MBC_LOAD_ARR || op == MBC_CALL_FUNC) {
@@ -5038,7 +5040,7 @@ psh_lvm_compile_expr(struct psh_lvm_builder *b, const char *expr)
 		op == MBC_C_DIV || op == MBC_C_MOD) {
 		/* Allow only provably non-zero constant divisors so division
 		 * by zero cannot occur mid-loop with different error recovery. */
-		if (k == 0 || (b->vw.ops[k - 1] >> 8) != MBC_PUSH_CONST ||
+		if (k <= start_op || (b->vw.ops[k - 1] >> 8) != MBC_PUSH_CONST ||
 		    b->vw.consts[b->vw.ops[k - 1] & 0xffU].l == 0) {
 		    b->failed = 1;
 		    return 0;
@@ -5798,30 +5800,33 @@ psh_lvm_run_int(const struct psh_lvm_entry *e)
     l_power: {
 	zlong ex = stk[--sp];
 	zlong base = stk[sp - 1];
-	if (ex < 0)
+	if (ex < 0 || ex > 62)
 	    goto l_bad;
 	{
-	    zlong res = 1;
+	    zulong ures = 1, ubase = (zulong)base;
 	    while (ex > 0) {
 		if (ex & 1)
-		    res *= base;
+		    ures *= ubase;
 		ex >>= 1;
 		if (ex)
-		    base *= base;
+		    ubase *= ubase;
 	    }
-	    stk[sp - 1] = res;
+	    stk[sp - 1] = (zlong)ures;
 	}
 	LVM_NEXT();
     }
     l_jz_keep:
 	if (stk[sp - 1] == 0)
 	    ip = ops + arg;
+	else
+	    sp--;
 	LVM_NEXT();
     l_jnz_one:
 	if (stk[sp - 1] != 0) {
 	    stk[sp - 1] = 1;
 	    ip = ops + arg;
-	}
+	} else
+	    sp--;
 	LVM_NEXT();
     l_jz_pop:
 	if (stk[--sp] == 0)

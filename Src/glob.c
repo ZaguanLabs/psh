@@ -2583,17 +2583,19 @@ static char *
 get_match_ret(Imatchdata imd, int b, int e)
 {
     char buf[80], *r, *p, *rr, *replstr = imd->replstr;
-    int ll = 0, bl = 0, t = 0, add = 0, fl = imd->flags, i;
+    int ll = 0, bl = 0, t = 0, add = 0, fl = imd->flags;
 
     /* Account for b and e referring to unmetafied string */
-    for (p = imd->ustr; p < imd->ustr + b; p++)
-	if (imeta(*p))
-	    add++;
-    b += add;
-    for (; p < imd->ustr + e; p++)
-	if (imeta(*p))
-	    add++;
-    e += add;
+    if (imd->mlen != imd->ulen) {
+	for (p = imd->ustr; p < imd->ustr + b; p++)
+	    if (imeta(*p))
+		add++;
+	b += add;
+	for (; p < imd->ustr + e; p++)
+	    if (imeta(*p))
+		add++;
+	e += add;
+    }
 
     /* Everything now refers to metafied lengths. */
     if (replstr || (fl & SUB_LIST)) {
@@ -2645,12 +2647,14 @@ get_match_ret(Imatchdata imd, int b, int e)
     if (ll == 0)
 	return NULL;
 
-    rr = r = (char *) hcalloc(ll);
+    rr = r = (char *) zhalloc(ll);
 
     if (fl & SUB_MATCH) {
 	/* copy matched portion to new buffer */
-	for (i = b, p = imd->mstr + b; i < e; i++)
-	    *rr++ = *p++;
+	if (e > b) {
+	    memcpy(rr, imd->mstr + b, (size_t)(e - b));
+	    rr += e - b;
+	}
 	t = 1;
     }
     if (fl & SUB_REST) {
@@ -2659,13 +2663,21 @@ get_match_ret(Imatchdata imd, int b, int e)
 	if (t)
 	    *rr++ = ' ';
 	/* there may be unmatched bits at both beginning and end of string */
-	for (i = 0, p = imd->mstr; i < b; i++)
-	    *rr++ = *p++;
-	if (replstr)
-	    for (p = replstr; *p; )
-		*rr++ = *p++;
-	for (i = e, p = imd->mstr + e; i < imd->mlen; i++)
-	    *rr++ = *p++;
+	if (b > 0) {
+	    memcpy(rr, imd->mstr, (size_t)b);
+	    rr += b;
+	}
+	if (replstr) {
+	    size_t rlen = strlen(replstr);
+	    if (rlen) {
+		memcpy(rr, replstr, rlen);
+		rr += rlen;
+	    }
+	}
+	if (imd->mlen > e) {
+	    memcpy(rr, imd->mstr + e, (size_t)(imd->mlen - e));
+	    rr += imd->mlen - e;
+	}
 	t = 1;
     }
     *rr = '\0';
@@ -2860,6 +2872,89 @@ static int iincchar(char **tp, int left)
     return mbclen;
 }
 
+static char *
+psh_memmem(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+    const char *p, *end;
+    unsigned char c0;
+
+    if (nlen == 0)
+	return (char *)hay;
+    if (nlen > hlen)
+	return NULL;
+    c0 = (unsigned char)needle[0];
+    if (nlen == 1)
+	return (char *)memchr(hay, c0, hlen);
+    p = hay;
+    end = hay + hlen - nlen + 1;
+    while ((p = (const char *)memchr(p, c0, (size_t)(end - p))) != NULL) {
+	if (memcmp(p + 1, needle + 1, nlen - 1) == 0)
+	    return (char *)p;
+	p++;
+    }
+    return NULL;
+}
+
+static char *
+psh_memrmem(const char *hay, size_t hlen, const char *needle, size_t nlen)
+{
+    const char *p;
+    unsigned char last;
+
+    if (nlen == 0)
+	return (char *)(hay + hlen);
+    if (nlen > hlen)
+	return NULL;
+    last = (unsigned char)needle[nlen - 1];
+    p = hay + hlen - 1;
+    for (;;) {
+	while (p >= hay + (nlen - 1) && (unsigned char)*p != last)
+	    p--;
+	if (p < hay + (nlen - 1))
+	    return NULL;
+	if (nlen == 1 || memcmp(p - (nlen - 1), needle, nlen - 1) == 0)
+	    return (char *)(p - (nlen - 1));
+	p--;
+    }
+}
+
+static int
+psh_lit_boundary_safe(Patprog p, const char *lit, long litlen)
+{
+    long i;
+    int has_nonascii = 0;
+
+    if (litlen <= 0)
+	return 0;
+#ifdef MULTIBYTE_SUPPORT
+    if (!(p->globflags & GF_MULTIBYTE))
+	return 1;
+    if (!psh_ctype_is_utf8())
+	return 0;
+    for (i = 0; i < litlen; i++) {
+	if ((unsigned char)lit[i] & 0x80) {
+	    has_nonascii = 1;
+	    break;
+	}
+    }
+    if (!has_nonascii)
+	return 1;
+    {
+	mbstate_t mbs;
+	memset(&mbs, 0, sizeof(mbs));
+	i = 0;
+	while (i < litlen) {
+	    wchar_t wc;
+	    size_t r = mbrtowc(&wc, lit + i, (size_t)(litlen - i), &mbs);
+	    if (r == (size_t)-1 || r == (size_t)-2)
+		return 0;
+	    i += (r == 0) ? 1 : (long)r;
+	}
+    }
+#endif
+    return 1;
+}
+
 /**/
 static int
 igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
@@ -2882,6 +2977,11 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
     int umlen, nmatches;
     struct patstralloc patstralloc;
     struct imatchdata imd;
+    const char *fast_lit = NULL;
+    long fast_litlen = 0;
+    int fast_pure_meta = 0;
+    int fast_kind = PSH_PAT_NONE;
+    char fast_litbuf[256];
 
     (void)patallocstr(p, s, l, umltot, 1, &patstralloc);
     s = patstralloc.alloced;
@@ -2896,22 +2996,44 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
     imd.replstr = replstr;
     imd.repllist = NULL;
 
+    /* Classify simple literal / *lit / lit* / [class]# patterns for O(N) fast paths. */
+    fast_kind = psh_pat_classify(p, &fast_lit, &fast_litlen, &fast_pure_meta);
+    if (fast_kind == PSH_PAT_PURE) {
+	if (fast_litlen <= 0) {
+	    fast_kind = PSH_PAT_NONE;
+	} else if (fast_pure_meta) {
+	    int ulen = ztrsub(fast_lit + fast_litlen, fast_lit);
+	    if (ulen != fast_litlen) {
+		char *dst = (ulen <= (int)sizeof(fast_litbuf))
+		    ? fast_litbuf : (char *)zhalloc(ulen);
+		const char *src = fast_lit;
+		int k;
+		for (k = 0; k < ulen; k++) {
+		    if (*src == Meta) {
+			src++;
+			dst[k] = *src++ ^ 32;
+		    } else {
+			dst[k] = *src++;
+		    }
+		}
+		fast_lit = dst;
+		fast_litlen = ulen;
+	    }
+	}
+    }
+    if ((fast_kind == PSH_PAT_PURE || fast_kind == PSH_PAT_STAR_LIT ||
+	 fast_kind == PSH_PAT_LIT_STAR) &&
+	!psh_lit_boundary_safe(p, fast_lit, fast_litlen))
+	fast_kind = PSH_PAT_NONE;
+
     /* perform must-match test for complex closures */
     if (p->mustoff)
     {
 	char *muststr = (char *)p + p->mustoff;
 
-	matched = 0;
-	if (p->patmlen <= umltot)
-	{
-	    for (t = s; t <= send - p->patmlen; t++)
-	    {
-		if (!memcmp(muststr, t, p->patmlen)) {
-		    matched = 1;
-		    break;
-		}
-	    }
-	}
+	matched = (p->patmlen <= umltot &&
+		   psh_memmem(s, (size_t)umltot, muststr,
+			      (size_t)p->patmlen) != NULL);
     }
 
     /* in case we used the prog before... */
@@ -2948,6 +3070,34 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 	switch (fl & (SUB_END|SUB_LONG|SUB_SUBSTR)) {
 	case 0:
 	case SUB_LONG:
+	    if (fast_kind == PSH_PAT_STAR_LIT) {
+		char *hit = (fl & SUB_LONG)
+		    ? psh_memrmem(s, (size_t)umltot, fast_lit, (size_t)fast_litlen)
+		    : psh_memmem(s, (size_t)umltot, fast_lit, (size_t)fast_litlen);
+		if (hit) {
+		    *sp = get_match_ret(&imd, 0,
+					(int)((hit - s) + fast_litlen));
+		    return 1;
+		}
+		break;
+	    }
+	    if (fast_kind == PSH_PAT_LIT_STAR) {
+		if (umltot >= fast_litlen &&
+		    memcmp(s, fast_lit, (size_t)fast_litlen) == 0) {
+		    *sp = get_match_ret(&imd, 0,
+					(fl & SUB_LONG) ? umltot : (int)fast_litlen);
+		    return 1;
+		}
+		break;
+	    }
+	    if (fast_kind == PSH_PAT_PURE) {
+		if (umltot >= fast_litlen &&
+		    memcmp(s, fast_lit, (size_t)fast_litlen) == 0) {
+		    *sp = get_match_ret(&imd, 0, (int)fast_litlen);
+		    return 1;
+		}
+		break;
+	    }
 	    /*
 	     * Largest/smallest possible match at head of string.
 	     * First get the longest match...
@@ -2956,11 +3106,13 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 		/* patmatchlen returns unmetafied length in this case */
 	        int mlen = patmatchlen();
 		if (!(fl & SUB_LONG) && !(p->flags & PAT_PURES)) {
+		    unsigned hiter = 0;
 		    send = s + mlen;
 		    /*
 		     * ... now we know whether it's worth looking for the
 		     * shortest, which we do by brute force.
 		     */
+		    pushheap();
 		    mb_charinit();
 		    for (t = s, umlen = 0; t < send; ) {
 			set_pat_end(p, *t);
@@ -2968,8 +3120,11 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 			    mlen = patmatchlen();
 			    break;
 			}
+			if ((++hiter & 63U) == 0)
+			    freeheap();
 			umlen += iincchar(&t, send - t);
 		    }
+		    popheap();
 		}
 		*sp = get_match_ret(&imd, 0, mlen);
 		return 1;
@@ -2977,6 +3132,27 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 	    break;
 
 	case SUB_END:
+	    if (!(fl & SUB_START)) {
+		if (fast_kind == PSH_PAT_LIT_STAR) {
+		    char *hit = psh_memrmem(s, (size_t)umltot,
+					    fast_lit, (size_t)fast_litlen);
+		    if (hit) {
+			*sp = get_match_ret(&imd, (int)(hit - s), umltot);
+			return 1;
+		    }
+		    break;
+		}
+		if (fast_kind == PSH_PAT_STAR_LIT || fast_kind == PSH_PAT_PURE) {
+		    if (umltot >= fast_litlen &&
+			memcmp(send - fast_litlen, fast_lit,
+			       (size_t)fast_litlen) == 0) {
+			*sp = get_match_ret(&imd, umltot - (int)fast_litlen,
+					    umltot);
+			return 1;
+		    }
+		    break;
+		}
+	    }
 	    /*
 	     * Smallest possible match at tail of string.
 	     * As we can only be sure we've got wide characters right
@@ -2995,14 +3171,21 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 		*sp = get_match_ret(&imd, umltot, umltot);
 		return 1;
 	    }
-	    for (ioff = 0, t = s, umlen = umltot; t < send; ioff++) {
-		set_pat_start(p, t-s);
-		if (pattrylen(p, t, umlen, 0, &patstralloc, ioff))
-		    tmatch = t;
-		if (fl & SUB_START)
-		    break;
-		umlen -= iincchar(&t, send - t);
+	    pushheap();
+	    {
+		unsigned hiter = 0;
+		for (ioff = 0, t = s, umlen = umltot; t < send; ioff++) {
+		    set_pat_start(p, t-s);
+		    if (pattrylen(p, t, umlen, 0, &patstralloc, ioff))
+			tmatch = t;
+		    if (fl & SUB_START)
+			break;
+		    if ((++hiter & 63U) == 0)
+			freeheap();
+		    umlen -= iincchar(&t, send - t);
+		}
 	    }
+	    popheap();
 	    if (tmatch) {
 		*sp = get_match_ret(&imd, tmatch - s, umltot);
 		return 1;
@@ -3015,22 +3198,70 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 	    break;
 
 	case (SUB_END|SUB_LONG):
+	    if (!(fl & SUB_START)) {
+		if (fast_kind == PSH_PAT_LIT_STAR) {
+		    char *hit = psh_memmem(s, (size_t)umltot,
+					   fast_lit, (size_t)fast_litlen);
+		    if (hit) {
+			*sp = get_match_ret(&imd, (int)(hit - s), umltot);
+			return 1;
+		    }
+		    break;
+		}
+		if (fast_kind == PSH_PAT_STAR_LIT) {
+		    if (umltot >= fast_litlen &&
+			memcmp(send - fast_litlen, fast_lit,
+			       (size_t)fast_litlen) == 0) {
+			*sp = get_match_ret(&imd, 0, umltot);
+			return 1;
+		    }
+		    break;
+		}
+		if (fast_kind == PSH_PAT_PURE) {
+		    if (umltot >= fast_litlen &&
+			memcmp(send - fast_litlen, fast_lit,
+			       (size_t)fast_litlen) == 0) {
+			*sp = get_match_ret(&imd, umltot - (int)fast_litlen,
+					    umltot);
+			return 1;
+		    }
+		    break;
+		}
+		if (fast_kind == PSH_PAT_REPEAT_END) {
+		    int soff = 0;
+		    int r = psh_pat_suffix_repeat(p, s, umltot, &soff);
+		    if (r > 0) {
+			*sp = get_match_ret(&imd, soff, umltot);
+			return 1;
+		    }
+		    if (r < 0)
+			break;
+		}
+	    }
 	    /* Largest possible match at tail of string:       *
 	     * move forward along string until we get a match. *
 	     * Again there's no optimisation.                  */
+	    pushheap();
 	    mb_charinit();
-	    for (ioff = 0, t = s, umlen = umltot; t <= send ; ioff++) {
-		set_pat_start(p, t-s);
-		if (pattrylen(p, t, umlen, 0, &patstralloc, ioff)) {
-		    *sp = get_match_ret(&imd, t-s, umltot);
-		    return 1;
+	    {
+		unsigned hiter = 0;
+		for (ioff = 0, t = s, umlen = umltot; t <= send ; ioff++) {
+		    set_pat_start(p, t-s);
+		    if (pattrylen(p, t, umlen, 0, &patstralloc, ioff)) {
+			popheap();
+			*sp = get_match_ret(&imd, t-s, umltot);
+			return 1;
+		    }
+		    if (fl & SUB_START)
+			break;
+		    if (t == send)
+			break;
+		    if ((++hiter & 63U) == 0)
+			freeheap();
+		    umlen -= iincchar(&t, send - t);
 		}
-		if (fl & SUB_START)
-		    break;
-		if (t == send)
-		    break;
-		umlen -= iincchar(&t, send - t);
 	    }
+	    popheap();
 	    if (!(fl & SUB_START) && pattrylen(p, send, 0, 0,
 					       &patstralloc, ioff)) {
 		*sp = get_match_ret(&imd, umltot, umltot);
@@ -3039,6 +3270,10 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 	    break;
 
 	case SUB_SUBSTR:
+	    if (fast_kind == PSH_PAT_PURE &&
+		((fl & SUB_GLOBAL) ? (n <= 1) : (n == 1))) {
+		goto psh_fast_pure_substr;
+	    }
 	    /* Smallest at start, but matching substrings. */
 	    set_pat_start(p, l);
 	    if (!(fl & SUB_GLOBAL) &&
@@ -3048,6 +3283,38 @@ igetmatch(char **sp, Patprog p, int fl, int n, char *replstr,
 		return 1;
 	    } /* fall through */
 	case (SUB_SUBSTR|SUB_LONG):
+	    if (fast_kind == PSH_PAT_PURE &&
+		((fl & SUB_GLOBAL) ? (n <= 1) : (n == 1))) {
+	    psh_fast_pure_substr:
+		if (fl & SUB_GLOBAL) {
+		    imd.repllist = (fl & SUB_LIST) ? znewlinklist() : newlinklist();
+		    if (repllistp)
+			*repllistp = imd.repllist;
+		    else {
+			DPUTS((fl & SUB_LIST), "leaking a linklist");
+		    }
+		    t = s;
+		    while (t < send) {
+			char *hit = psh_memmem(t, (size_t)(send - t),
+					       fast_lit, (size_t)fast_litlen);
+			if (!hit)
+			    break;
+			*sp = get_match_ret(&imd, (int)(hit - s),
+					    (int)((hit - s) + fast_litlen));
+			t = hit + fast_litlen;
+		    }
+		    break;
+		} else {
+		    char *hit = psh_memmem(s, (size_t)umltot,
+					   fast_lit, (size_t)fast_litlen);
+		    if (hit) {
+			*sp = get_match_ret(&imd, (int)(hit - s),
+					    (int)((hit - s) + fast_litlen));
+			return 1;
+		    }
+		    break;
+		}
+	    }
 	    /* longest or smallest at start with substrings */
 	    t = s;
 	    if (fl & SUB_GLOBAL) {

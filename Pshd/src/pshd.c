@@ -584,14 +584,17 @@ static int emit_stream_data(job_t *j, uint32_t stream_idx, const uint8_t *data, 
 static void flush_bidir_lines(job_t *j, line_buf_t *lb, uint32_t stream_idx, int force_flush) {
     size_t max_chunk = j->max_chunk;
     if (max_chunk == 0 || max_chunk > PSHD_MAX_STREAM_DATA) max_chunk = PSHD_MAX_STREAM_DATA;
-    while (lb->len > 0 && (j->stream_credits > 0 || force_flush)) {
-        uint8_t *nl = (uint8_t *)memchr(lb->buf, '\n', lb->len);
+    size_t off = 0;
+    while (off < lb->len && (j->stream_credits > 0 || force_flush)) {
+        size_t rem = lb->len - off;
+        uint8_t *cur = lb->buf + off;
+        uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
         size_t emit = 0;
-        if (nl) emit = (size_t)(nl - lb->buf) + 1;
-        else if (force_flush || lb->len >= max_chunk) emit = lb->len;
+        if (nl) emit = (size_t)(nl - cur) + 1;
+        else if (force_flush || rem >= max_chunk) emit = rem;
         else break;
 
-        int oversized = (!nl && lb->len >= max_chunk) || (emit > max_chunk);
+        int oversized = (!nl && rem >= max_chunk) || (emit > max_chunk);
         if (oversized) {
             if (emit > max_chunk) emit = max_chunk;
             if (!force_flush && emit > j->stream_credits) emit = j->stream_credits;
@@ -599,57 +602,104 @@ static void flush_bidir_lines(job_t *j, line_buf_t *lb, uint32_t stream_idx, int
             break;
         }
         if (emit == 0) break;
-        if (emit_stream_data(j, stream_idx, lb->buf, emit) < 0) break;
-        if (emit < lb->len) memmove(lb->buf, lb->buf + emit, lb->len - emit);
-        lb->len -= emit;
+        if (emit_stream_data(j, stream_idx, cur, emit) < 0) break;
+        off += emit;
+    }
+    if (off > 0) {
+        if (off < lb->len) memmove(lb->buf, lb->buf + off, lb->len - off);
+        lb->len -= off;
     }
 }
 
 /* --- Subreaper orphan sweeping --- */
 
+#if defined(__linux__)
+static void sweep_check_child_pid(pid_t pid, pid_t pgrp, pid_t self_pg, int kill_all_non_detached) {
+    int keep = 0;
+    for (int i = 0; i < jobs_cap; i++) {
+        job_t *j = jobs[i];
+        if (!j || j->reaped) continue;
+        if (j->pid == pid) {
+            if (j->detached || !kill_all_non_detached) keep = 1;
+            break;
+        }
+        if (j->detached && j->pid > 0 && pgrp == j->pid) {
+            keep = 1;
+            break;
+        }
+    }
+    if (!keep) {
+        if (pgrp > 1 && pgrp != self_pg) kill(-pgrp, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+}
+#endif
+
 static void sweep_orphan_children(int kill_all_non_detached) {
 #if defined(__linux__)
     if (!(daemon_caps & PSHD_CAP_SUBREAPER)) return;
-    DIR *d = opendir("/proc");
-    if (!d) return;
     pid_t self = getpid();
     pid_t self_pg = getpgrp();
+
+    /* Fast path (Linux CONFIG_PROC_CHILDREN): 1 file read lists only direct +
+     * subreaper-adopted children, avoiding a full /proc PID scan. */
+    char cpath[64];
+    snprintf(cpath, sizeof(cpath), "/proc/self/task/%d/children", (int)self);
+    int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        char cbuf[4096];
+        ssize_t nr = read(cfd, cbuf, sizeof(cbuf) - 1);
+        close(cfd);
+        if (nr > 0) {
+            cbuf[nr] = '\0';
+            const char *p = cbuf;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+                if (!*p) break;
+                char *endp = NULL;
+                long v = strtol(p, &endp, 10);
+                if (endp == p) break;
+                p = endp;
+                if (v > 1 && (pid_t)v != self) {
+                    pid_t pid = (pid_t)v;
+                    pid_t pg = getpgid(pid);
+                    sweep_check_child_pid(pid, pg > 0 ? pg : 0, self_pg, kill_all_non_detached);
+                }
+            }
+        }
+        return;
+    }
+
+    /* Fallback when CONFIG_PROC_CHILDREN is disabled: use openat + read +
+     * lightweight integer parsing (zero fopen/FILE* allocations or sscanf). */
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    int proc_fd = dirfd(d);
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
-        pid_t pid = (pid_t)atoi(de->d_name);
-        if (pid <= 1 || pid == self) continue;
-        char spath[64];
-        snprintf(spath, sizeof(spath), "/proc/%d/stat", (int)pid);
-        FILE *sf = fopen(spath, "r");
-        if (!sf) continue;
-        char buf[512];
-        size_t nr = fread(buf, 1, sizeof(buf) - 1, sf);
-        fclose(sf);
+        char *ep = NULL;
+        long pv = strtol(de->d_name, &ep, 10);
+        if (!ep || *ep != '\0' || pv <= 1) continue;
+        pid_t pid = (pid_t)pv;
+        if (pid == self) continue;
+        char spath[48];
+        snprintf(spath, sizeof(spath), "%d/stat", (int)pid);
+        int sfd = openat(proc_fd, spath, O_RDONLY | O_CLOEXEC);
+        if (sfd < 0) continue;
+        char buf[384];
+        ssize_t nr = read(sfd, buf, sizeof(buf) - 1);
+        close(sfd);
+        if (nr <= 0) continue;
         buf[nr] = '\0';
         char *rp = strrchr(buf, ')');
-        if (!rp) continue;
-        char state = 0;
-        int ppid = 0, pgrp = 0;
-        if (sscanf(rp + 2, "%c %d %d", &state, &ppid, &pgrp) == 3 && ppid == (int)self) {
-            int keep = 0;
-            for (int i = 0; i < jobs_cap; i++) {
-                job_t *j = jobs[i];
-                if (!j || j->reaped) continue;
-                if (j->pid == pid) {
-                    if (j->detached || !kill_all_non_detached) keep = 1;
-                    break;
-                }
-                if (j->detached && j->pid > 0 && pgrp == (int)j->pid) {
-                    keep = 1;
-                    break;
-                }
-            }
-            if (!keep) {
-                if (pgrp > 1 && pgrp != (int)self_pg) kill(-pgrp, SIGKILL);
-                kill(pid, SIGKILL);
-            }
-        }
+        if (!rp || rp[1] != ' ' || !rp[2] || rp[3] != ' ') continue;
+        const char *q = rp + 4;
+        char *q2 = NULL;
+        long ppid = strtol(q, &q2, 10);
+        if (q2 == q || ppid != (long)self) continue;
+        long pgrp = strtol(q2, NULL, 10);
+        sweep_check_child_pid(pid, (pid_t)pgrp, self_pg, kill_all_non_detached);
     }
     closedir(d);
 #else

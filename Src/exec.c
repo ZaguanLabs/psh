@@ -492,6 +492,7 @@ static struct timeval list_pipe_start;
 static int nowait, pline_level = 0;
 static int list_pipe_child = 0, list_pipe_job;
 static char list_pipe_text[JOBTEXTSIZE];
+static unsigned long long psh_pipe_text_gen = 1;
 
 /* execute a current shell command */
 
@@ -1418,11 +1419,13 @@ execlist(Estate state, int dont_change_job, int exiting)
     static int donetrap;
     /* Nested lists can borrow their parent's immutable pipeline name. */
     static char *saved_pipe_text;
+    static unsigned long long saved_pipe_text_gen;
     Wordcode next;
     wordcode code;
     int ret, cj, csp, ltype;
     int old_pline_level, old_list_pipe, old_list_pipe_job;
     char *parent_pipe_text;
+    unsigned long long parent_pipe_gen;
     zlong oldlineno;
     /*
      * ERREXIT only forces the shell to exit if the last command in a &&
@@ -1439,15 +1442,26 @@ execlist(Estate state, int dont_change_job, int exiting)
     old_list_pipe = list_pipe;
     old_list_pipe_job = list_pipe_job;
     parent_pipe_text = saved_pipe_text;
-    if (!*list_pipe_text)
+    parent_pipe_gen = saved_pipe_text_gen;
+    if (!*list_pipe_text) {
 	saved_pipe_text = NULL;
-    else if (!parent_pipe_text || strcmp(list_pipe_text, parent_pipe_text))
+	saved_pipe_text_gen = 0;
+    } else if (parent_pipe_text && parent_pipe_gen == psh_pipe_text_gen) {
+	/* Borrow parent's copy; list_pipe_text is unchanged since parent saved it. */
+    } else if (!parent_pipe_text || strcmp(list_pipe_text, parent_pipe_text)) {
 	saved_pipe_text = ztrdup(list_pipe_text);
+	saved_pipe_text_gen = psh_pipe_text_gen;
+    } else {
+	saved_pipe_text_gen = psh_pipe_text_gen;
+    }
     oldlineno = lineno;
 
     if (sourcelevel && unset(SHINSTDIN)) {
 	pline_level = list_pipe = list_pipe_job = 0;
-	*list_pipe_text = '\0';
+	if (*list_pipe_text) {
+	    *list_pipe_text = '\0';
+	    psh_pipe_text_gen++;
+	}
     }
 
     /* Loop over all sets of comands separated by newline, *
@@ -1710,12 +1724,25 @@ sublist_done:
     list_pipe = old_list_pipe;
     list_pipe_job = old_list_pipe_job;
     if (saved_pipe_text) {
-	strcpy(list_pipe_text, saved_pipe_text);
-	if (saved_pipe_text != parent_pipe_text)
+	if (saved_pipe_text_gen != psh_pipe_text_gen) {
+	    strcpy(list_pipe_text, saved_pipe_text);
+	    psh_pipe_text_gen++;
+	}
+	if (saved_pipe_text != parent_pipe_text) {
 	    zsfree(saved_pipe_text);
-    } else
-	*list_pipe_text = '\0';
-    saved_pipe_text = parent_pipe_text;
+	    saved_pipe_text = parent_pipe_text;
+	    saved_pipe_text_gen = parent_pipe_gen;
+	} else {
+	    saved_pipe_text_gen = psh_pipe_text_gen;
+	}
+    } else {
+	if (*list_pipe_text) {
+	    *list_pipe_text = '\0';
+	    psh_pipe_text_gen++;
+	}
+	saved_pipe_text = parent_pipe_text;
+	saved_pipe_text_gen = parent_pipe_gen;
+    }
     lineno = oldlineno;
     if (dont_change_job)
 	thisjob = cj;
@@ -2511,7 +2538,10 @@ execpline_resolved:
 			    nowait = 0;
 			    simple_pline = 1;
 			    list_pipe_job = 0;
-			    list_pipe_text[0] = '\0';
+			    if (list_pipe_text[0]) {
+				list_pipe_text[0] = '\0';
+				psh_pipe_text_gen++;
+			    }
 			}
 			if (noerrexit & NOERREXIT_UNTIL_EXEC)
 			    noerrexit = 0;
@@ -2607,7 +2637,10 @@ execpline_resolved:
 			    nowait = 0;
 			    simple_pline = 1;
 			    list_pipe_job = 0;
-			    list_pipe_text[0] = '\0';
+			    if (list_pipe_text[0]) {
+				list_pipe_text[0] = '\0';
+				psh_pipe_text_gen++;
+			    }
 			}
 			if (noerrexit & NOERREXIT_UNTIL_EXEC)
 			    noerrexit = 0;
@@ -2725,7 +2758,10 @@ execpline_resolved:
 		nowait = 0;
 		simple_pline = 1;
 		list_pipe_job = 0;
-		list_pipe_text[0] = '\0';
+		if (list_pipe_text[0]) {
+		    list_pipe_text[0] = '\0';
+		    psh_pipe_text_gen++;
+		}
 	    }
 	    if (noerrexit & NOERREXIT_UNTIL_EXEC)
 		noerrexit = 0;
@@ -3074,13 +3110,16 @@ execpline2(Estate state, wordcode pcode,
 	lineno = WC_PIPE_LINENO(pcode) - 1;
 
     if (pline_level == 1) {
-	if ((how & Z_ASYNC) || !sfcontext)
+	if ((how & Z_ASYNC) || !sfcontext) {
 	    strcpy(list_pipe_text,
 		   getjobtext(state->prog,
 			      state->pc + (WC_PIPE_TYPE(pcode) == WC_PIPE_END ?
 					   0 : 1)));
-	else
+	    psh_pipe_text_gen++;
+	} else if (list_pipe_text[0]) {
 	    list_pipe_text[0] = '\0';
+	    psh_pipe_text_gen++;
+	}
     }
     if (WC_PIPE_TYPE(pcode) == WC_PIPE_END) {
 	execcmd_analyse(state, &eparams);
@@ -8359,6 +8398,7 @@ execrestore(void)
     list_pipe_child = en->list_pipe_child;
     list_pipe_job = en->list_pipe_job;
     strcpy(list_pipe_text, en->list_pipe_text);
+    psh_pipe_text_gen++;
     lastval = en->lastval;
     noeval = en->noeval;
     badcshglob = en->badcshglob;

@@ -139,14 +139,17 @@ static int emit_sock_data(sock_ent_t *s, const uint8_t *data, size_t len) {
 static void flush_sock_lines(sock_ent_t *s, int force_flush) {
     size_t max_chunk = s->max_chunk;
     if (max_chunk == 0 || max_chunk > PSHD_MAX_SOCK_DATA) max_chunk = PSHD_MAX_SOCK_DATA;
-    while (s->llen > 0 && s->credits > 0) {
-        uint8_t *nl = (uint8_t *)memchr(s->lbuf, '\n', s->llen);
+    size_t off = 0;
+    while (off < s->llen && s->credits > 0) {
+        size_t rem = s->llen - off;
+        uint8_t *cur = s->lbuf + off;
+        uint8_t *nl = (uint8_t *)memchr(cur, '\n', rem);
         size_t emit = 0;
-        if (nl) emit = (size_t)(nl - s->lbuf) + 1;
-        else if (force_flush || s->llen >= max_chunk) emit = s->llen;
+        if (nl) emit = (size_t)(nl - cur) + 1;
+        else if (force_flush || rem >= max_chunk) emit = rem;
         else break;
 
-        int oversized = (!nl && s->llen >= max_chunk) || (emit > max_chunk);
+        int oversized = (!nl && rem >= max_chunk) || (emit > max_chunk);
         if (oversized) {
             if (emit > max_chunk) emit = max_chunk;
             if (emit > s->credits) emit = s->credits;
@@ -155,9 +158,12 @@ static void flush_sock_lines(sock_ent_t *s, int force_flush) {
             emit = s->credits;
         }
         if (emit == 0) break;
-        if (emit_sock_data(s, s->lbuf, emit) < 0) break;
-        if (emit < s->llen) memmove(s->lbuf, s->lbuf + emit, s->llen - emit);
-        s->llen -= emit;
+        if (emit_sock_data(s, cur, emit) < 0) break;
+        off += emit;
+    }
+    if (off > 0) {
+        if (off < s->llen) memmove(s->lbuf, s->lbuf + off, s->llen - off);
+        s->llen -= off;
     }
 }
 

@@ -254,7 +254,11 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
 
     watch_ent_t *w = (watch_ent_t *)calloc(1, sizeof(*w));
     if (!w) {
-        inotify_rm_watch(inotify_fd, wd);
+        int still_used = 0;
+        for (int i = 0; i < watches_cap; i++) {
+            if (watches[i] && watches[i]->wd == wd) { still_used = 1; break; }
+        }
+        if (!still_used) inotify_rm_watch(inotify_fd, wd);
         free(path);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
         return;
