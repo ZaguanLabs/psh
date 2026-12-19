@@ -22,13 +22,15 @@
 #endif
 
 typedef struct {
+    int slot;
+    int heap_pos;
     int owner;
     uint32_t id;
     uint32_t flags;
     uint32_t delay_ms;
     int64_t fire_at_ms;
     uint64_t fires;
-    char slot[PSHD_MAX_SLOT_LEN + 1];
+    char slot_name[PSHD_MAX_SLOT_LEN + 1];
     uint32_t slot_len;
     char tag[PSHD_MAX_TAG_LEN + 1];
     uint32_t tag_len;
@@ -52,10 +54,14 @@ typedef struct {
 static timer_ent_t **timers = NULL;
 static int timers_cap = 0;
 static int timers_count = 0;
+static timer_ent_t **timer_heap = NULL;
+static int timer_heap_len = 0;
+static int timer_heap_cap = 0;
 
 static watch_ent_t **watches = NULL;
 static int watches_cap = 0;
 static int watches_count = 0;
+static int watches_pending_count = 0;
 
 static int inotify_fd = -1;
 
@@ -63,7 +69,69 @@ void pshd_tw_init(void) {
     inotify_fd = -1;
 }
 
-/* --- Timers --- */
+/* --- Timers (min-heap indexed by fire_at_ms for O(1) peek / O(log N) update) --- */
+
+static void timer_heap_swap(int a, int b) {
+    timer_ent_t *ta = timer_heap[a];
+    timer_ent_t *tb = timer_heap[b];
+    timer_heap[a] = tb;
+    timer_heap[b] = ta;
+    tb->heap_pos = a;
+    ta->heap_pos = b;
+}
+
+static void timer_heap_sift_up(int pos) {
+    while (pos > 0) {
+        int parent = (pos - 1) / 2;
+        if (timer_heap[pos]->fire_at_ms >= timer_heap[parent]->fire_at_ms) break;
+        timer_heap_swap(pos, parent);
+        pos = parent;
+    }
+}
+
+static void timer_heap_sift_down(int pos) {
+    for (;;) {
+        int left = 2 * pos + 1;
+        int right = left + 1;
+        int smallest = pos;
+        if (left < timer_heap_len && timer_heap[left]->fire_at_ms < timer_heap[smallest]->fire_at_ms)
+            smallest = left;
+        if (right < timer_heap_len && timer_heap[right]->fire_at_ms < timer_heap[smallest]->fire_at_ms)
+            smallest = right;
+        if (smallest == pos) break;
+        timer_heap_swap(pos, smallest);
+        pos = smallest;
+    }
+}
+
+static int timer_heap_push(timer_ent_t *t) {
+    if (timer_heap_len >= timer_heap_cap) {
+        int nc = timer_heap_cap ? timer_heap_cap * 2 : 8;
+        if (nc > PSHD_MAX_TIMERS) nc = PSHD_MAX_TIMERS;
+        timer_ent_t **nh = (timer_ent_t **)realloc(timer_heap, (size_t)nc * sizeof(*nh));
+        if (!nh) return -1;
+        timer_heap = nh;
+        timer_heap_cap = nc;
+    }
+    int pos = timer_heap_len++;
+    timer_heap[pos] = t;
+    t->heap_pos = pos;
+    timer_heap_sift_up(pos);
+    return 0;
+}
+
+static void timer_heap_remove(timer_ent_t *t) {
+    int pos = t->heap_pos;
+    if (pos < 0 || pos >= timer_heap_len || timer_heap[pos] != t) return;
+    int last = --timer_heap_len;
+    t->heap_pos = -1;
+    if (pos != last) {
+        timer_heap[pos] = timer_heap[last];
+        timer_heap[pos]->heap_pos = pos;
+        timer_heap_sift_up(pos);
+        timer_heap_sift_down(timer_heap[pos]->heap_pos);
+    }
+}
 
 static int alloc_timer_slot(void) {
     for (int i = 0; i < timers_cap; i++) {
@@ -83,6 +151,7 @@ static int alloc_timer_slot(void) {
 
 static void free_timer_slot(int i) {
     if (i < 0 || i >= timers_cap || !timers[i]) return;
+    timer_heap_remove(timers[i]);
     free(timers[i]);
     timers[i] = NULL;
     if (timers_count > 0) timers_count--;
@@ -117,7 +186,7 @@ void pshd_timer_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
         for (int i = 0; i < timers_cap; i++) {
             timer_ent_t *e = timers[i];
             if (e && e->owner == ci && e->slot_len == sp.slot_len &&
-                memcmp(e->slot, sp.slot, sp.slot_len) == 0) {
+                memcmp(e->slot_name, sp.slot, sp.slot_len) == 0) {
                 free_timer_slot(i);
             }
         }
@@ -133,20 +202,27 @@ void pshd_timer_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
         return;
     }
+    t->slot = slot;
+    t->heap_pos = -1;
     t->owner = ci;
     t->id = pshd_alloc_id();
     t->flags = sp.flags;
     t->delay_ms = sp.delay_ms;
     t->fire_at_ms = pshd_now_ms() + (int64_t)sp.delay_ms;
     if (sp.slot_len > 0) {
-        memcpy(t->slot, sp.slot, sp.slot_len);
-        t->slot[sp.slot_len] = '\0';
+        memcpy(t->slot_name, sp.slot, sp.slot_len);
+        t->slot_name[sp.slot_len] = '\0';
         t->slot_len = sp.slot_len;
     }
     if (sp.tag_len > 0) {
         memcpy(t->tag, sp.tag, sp.tag_len);
         t->tag[sp.tag_len] = '\0';
         t->tag_len = sp.tag_len;
+    }
+    if (timer_heap_push(t) < 0) {
+        free(t);
+        pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
+        return;
     }
     timers[slot] = t;
     timers_count++;
@@ -177,6 +253,7 @@ static int alloc_watch_slot(void) {
 static void free_watch_slot(int idx) {
     if (idx < 0 || idx >= watches_cap || !watches[idx]) return;
     watch_ent_t *w = watches[idx];
+    if (w->pending && watches_pending_count > 0) watches_pending_count--;
     watches[idx] = NULL;
     if (watches_count > 0) watches_count--;
 #if defined(__linux__)
@@ -321,8 +398,10 @@ void pshd_tw_close_client(int ci) {
 void pshd_tw_teardown_all(void) {
     for (int i = 0; i < timers_cap; i++) free_timer_slot(i);
     free(timers); timers = NULL; timers_cap = 0; timers_count = 0;
+    free(timer_heap); timer_heap = NULL; timer_heap_len = 0; timer_heap_cap = 0;
     for (int i = 0; i < watches_cap; i++) free_watch_slot(i);
     free(watches); watches = NULL; watches_cap = 0; watches_count = 0;
+    watches_pending_count = 0;
     if (inotify_fd >= 0) {
         pshd_io_del(inotify_fd);
         close(inotify_fd);
@@ -335,16 +414,12 @@ int pshd_watch_active_count(void) { return watches_count; }
 
 int pshd_tw_next_timeout_ms(int64_t now) {
     int best = -1;
-    if (timers_count > 0) {
-        for (int i = 0; i < timers_cap; i++) {
-            timer_ent_t *t = timers[i];
-            if (!t) continue;
-            int64_t d = t->fire_at_ms - now;
-            if (d < 0) d = 0;
-            if (best < 0 || d < best) best = (int)d;
-        }
+    if (timer_heap_len > 0) {
+        int64_t d = timer_heap[0]->fire_at_ms - now;
+        if (d < 0) d = 0;
+        best = (int)d;
     }
-    if (watches_count > 0) {
+    if (watches_pending_count > 0) {
         for (int i = 0; i < watches_cap; i++) {
             watch_ent_t *w = watches[i];
             if (!w || !w->pending) continue;
@@ -357,26 +432,25 @@ int pshd_tw_next_timeout_ms(int64_t now) {
 }
 
 void pshd_tw_tick(int64_t now) {
-    if (timers_count > 0) {
-        for (int i = 0; i < timers_cap; i++) {
-            timer_ent_t *t = timers[i];
-            if (!t || now < t->fire_at_ms) continue;
-            t->fires++;
-            emit_timer_fire(t);
-            if (t->flags & PSHD_TIMER_REPEAT) {
-                t->fire_at_ms += (int64_t)t->delay_ms;
-                if (t->fire_at_ms <= now) t->fire_at_ms = now + (int64_t)t->delay_ms;
-            } else {
-                free_timer_slot(i);
-            }
+    while (timer_heap_len > 0 && timer_heap[0]->fire_at_ms <= now) {
+        timer_ent_t *t = timer_heap[0];
+        t->fires++;
+        emit_timer_fire(t);
+        if (t->flags & PSHD_TIMER_REPEAT) {
+            t->fire_at_ms += (int64_t)t->delay_ms;
+            if (t->fire_at_ms <= now) t->fire_at_ms = now + (int64_t)t->delay_ms;
+            timer_heap_sift_down(0);
+        } else {
+            free_timer_slot(t->slot);
         }
     }
-    if (watches_count > 0) {
+    if (watches_pending_count > 0) {
         for (int i = 0; i < watches_cap; i++) {
             watch_ent_t *w = watches[i];
             if (!w || !w->pending || now < w->flush_at_ms) continue;
             uint32_t mask = w->pending_mask;
             w->pending = 0;
+            if (watches_pending_count > 0) watches_pending_count--;
             w->pending_mask = 0;
             emit_watch_ev(w, mask, w->pending_name, w->pending_name_len);
             w->pending_name[0] = '\0';
@@ -419,7 +493,10 @@ void pshd_tw_on_io(int64_t now) {
                 watch_ent_t *w = watches[i];
                 if (!w || w->wd != ev->wd) continue;
                 if (w->debounce_ms > 0) {
-                    w->pending = 1;
+                    if (!w->pending) {
+                        w->pending = 1;
+                        watches_pending_count++;
+                    }
                     w->pending_mask |= pm;
                     w->flush_at_ms = now + (int64_t)w->debounce_ms;
                     if (nlen > 0) {

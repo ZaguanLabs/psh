@@ -38,6 +38,17 @@
 
 #include <math.h>
 #include <fenv.h>
+#if defined(__x86_64__) && defined(__SSE2__) && defined(FE_TONEAREST)
+static inline int
+psh_params_fegetround(void)
+{
+    unsigned int mxcsr;
+    __asm__ volatile ("stmxcsr %0" : "=m" (mxcsr));
+    return (int)((mxcsr >> 3) & 0xc00U);
+}
+#else
+# define psh_params_fegetround() fegetround()
+#endif
 #if defined(__GLIBC__) && defined(__linux__)
 #include <link.h>
 #endif
@@ -1293,6 +1304,55 @@ static int dontimport(int flags)
  * parameter entries as well as setting up parameter table *
  * entries for environment variables we inherit.           */
 
+static const struct gsu_array psh_signals_gsu;
+
+static char **
+psh_build_signals_array(void)
+{
+    char **sigarr, **sigptr, **t;
+
+    sigarr = sigptr = (char **)zalloc((TRAPCOUNT + 1) * sizeof(char *));
+    t = sigs;
+#if defined(SIGRTMIN) && defined(SIGRTMAX)
+    while (t - sigs <= SIGCOUNT)
+	*sigptr++ = ztrdup_metafy(*t++);
+    {
+	int sig;
+	for (sig = SIGRTMIN; sig <= SIGRTMAX; sig++)
+	    *sigptr++ = ztrdup_metafy(rtsigname(sig, 0));
+    }
+#endif
+    while ((*sigptr++ = ztrdup_metafy(*t++))) /* empty */ ;
+    return sigarr;
+}
+
+static char **
+psh_signals_getfn(Param pm)
+{
+    if (pm->gsu.a == &psh_signals_gsu) {
+	pm->u.arr = psh_build_signals_array();
+	pm->gsu.a = &stdarray_gsu;
+    }
+    return arrgetfn(pm);
+}
+
+static void
+psh_signals_setfn(Param pm, char **x)
+{
+    pm->gsu.a = &stdarray_gsu;
+    arrsetfn(pm, x);
+}
+
+static void
+psh_signals_unsetfn(Param pm, int exp)
+{
+    pm->gsu.a = &stdarray_gsu;
+    stdunsetfn(pm, exp);
+}
+
+static const struct gsu_array psh_signals_gsu =
+    { psh_signals_getfn, psh_signals_setfn, psh_signals_unsetfn };
+
 static void
 create_startup_int(const char *nam, zlong val)
 {
@@ -1329,12 +1389,13 @@ createparamtable(void)
 #ifndef USE_SET_UNSET_ENV
     char **envp;
 #endif
-    char **envp2, **sigptr, **t;
+    char **envp2;
     char buf[50], *str, *iname, *ivalue, *hostnam;
     int  oae = opts[ALLEXPORT];
     int  env_count = 0, init_hsize = 256;
 #ifdef HAVE_UNAME
     struct utsname unamebuf;
+    int have_uname = 0;
     char *machinebuf;
 #endif
 
@@ -1383,10 +1444,18 @@ createparamtable(void)
 
     {
 	char hostbuf[256];
-	hostbuf[0] = '\0';
-	hostbuf[sizeof(hostbuf) - 1] = '\0';
-	gethostname(hostbuf, sizeof(hostbuf) - 1);
-	create_startup_scalar("HOST", ztrdup_metafy(hostbuf));
+#ifdef HAVE_UNAME
+	have_uname = (uname(&unamebuf) == 0);
+	if (have_uname && unamebuf.nodename[0]) {
+	    create_startup_scalar("HOST", ztrdup_metafy(unamebuf.nodename));
+	} else
+#endif
+	{
+	    hostbuf[0] = '\0';
+	    hostbuf[sizeof(hostbuf) - 1] = '\0';
+	    gethostname(hostbuf, sizeof(hostbuf) - 1);
+	    create_startup_scalar("HOST", ztrdup_metafy(hostbuf));
+	}
     }
 
     if (!zgetenv("LOGNAME")) {
@@ -1543,7 +1612,7 @@ createparamtable(void)
     /* Add the standard non-special parameters */
     set_pwd_env();
 #ifdef HAVE_UNAME
-    if(uname(&unamebuf)) create_startup_scalar("CPUTYPE", ztrdup("unknown"));
+    if (!have_uname) create_startup_scalar("CPUTYPE", ztrdup("unknown"));
     else
     {
        machinebuf = ztrdup_metafy(unamebuf.machine);
@@ -1560,18 +1629,14 @@ createparamtable(void)
     create_startup_scalar("ZSH_ARGZERO", ztrdup(posixzero));
     create_startup_scalar("ZSH_VERSION", ztrdup_metafy(ZSH_VERSION));
     create_startup_scalar("ZSH_PATCHLEVEL", ztrdup_metafy(ZSH_PATCHLEVEL));
-    setaparam("signals", sigptr = zalloc((TRAPCOUNT + 1) * sizeof(char *)));
-    t = sigs;
-#if defined(SIGRTMIN) && defined(SIGRTMAX)
-    while (t - sigs <= SIGCOUNT)
-	*sigptr++ = ztrdup_metafy(*t++);
-    {
-	int sig;
-	for (sig = SIGRTMIN; sig <= SIGRTMAX; sig++)
-	    *sigptr++ = ztrdup_metafy(rtsigname(sig, 0));
+    if (!paramtab->getnode2(paramtab, "signals")) {
+	Param spm = (Param)zshcalloc(sizeof(struct param));
+	spm->node.flags = PM_ARRAY;
+	spm->gsu.a = &psh_signals_gsu;
+	paramtab->addnode(paramtab, ztrdup("signals"), spm);
+    } else {
+	setaparam("signals", psh_build_signals_array());
     }
-#endif
-    while ((*sigptr++ = ztrdup_metafy(*t++))) /* empty */ ;
 
     noerrs = 0;
 }
@@ -7036,6 +7101,69 @@ assignnparam(char *s, mnumber val, int flags)
     Param pm;
     int was_unset = 0;
 
+    /* Fast path for plain ASCII identifier numeric assignments to existing
+     * ordinary PM_INTEGER / PM_EFLOAT / PM_FFLOAT parameters. */
+    if (isset(EXECOPT) &&
+	paramtab == realparamtab &&
+	paramtab->getnode == getparamnode &&
+	paramtab->hash == hasher &&
+	paramtab->cmpnodes == strcmp &&
+	!isset(ALLEXPORT) &&
+	(!(flags & ASSPM_WARN) ||
+	 (!isset(WARNCREATEGLOBAL) && !isset(WARNNESTEDVAR))) &&
+	(unsigned char)s[0] <= 0x7f &&
+	(typtab[(unsigned char)s[0]] & IIDENT) && !idigit(s[0])) {
+	const char *p = s;
+	unsigned hv = 0;
+	do {
+	    hv += (hv << 5) + (unsigned char)*p;
+	    p++;
+	} while ((unsigned char)*p <= 0x7f &&
+		 (typtab[(unsigned char)*p] & IIDENT));
+	if (*p == '\0') {
+	    size_t slen = (size_t)(p - s);
+	    unsigned hsize = (unsigned)paramtab->hsize;
+	    unsigned bucket = ((hsize & (hsize - 1)) == 0)
+		? (hv & (hsize - 1)) : (hv % hsize);
+	    unsigned char c0 = (unsigned char)s[0];
+	    HashNode hp;
+
+	    queue_signals();
+	    for (hp = paramtab->nodes[bucket]; hp; hp = hp->next) {
+		if ((unsigned char)hp->nam[0] == c0 &&
+		    (slen == 1 || memcmp(hp->nam + 1, s + 1, slen - 1) == 0) &&
+		    hp->nam[slen] == '\0')
+		    break;
+	    }
+	    if (hp) {
+		Param fpm = (Param)hp;
+		if (!fpm->env && !fpm->ename &&
+		    !(fpm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_READONLY|
+					 PM_RESTRICTED|PM_EXPORTED|PM_TIED|
+					 PM_SPECIAL|PM_UNIQUE))) {
+		    int ptype = PM_TYPE(fpm->node.flags);
+		    if (ptype == PM_INTEGER && fpm->gsu.i == &stdinteger_gsu) {
+			fpm->node.flags &= ~PM_DEFAULTED;
+			fpm->u.val = (val.type & MN_INTEGER) ? val.u.l :
+			    (zlong)val.u.d;
+			if (!fpm->base && lastbase != -1)
+			    fpm->base = lastbase;
+			unqueue_signals();
+			return fpm;
+		    } else if ((ptype == PM_EFLOAT || ptype == PM_FFLOAT) &&
+			       fpm->gsu.f == &stdfloat_gsu) {
+			fpm->node.flags &= ~PM_DEFAULTED;
+			fpm->u.dval = (val.type & MN_INTEGER) ?
+			    (double)val.u.l : val.u.d;
+			unqueue_signals();
+			return fpm;
+		    }
+		}
+	    }
+	    unqueue_signals();
+	}
+    }
+
     if (!isident(s)) {
 	zerr("not an identifier: %s", s);
 	errflag |= ERRFLAG_ERROR;
@@ -9277,7 +9405,7 @@ psh_convfloat_fast(double dval, int digits, char spec)
     char buf[96];
     char *p = buf;
 
-    if (fegetround() != FE_TONEAREST)
+    if (psh_params_fegetround() != FE_TONEAREST)
 	return NULL;
     if (digits < 0 || digits > 18)
 	return NULL;

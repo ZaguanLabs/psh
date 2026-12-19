@@ -162,8 +162,17 @@ static void flush_sock_lines(sock_ent_t *s, int force_flush) {
         off += emit;
     }
     if (off > 0) {
-        if (off < s->llen) memmove(s->lbuf, s->lbuf + off, s->llen - off);
-        s->llen -= off;
+        if (off < s->llen) {
+            memmove(s->lbuf, s->lbuf + off, s->llen - off);
+            s->llen -= off;
+        } else {
+            s->llen = 0;
+            if (s->lcap > 65536u) {
+                free(s->lbuf);
+                s->lbuf = NULL;
+                s->lcap = 0;
+            }
+        }
     }
 }
 

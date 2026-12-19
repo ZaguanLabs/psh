@@ -1688,6 +1688,79 @@ def test_error_dirty_burst_lines_and_zle_detach_safety():
     assert "OK:n=10000:cb=0" in r.stdout, r.stdout
 
 
+def test_rusage_batch_poll_and_vfork_edge_cases():
+    """Verify wait4 rusage telemetry, pshd_poll -b batch drain, and vfork/clone
+    spawn edge cases (missing cmd, bad cwd, EACCES, custom PATH, ENOEXEC /bin/sh)."""
+    with tempfile.TemporaryDirectory(prefix="pshd-r153-") as td:
+        custom_bin = os.path.join(td, "bin")
+        os.makedirs(custom_bin, exist_ok=True)
+        # Executable script with shebang
+        ok_cmd = os.path.join(custom_bin, "mytool")
+        with open(ok_cmd, "w") as f:
+            f.write("#!/bin/sh\necho custom-path-ok:$1\n")
+        os.chmod(ok_cmd, 0o755)
+        # Executable script WITHOUT shebang (exercises ENOEXEC -> /bin/sh fallback)
+        noshebang = os.path.join(custom_bin, "noshebang")
+        with open(noshebang, "w") as f:
+            f.write("echo noshebang-ok:$1\n")
+        os.chmod(noshebang, 0o755)
+        # Non-executable file (exercises EACCES -> exit 126 + spawn_err=1)
+        noexec = os.path.join(custom_bin, "noexec")
+        with open(noexec, "w") as f:
+            f.write("nope\n")
+        os.chmod(noexec, 0o644)
+
+        r = run_psh(f'''
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+            # 1. rusage telemetry on completed job
+            pshd_exec -t 5000 -- /bin/echo rusage-ok || exit 2
+            (( PSHD_MAXRSS_KB > 0 && PSHD_UTIME_US >= 0 && PSHD_STIME_US >= 0 && PSHD_DURATION_MS >= 0 )) || exit 3
+
+            # 2. vfork edge cases: custom PATH, ENOEXEC /bin/sh fallback, ENOENT=127, EACCES=126, bad cwd=125
+            pshd_exec -e "PATH={custom_bin}:/usr/bin:/bin" -- mytool hi || exit 4
+            [[ "$REPLY" == $'custom-path-ok:hi\\n' ]] || exit 5
+
+            pshd_exec -- "{noshebang}" arg1 || exit 6
+            [[ "$REPLY" == $'noshebang-ok:arg1\\n' ]] || exit 7
+
+            pshd_exec -- definitely_nonexistent_cmd_xyzzy
+            (( $? == 127 && PSHD_EXIT == 127 && PSHD_SPAWN_ERR == 1 )) || exit 8
+
+            pshd_exec -e "PATH={custom_bin}" -- noexec
+            (( $? == 126 && PSHD_EXIT == 126 && PSHD_SPAWN_ERR == 1 )) || exit 9
+
+            pshd_exec -c "/nonexistent/dir/xyzzy" -- /bin/true
+            (( $? == 125 && PSHD_EXIT == 125 && PSHD_SPAWN_ERR == 1 )) || exit 10
+
+            # 3. pshd_poll -b <array> -n 128 batch drain over 1000 burst lines + trailing done
+            pshd_stream -l -m 65536 -t 10000 -- python3 -c 'import sys; sys.stdout.write("".join(f"L{{i}}\\n" for i in range(1000))); sys.stdout.flush()' || exit 11
+            sid=$REPLY
+            integer total=0 calls=0 saw_multi=0
+            typeset -a batch=()
+            while true; do
+                pshd_poll -b batch -n 128 -t 5000 || exit 12
+                if [[ $PSHD_EVENT == stream_data ]]; then
+                    (( calls++ ))
+                    (( PSHD_BATCH_COUNT == $#batch )) || exit 13
+                    (( PSHD_BATCH_COUNT > 1 )) && saw_multi=1
+                    for line in "${{batch[@]}}"; do
+                        [[ "$line" == "L${{total}}"$'\n' ]] || {{ print -r -- "MISMATCH got=[$line] exp=L$total"; exit 14; }}
+                        (( total++ ))
+                    done
+                    pshd_credit "$sid" "$PSHD_BYTES"
+                elif [[ $PSHD_EVENT == done && $PSHD_JOB_ID == $sid ]]; then
+                    (( PSHD_BATCH_COUNT == 0 && $#batch == 0 )) || exit 15
+                    break
+                fi
+            done
+            (( total == 1000 && calls < 500 && saw_multi == 1 )) || {{ print -r -- "BAD_BATCH total=$total calls=$calls multi=$saw_multi"; exit 16; }}
+            print -r -- "R153_OK total=$total calls=$calls maxrss=$PSHD_MAXRSS_KB caps=$PSHD_CAPS"
+            pshd_close
+        ''')
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "R153_OK total=1000" in r.stdout, r.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -1718,6 +1791,7 @@ def main():
         test_500_job_soak_and_flight_recorder,
         test_pshd_exec_oneshot_and_interleaved_queue,
         test_error_dirty_burst_lines_and_zle_detach_safety,
+        test_rusage_batch_poll_and_vfork_edge_cases,
     ]
     for fn in tests:
         t0 = time.monotonic()

@@ -789,9 +789,9 @@ init_term(void)
 
 #ifdef TGETENT_ACCEPTS_NULL
     /* If possible, we let tgetent allocate its own termcap buffer */
-    if (tgetent(NULL, term) != TGETENT_SUCCESS)
+    if (psh_tgetent(NULL, term) != TGETENT_SUCCESS)
 #else
-    if (tgetent(termbuf, term) != TGETENT_SUCCESS)
+    if (psh_tgetent(termbuf, term) != TGETENT_SUCCESS)
 #endif
     {
 	if (interact)
@@ -809,7 +809,7 @@ init_term(void)
 	    pp = tbuf;
 	    zsfree(tcstr[t0]);
 	/* AIX tgetstr() ignores second argument */
-	    if (!(pp = tgetstr(tccapnams[t0], &pp)))
+	    if (!(pp = psh_tgetstr(tccapnams[t0], &pp)))
 		tcstr[t0] = NULL, tclen[t0] = 0;
 	    else {
 		tclen[t0] = strlen(pp);
@@ -819,12 +819,12 @@ init_term(void)
 	}
 
 	/* check whether terminal has automargin (wraparound) capability */
-	hasam = tgetflag("am");
-	hasxn = tgetflag("xn"); /* also check for newline wraparound glitch */
+	hasam = psh_tgetflag("am");
+	hasxn = psh_tgetflag("xn"); /* also check for newline wraparound glitch */
 
-	tclines = tgetnum("li");
-	tccolumns = tgetnum("co");
-	tccolours = tgetnum("Co");
+	tclines = psh_tgetnum("li");
+	tccolumns = psh_tgetnum("co");
+	tccolours = psh_tgetnum("Co");
 
 	/* if there's no termcap entry for cursor up, use single line mode: *
 	 * this is flagged by termflags which is examined in zle_refresh.c  *
@@ -921,10 +921,12 @@ setupvals(char *cmd, char *runscript, char *zsh_name)
      * grabs file descriptors and keeps them for future reference.
      * We don't want these to be in the range where the user can
      * open fd's, i.e. 0 to 9 inclusive.  So we make sure all
-     * fd's in that range are in use.
+     * fd's in that range are in use whenever startup may invoke
+     * NSS/passwd lookups (i.e. HOME or LOGNAME missing).
      */
     memset(close_fds, 0, 10*sizeof(int));
-    if (pipe(tmppipe) == 0) {
+    if (!((ptr = zgetenv("HOME")) && *ptr && zgetenv("LOGNAME")) &&
+	pipe(tmppipe) == 0) {
 	/*
 	 * Strategy:  Make sure we have at least fd 0 open (hence
 	 * the pipe).  From then on, keep dup'ing until we are
@@ -1158,10 +1160,8 @@ setupvals(char *cmd, char *runscript, char *zsh_name)
 #endif
 
 #ifdef HAVE_GETRLIMIT
-    for (i = 0; i != RLIM_NLIMITS; i++) {
-	getrlimit(i, current_limits + i);
-	limits[i] = current_limits[i];
-    }
+    /* Resource limits are populated lazily on first limit/ulimit/unlimit use
+     * via psh_ensure_limits(), avoiding 16 prlimit64 syscalls per shell start. */
 #endif
 
     breaks = loops = 0;

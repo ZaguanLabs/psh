@@ -37,6 +37,11 @@
 # endif
 #endif
 
+#if defined(__linux__) && defined(HAVE_DLOPEN) && defined(HAVE_DLFCN_H)
+# include <dlfcn.h>
+# define PSH_LAZY_TINFO 1
+#endif
+
 #ifdef HAVE_POLL_H
 # include <poll.h>
 #endif
@@ -417,6 +422,132 @@ zerrmsg(FILE *file, const char *fmt, va_list ap)
     fflush(file);
 }
 
+#ifdef PSH_LAZY_TINFO
+static void *psh_tinfo_handle;
+static int psh_tinfo_tried;
+static int   (*psh_p_tgetent)(char *, const char *);
+static char *(*psh_p_tgetstr)(const char *, char **);
+static int   (*psh_p_tgetflag)(const char *);
+static int   (*psh_p_tgetnum)(const char *);
+static int   (*psh_p_tputs)(const char *, int, int (*)(int));
+static char *(*psh_p_tgoto)(const char *, int, int);
+static int   (*psh_p_setupterm)(const char *, int, int *);
+static int   (*psh_p_del_curterm)(void *);
+static void **psh_p_cur_term;
+
+static int
+psh_ensure_tinfo(void)
+{
+    if (psh_tinfo_tried)
+	return psh_tinfo_handle != NULL;
+    psh_tinfo_tried = 1;
+    {
+	static const char *const libs[] = {
+	    "libtinfo.so.6", "libncursesw.so.6", "libtinfo.so.5",
+	    "libncurses.so.6", "libtinfo.so", NULL
+	};
+	int i;
+	for (i = 0; libs[i] && !psh_tinfo_handle; i++)
+	    psh_tinfo_handle = dlopen(libs[i], RTLD_LAZY | RTLD_GLOBAL);
+    }
+    if (!psh_tinfo_handle)
+	return 0;
+    psh_p_tgetent     = (int   (*)(char *, const char *))dlsym(psh_tinfo_handle, "tgetent");
+    psh_p_tgetstr     = (char *(*)(const char *, char **))dlsym(psh_tinfo_handle, "tgetstr");
+    psh_p_tgetflag    = (int   (*)(const char *))dlsym(psh_tinfo_handle, "tgetflag");
+    psh_p_tgetnum     = (int   (*)(const char *))dlsym(psh_tinfo_handle, "tgetnum");
+    psh_p_tputs       = (int   (*)(const char *, int, int (*)(int)))dlsym(psh_tinfo_handle, "tputs");
+    psh_p_tgoto       = (char *(*)(const char *, int, int))dlsym(psh_tinfo_handle, "tgoto");
+    psh_p_setupterm   = (int   (*)(const char *, int, int *))dlsym(psh_tinfo_handle, "setupterm");
+    psh_p_del_curterm = (int   (*)(void *))dlsym(psh_tinfo_handle, "del_curterm");
+    psh_p_cur_term    = (void **)dlsym(psh_tinfo_handle, "cur_term");
+    return 1;
+}
+#endif
+
+/**/
+int
+psh_tgetent(char *bp, const char *name)
+{
+#ifdef PSH_LAZY_TINFO
+    return (psh_ensure_tinfo() && psh_p_tgetent) ? psh_p_tgetent(bp, name) : -1;
+#else
+    return tgetent(bp, name);
+#endif
+}
+
+/**/
+char *
+psh_tgetstr(const char *id, char **area)
+{
+#ifdef PSH_LAZY_TINFO
+    return (psh_ensure_tinfo() && psh_p_tgetstr) ? psh_p_tgetstr(id, area) : NULL;
+#else
+    return tgetstr((char *)id, area);
+#endif
+}
+
+/**/
+int
+psh_tgetflag(const char *id)
+{
+#ifdef PSH_LAZY_TINFO
+    return (psh_ensure_tinfo() && psh_p_tgetflag) ? psh_p_tgetflag(id) : 0;
+#else
+    return tgetflag((char *)id);
+#endif
+}
+
+/**/
+int
+psh_tgetnum(const char *id)
+{
+#ifdef PSH_LAZY_TINFO
+    return (psh_ensure_tinfo() && psh_p_tgetnum) ? psh_p_tgetnum(id) : -1;
+#else
+    return tgetnum((char *)id);
+#endif
+}
+
+/**/
+char *
+psh_tgoto(const char *cap, int col, int row)
+{
+#ifdef PSH_LAZY_TINFO
+    return (psh_ensure_tinfo() && psh_p_tgoto) ? psh_p_tgoto(cap, col, row) : (char *)"";
+#else
+    return tgoto(cap, col, row);
+#endif
+}
+
+/**/
+int
+psh_tputs(const char *cp, int affcnt, int (*outc)(int))
+{
+#ifdef PSH_LAZY_TINFO
+    if (!cp)
+	return 0;
+    /* Plain escape/ANSI sequences without termcap $<ms> delay specs can be
+     * emitted directly without triggering libtinfo dlopen in scripts. */
+    if (!psh_tinfo_handle && !strstr(cp, "$<")) {
+	const unsigned char *p = (const unsigned char *)cp;
+	while (*p)
+	    outc((int)*p++);
+	return 0;
+    }
+    if (psh_ensure_tinfo() && psh_p_tputs)
+	return psh_p_tputs(cp, affcnt, outc);
+    {
+	const unsigned char *p = (const unsigned char *)cp;
+	while (*p)
+	    outc((int)*p++);
+	return 0;
+    }
+#else
+    return tputs(cp, affcnt, outc);
+#endif
+}
+
 #ifdef HAVE_SETUPTERM
 /*
  * Wrapper for setupterm() and del_curterm().
@@ -432,6 +563,12 @@ zsetupterm(void)
 #ifdef HAVE_SETUPTERM
     int errret;
 
+#ifdef PSH_LAZY_TINFO
+    DPUTS(term_count < 0 || (term_count > 0 && (!psh_p_cur_term || !*psh_p_cur_term)),
+	    "inconsistent term_count and/or cur_term");
+    if (term_count++ == 0 && psh_ensure_tinfo() && psh_p_setupterm)
+	(void)psh_p_setupterm((char *)0, 1, &errret);
+#else
     DPUTS(term_count < 0 || (term_count > 0 && !cur_term),
 	    "inconsistent term_count and/or cur_term");
     /*
@@ -442,6 +579,7 @@ zsetupterm(void)
     if (term_count++ == 0)
 	(void)setupterm((char *)0, 1, &errret);
 #endif
+#endif
 }
 
 /**/
@@ -449,10 +587,17 @@ mod_export void
 zdeleteterm(void)
 {
 #ifdef HAVE_SETUPTERM
+#ifdef PSH_LAZY_TINFO
+    DPUTS(term_count < 1 || !psh_p_cur_term || !*psh_p_cur_term,
+	    "inconsistent term_count and/or cur_term");
+    if (--term_count == 0 && psh_p_del_curterm && psh_p_cur_term && *psh_p_cur_term)
+	psh_p_del_curterm(*psh_p_cur_term);
+#else
     DPUTS(term_count < 1 || !cur_term,
 	    "inconsistent term_count and/or cur_term");
     if (--term_count == 0)
 	del_curterm(cur_term);
+#endif
 #endif
 }
 

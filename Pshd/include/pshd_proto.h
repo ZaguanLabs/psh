@@ -109,6 +109,7 @@ enum pshd_caps {
     PSHD_CAP_WATCH       = 1u << 3,
     PSHD_CAP_EPOLL       = 1u << 4,
     PSHD_CAP_WS          = 1u << 5,
+    PSHD_CAP_PIDFD       = 1u << 6,
 };
 
 /* Job / stream submission flags */

@@ -338,11 +338,28 @@ parse_string_zalloc(char *s, int reset_lineno)
 
 /**/
 mod_export struct rlimit current_limits[RLIM_NLIMITS], limits[RLIM_NLIMITS];
+static int psh_limits_inited;
+
+/**/
+mod_export void
+psh_ensure_limits(void)
+{
+    int i;
+
+    if (psh_limits_inited)
+	return;
+    for (i = 0; i != RLIM_NLIMITS; i++) {
+	getrlimit(i, current_limits + i);
+	limits[i] = current_limits[i];
+    }
+    psh_limits_inited = 1;
+}
 
 /**/
 mod_export int
 zsetlimit(int limnum, char *nam)
 {
+    psh_ensure_limits();
     if (limits[limnum].rlim_max != current_limits[limnum].rlim_max ||
 	limits[limnum].rlim_cur != current_limits[limnum].rlim_cur) {
 	if (setrlimit(limnum, limits + limnum)) {
@@ -363,6 +380,8 @@ setlimits(char *nam)
     int limnum;
     int ret = 0;
 
+    if (!psh_limits_inited)
+	return 0;
     for (limnum = 0; limnum < RLIM_NLIMITS; limnum++)
 	if (zsetlimit(limnum, nam))
 	    ret++;

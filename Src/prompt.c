@@ -1017,25 +1017,25 @@ tsetcap(int cap, int flags)
         !(termflags & (TERM_NOUP|TERM_BAD|TERM_UNKNOWN))) {
 	switch (flags & TSC_OUTPUT_MASK) {
 	case TSC_RAW:
-	    tputs(tcstr[cap], 1, putraw);
+	    psh_tputs(tcstr[cap], 1, putraw);
 	    break;
 	case 0:
 	default:
-	    tputs(tcstr[cap], 1, putshout);
+	    psh_tputs(tcstr[cap], 1, putshout);
 	    break;
 	case TSC_PROMPT:
 	    if (!bv->dontcount) {
 		addbufspc(1);
 		*bv->bp++ = Inpar;
 	    }
-	    tputs(tcstr[cap], 1, putstr);
+	    psh_tputs(tcstr[cap], 1, putstr);
 	    if (!bv->dontcount) {
 		int glitch = 0;
 
 		if (cap == TCSTANDOUTBEG || cap == TCSTANDOUTEND)
-		    glitch = tgetnum("sg");
+		    glitch = psh_tgetnum("sg");
 		else if (cap == TCUNDERLINEBEG || cap == TCUNDERLINEEND)
-		    glitch = tgetnum("ug");
+		    glitch = psh_tgetnum("ug");
 		if(glitch < 0)
 		    glitch = 0;
 		addbufspc(glitch + 1);
@@ -2106,13 +2106,13 @@ set_colour_attribute(zattr atr, int fg_bg, int flags)
 		    addbufspc(1);
 		    *bv->bp++ = Inpar;
 		}
-		tputs(tgoto(tcstr[tc], colour, colour), 1, putstr);
+		psh_tputs(psh_tgoto(tcstr[tc], colour, colour), 1, putstr);
 		if (!bv->dontcount) {
 		    addbufspc(1);
 		    *bv->bp++ = Outpar;
 		}
 	    } else {
-		tputs(tgoto(tcstr[tc], colour, colour), 1,
+		psh_tputs(psh_tgoto(tcstr[tc], colour, colour), 1,
 			(flags & TSC_RAW) ? putraw : putshout);
 	    }
 	    /* That worked. */
@@ -2166,13 +2166,13 @@ set_colour_attribute(zattr atr, int fg_bg, int flags)
 	    addbufspc(1);
 	    *bv->bp++ = Inpar;
 	}
-	tputs(colseq_buf, 1, putstr);
+	psh_tputs(colseq_buf, 1, putstr);
 	if (!bv->dontcount) {
 	    addbufspc(1);
 	    *bv->bp++ = Outpar;
 	}
     } else
-	tputs(colseq_buf, 1, (flags & TSC_RAW) ? putraw : putshout);
+	psh_tputs(colseq_buf, 1, (flags & TSC_RAW) ? putraw : putshout);
 
     if (do_free)
 	free_colour_buffer();

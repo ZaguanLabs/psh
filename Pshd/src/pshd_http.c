@@ -55,6 +55,8 @@
 #define C_OPT_UNIX_SOCKET_PATH    10231
 #define C_OPT_ERRORBUFFER         10010
 #define C_OPT_ACCEPT_ENCODING     10102
+#define C_OPT_PRIVATE             10103
+#define C_INFO_PRIVATE            1048597
 #define C_INFO_RESPONSE_CODE      2097154
 #define C_INFO_ACTIVESOCKET       5242924
 
@@ -609,6 +611,11 @@ static void ws_drain_read(ws_conn_t *ws) {
             ws->in_len = 0;
             ws->in_truncated = 0;
             ws->in_type_flags = 0;
+            if (ws->in_cap > 65536u) {
+                free(ws->in_buf);
+                ws->in_buf = NULL;
+                ws->in_cap = 0;
+            }
         }
     }
     ws_sync_io(ws);
@@ -931,12 +938,27 @@ static void drain_curl_completions(void) {
     while ((m = curl.multi_info_read(curl.multi, &msgs)) != NULL) {
         if (m->msg != C_MSG_DONE) continue;
 
-        /* 1. Check HTTP requests */
+        /* O(1) completion lookup via CURLOPT_PRIVATE (LSB 0 = http_req_t, LSB 1 = ws_conn_t) */
+        void *priv = NULL;
+        curl.easy_getinfo(m->easy_handle, C_INFO_PRIVATE, &priv);
+        uintptr_t pval = (uintptr_t)priv;
+
         http_req_t *r = NULL;
-        for (int i = 0; i < hreqs_cap; i++) {
-            if (hreqs[i] && hreqs[i]->easy == m->easy_handle) {
-                r = hreqs[i];
-                break;
+        ws_conn_t *ws = NULL;
+        if (pval != 0) {
+            if (pval & 1u) {
+                ws_conn_t *cand = (ws_conn_t *)(pval & ~(uintptr_t)1u);
+                if (cand->slot >= 0 && cand->slot < wsconns_cap &&
+                    wsconns[cand->slot] == cand && cand->connecting &&
+                    cand->easy == m->easy_handle) {
+                    ws = cand;
+                }
+            } else {
+                http_req_t *cand = (http_req_t *)pval;
+                if (cand->slot >= 0 && cand->slot < hreqs_cap &&
+                    hreqs[cand->slot] == cand && cand->easy == m->easy_handle) {
+                    r = cand;
+                }
             }
         }
         if (r) {
@@ -951,15 +973,6 @@ static void drain_curl_completions(void) {
             }
             emit_http_done(r, (uint32_t)status, dflags, err);
             continue;
-        }
-
-        /* 2. Check WebSocket handshakes */
-        ws_conn_t *ws = NULL;
-        for (int i = 0; i < wsconns_cap; i++) {
-            if (wsconns[i] && wsconns[i]->connecting && wsconns[i]->easy == m->easy_handle) {
-                ws = wsconns[i];
-                break;
-            }
         }
         if (ws) {
             int res = m->data.result;
@@ -1149,6 +1162,7 @@ void pshd_http_handle_req(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     }
 
     curl.easy_setopt(eh, C_OPT_ERRORBUFFER, r->errbuf);
+    curl.easy_setopt(eh, C_OPT_PRIVATE, (void *)r);
     curl.easy_setopt(eh, C_OPT_WRITEFUNCTION, cb_write);
     curl.easy_setopt(eh, C_OPT_WRITEDATA, r);
     curl.easy_setopt(eh, C_OPT_HEADERFUNCTION, cb_header);
@@ -1235,6 +1249,7 @@ void pshd_ws_handle_open(int ci, uint32_t req_id, const uint8_t *pl, uint32_t pl
         return;
     }
     curl.easy_setopt(eh, C_OPT_ERRORBUFFER, ws->errbuf);
+    curl.easy_setopt(eh, C_OPT_PRIVATE, (void *)((uintptr_t)ws | 1u));
     curl.easy_setopt(eh, C_OPT_CONNECT_ONLY, 2L); /* WebSocket upgrade mode */
     if (sp.timeout_ms > 0) curl.easy_setopt(eh, C_OPT_TIMEOUT_MS, (long)sp.timeout_ms);
     if (sp.connect_timeout_ms > 0) curl.easy_setopt(eh, C_OPT_CONNECTTIMEOUT_MS, (long)sp.connect_timeout_ms);

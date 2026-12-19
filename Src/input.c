@@ -272,14 +272,21 @@ shingetline(void)
     char buf[BUFSIZ];
     char *p;
     int q = queue_signal_level();
+    int do_winch = (!sourcelevel && interact)
+#ifdef SIGWINCH
+	|| sigtrapped[SIGWINCH]
+#endif
+	;
 
     p = buf;
-    winch_unblock();
+    if (do_winch)
+	winch_unblock();
     dont_queue_signals();
     for (;;) {
 	c = shingetchar();
 	if (c < 0 || c == '\n') {
-	    winch_block();
+	    if (do_winch)
+		winch_block();
 	    restore_queue_signals(q);
 	    if (c == '\n')
 		*p++ = '\n';
@@ -296,14 +303,16 @@ shingetline(void)
 	} else
 	    *p++ = c;
 	if (p >= buf + BUFSIZ - 1) {
-	    winch_block();
+	    if (do_winch)
+		winch_block();
 	    queue_signals();
 	    line = zrealloc(line, ll + (p - buf) + 1);
 	    memcpy(line + ll, buf, p - buf);
 	    ll += p - buf;
 	    line[ll] = '\0';
 	    p = buf;
-	    winch_unblock();
+	    if (do_winch)
+		winch_unblock();
 	    dont_queue_signals();
 	}
     }

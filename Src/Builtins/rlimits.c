@@ -523,6 +523,7 @@ bin_limit(char *nam, char **argv, Options ops, UNUSED(int func))
     rlim_t val;
     int ret = 0;
 
+    psh_ensure_limits();
     hard = OPT_ISSET(ops,'h');
     if (OPT_ISSET(ops,'s') && !*argv)
 	return setlimits(NULL);
@@ -673,6 +674,7 @@ bin_unlimit(char *nam, char **argv, Options ops, UNUSED(int func))
     int ret = 0;
     uid_t euid = geteuid();
 
+    psh_ensure_limits();
     hard = OPT_ISSET(ops,'h');
     /* Without arguments, remove all limits. */
     if (!*argv) {
@@ -731,6 +733,7 @@ bin_ulimit(char *name, char **argv, UNUSED(Options ops), UNUSED(int func))
     int res, resmask = 0, hard = 0, soft = 0, nres = 0, all = 0, ret = 0;
     char *options, *eptr, *number;
 
+    psh_ensure_limits();
     do {
 	options = *argv;
 	if (options && *options == '-' && !options[1]) {

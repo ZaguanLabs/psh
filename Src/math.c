@@ -34,6 +34,79 @@ struct mathvalue;
 
 #include <math.h>
 #include <fenv.h>
+#if defined(__linux__) && defined(HAVE_DLOPEN) && defined(HAVE_DLFCN_H)
+# include <dlfcn.h>
+# define PSH_LAZY_LIBM 1
+#endif
+
+#if defined(__x86_64__) && defined(__SSE2__) && defined(FE_TONEAREST) && \
+    defined(FE_DOWNWARD) && defined(FE_UPWARD) && defined(FE_TOWARDZERO) && \
+    defined(FE_ALL_EXCEPT)
+static inline int
+psh_fegetround(void)
+{
+    unsigned int mxcsr;
+    __asm__ volatile ("stmxcsr %0" : "=m" (mxcsr));
+    return (int)((mxcsr >> 3) & 0xc00U);
+}
+
+static inline int
+psh_fetestexcept(int excepts)
+{
+    unsigned short sw;
+    unsigned int mxcsr;
+    __asm__ volatile ("fnstsw %0; stmxcsr %1" : "=m" (sw), "=m" (mxcsr));
+    return (int)(((unsigned int)sw | mxcsr) &
+		 (unsigned int)(excepts & FE_ALL_EXCEPT));
+}
+#else
+# define psh_fegetround() fegetround()
+# define psh_fetestexcept(e) fetestexcept(e)
+#endif
+
+#ifdef PSH_LAZY_LIBM
+typedef double (*psh_libm_dd_fn)(double, double);
+static void *psh_libm_handle;
+static psh_libm_dd_fn psh_libm_fmod_fn;
+static psh_libm_dd_fn psh_libm_pow_fn;
+
+static void
+psh_ensure_libm(void)
+{
+    if (psh_libm_handle)
+	return;
+    psh_libm_handle = dlopen("libm.so.6", RTLD_LAZY | RTLD_LOCAL);
+    if (!psh_libm_handle)
+	psh_libm_handle = dlopen("libm.so", RTLD_LAZY | RTLD_LOCAL);
+    if (psh_libm_handle) {
+	psh_libm_fmod_fn = (psh_libm_dd_fn)dlsym(psh_libm_handle, "fmod");
+	psh_libm_pow_fn = (psh_libm_dd_fn)dlsym(psh_libm_handle, "pow");
+    }
+}
+
+static double
+psh_fmod(double a, double b)
+{
+    if (!psh_libm_fmod_fn)
+	psh_ensure_libm();
+    if (psh_libm_fmod_fn)
+	return psh_libm_fmod_fn(a, b);
+    return 0.0 / 0.0;
+}
+
+static double
+psh_pow(double a, double b)
+{
+    if (!psh_libm_pow_fn)
+	psh_ensure_libm();
+    if (psh_libm_pow_fn)
+	return psh_libm_pow_fn(a, b);
+    return 0.0 / 0.0;
+}
+#else
+# define psh_fmod(a, b) fmod((a), (b))
+# define psh_pow(a, b) pow((a), (b))
+#endif
 
 /* nonzero means we are not evaluating, just parsing */
  
@@ -802,18 +875,18 @@ mbc_lex_float(const char **pp, double *out, int *round_sensitive)
 	return 1;
     }
 
-    if (fegetround() != FE_TONEAREST)
+    if (psh_fegetround() != FE_TONEAREST)
 	return 0;
 #ifdef PSH_MATH_LOCALE_OBJECT
     if (uselocale((locale_t)0) != LC_GLOBAL_LOCALE)
 	return 0;
 #endif
     saved_errno = errno;
-    prev_except = fetestexcept(FE_ALL_EXCEPT);
+    prev_except = psh_fetestexcept(FE_ALL_EXCEPT);
     q = start;
     if (!math_lex_plain_float(&q, &dv) || q != p)
 	return 0;
-    if (errno != saved_errno || fetestexcept(FE_ALL_EXCEPT) != prev_except)
+    if (errno != saved_errno || psh_fetestexcept(FE_ALL_EXCEPT) != prev_except)
 	return 0;
     *pp = p;
     *out = dv;
@@ -1702,7 +1775,7 @@ mbc_read_var_num(const struct mbc_view *vw, Param *pms, unsigned vi,
 	    int neg = 0;
 	    const char *sp = sv;
 	    if (*sp == '-') {
-		if (fegetround() != FE_TONEAREST)
+		if (psh_fegetround() != FE_TONEAREST)
 		    return 0;
 		neg = 1;
 		sp++;
@@ -1799,7 +1872,7 @@ mbc_parse_elem_num(const char *sv, mnumber *out)
     }
     sp = sv;
     if (*sp == '-') {
-	if (fegetround() != FE_TONEAREST)
+	if (psh_fegetround() != FE_TONEAREST)
 	    return 0;
 	neg = 1;
 	sp++;
@@ -1835,7 +1908,7 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 	    return 0;
 #endif
 	if ((bc->flags & MBC_F_FROUND_NEAREST) &&
-	    fegetround() != FE_TONEAREST)
+	    psh_fegetround() != FE_TONEAREST)
 	    return 0;
     }
 
@@ -2005,7 +2078,7 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 		else if (op_code == MBC_C_SUB) res.u.d = da - db;
 		else if (op_code == MBC_C_MUL) res.u.d = da * db;
 		else if (op_code == MBC_C_DIV) res.u.d = da / db;
-		else                           res.u.d = fmod(da, db);
+		else                           res.u.d = psh_fmod(da, db);
 	    }
 	    if (kind == 1) {
 		zlong iv;
@@ -2106,7 +2179,7 @@ mbc_exec_vm_mixed(const struct mbc_view *vw, struct mbc_site_entry *se,
 		else if (op_code == MBC_SUB) stk[top].u.d = da - db;
 		else if (op_code == MBC_MUL) stk[top].u.d = da * db;
 		else if (op_code == MBC_DIV) stk[top].u.d = da / db;
-		else                         stk[top].u.d = fmod(da, db);
+		else                         stk[top].u.d = psh_fmod(da, db);
 	    }
 	    break;
 	}
@@ -3094,7 +3167,7 @@ math_lex_plain_float(const char **pp, double *out)
 
     {
 	unsigned h = 2166136261U;
-	int rmode = fegetround();
+	int rmode = psh_fegetround();
 	unsigned char rm_tag = (unsigned char)((rmode == FE_TONEAREST) ? 0 :
 					       (rmode == FE_DOWNWARD)  ? 1 :
 					       (rmode == FE_UPWARD)    ? 2 :
@@ -3126,7 +3199,7 @@ math_lex_plain_float(const char **pp, double *out)
 	    char buf[PSH_FCACHE_MAXLEN + 1];
 	    char *endp = NULL;
 	    int saved_errno = errno;
-	    int prev_except = fetestexcept(FE_ALL_EXCEPT);
+	    int prev_except = psh_fetestexcept(FE_ALL_EXCEPT);
 	    double dv;
 
 	    memcpy(buf, start, len);
@@ -3135,7 +3208,7 @@ math_lex_plain_float(const char **pp, double *out)
 	    if (endp != buf + len)
 		return 0;
 	    if (errno == saved_errno &&
-		fetestexcept(FE_ALL_EXCEPT) == prev_except) {
+		psh_fetestexcept(FE_ALL_EXCEPT) == prev_except) {
 		fe->hash = h;
 		fe->len = (unsigned char)len;
 		fe->rmode = rm_tag;
@@ -4350,7 +4423,7 @@ op(int what)
 		 * i.e. zero.
 		 */
 		if (c.type == MN_FLOAT)
-		    c.u.d = fmod(a.u.d, b.u.d);
+		    c.u.d = psh_fmod(a.u.d, b.u.d);
 		else if (b.u.l == -1)
 		    c.u.l = 0;
 		else
@@ -4438,7 +4511,7 @@ op(int what)
 			    return;
 			}
 		    }
-		    c.u.d = pow(a.u.d, b.u.d);
+		    c.u.d = psh_pow(a.u.d, b.u.d);
 		}
 		break;
 	    case EQ:

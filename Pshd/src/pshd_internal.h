@@ -34,6 +34,7 @@ enum pshd_io_kind {
     PSHD_IO_JOB_OUT,
     PSHD_IO_JOB_ERR,
     PSHD_IO_JOB_IN,
+    PSHD_IO_JOB_PIDFD,
     PSHD_IO_SOCK,
     PSHD_IO_HTTP,
     PSHD_IO_WS,

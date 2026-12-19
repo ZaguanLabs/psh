@@ -2524,6 +2524,8 @@ typeset_single(char *cname, char *pname, Param pm, int func,
 	    unsetparam_pm(pm, 0, 1);
 	    return NULL;
 	}
+	if (altpm->gsu.a != &stdarray_gsu)
+	    (void)altpm->gsu.a->getfn(altpm);
 	tdp->joinchar = joinchar;
 	tdp->arrptr = &altpm->u.arr;
 
@@ -3809,7 +3811,7 @@ bin_unset(char *name, char **argv, Options ops, int func)
 		    } else {
 			/* start is after the element for reverse index */
 			int start = vbuf.start - !!(vbuf.flags & VALFLAG_INV);
-			if (arrlen_gt(vbuf.pm->u.arr, start)) {
+			if (arrlen_gt(getarrayreadonly(vbuf.pm), start)) {
 			    char *arr[2];
 			    arr[0] = "";
 			    arr[1] = 0;

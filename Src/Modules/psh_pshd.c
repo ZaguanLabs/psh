@@ -80,6 +80,44 @@ static size_t cli_rbuf_pos = 0;
 static size_t cli_rbuf_len = 0;
 static int err_param_dirty = 0;
 
+typedef struct {
+    const char *ptr;
+    size_t len;
+    char *owned;
+} raw_slice_t;
+
+static inline raw_slice_t pshd_unmeta_slice(const char *s) {
+    raw_slice_t r;
+    if (!s || !*s) {
+        r.ptr = "";
+        r.len = 0;
+        r.owned = NULL;
+        return r;
+    }
+    size_t n = strlen(s);
+    if (!memchr(s, Meta, n)) {
+        r.ptr = s;
+        r.len = n;
+        r.owned = NULL;
+        return r;
+    }
+    int ulen = 0;
+    char *dup = ztrdup(s);
+    unmetafy(dup, &ulen);
+    r.ptr = dup;
+    r.len = (size_t)ulen;
+    r.owned = dup;
+    return r;
+}
+
+static inline void pshd_slice_free(raw_slice_t *r, int wipe) {
+    if (r->owned) {
+        if (wipe) pshd_secure_wipe(r->owned, r->len);
+        zsfree(r->owned);
+        r->owned = NULL;
+    }
+}
+
 static void clear_err_if_dirty(void) {
     if (err_param_dirty) {
         setsparam("PSHD_ERROR", ztrdup(""));
@@ -521,8 +559,20 @@ static int deliver_async_event(ev_node_t *ev) {
         const char *obuf = (const char *)(pl + off); off += olen;
         uint32_t elen = pshd_get_u32(pl + off); off += 4;
         if (off + elen > plen) { free(pl); return 1; }
-        const char *ebuf = (const char *)(pl + off);
+        const char *ebuf = (const char *)(pl + off); off += elen;
 
+        uint64_t utime_us = 0, stime_us = 0, maxrss_kb = 0;
+        uint32_t duration_ms = 0;
+        int has_ru = 0;
+        if (plen - off >= 28u) {
+            utime_us    = pshd_get_u64(pl + off); off += 8;
+            stime_us    = pshd_get_u64(pl + off); off += 8;
+            maxrss_kb   = pshd_get_u64(pl + off); off += 8;
+            duration_ms = pshd_get_u32(pl + off);
+            has_ru = 1;
+        }
+
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("done"));
         setiparam("PSHD_ID", (zlong)jid);
         setiparam("PSHD_JOB_ID", (zlong)jid);
@@ -532,9 +582,16 @@ static int deliver_async_event(ev_node_t *ev) {
         setiparam("PSHD_TRUNCATED", (zlong)((dflags & PSHD_DONE_TRUNCATED) ? 1 : 0));
         setiparam("PSHD_CANCELLED", (zlong)((dflags & PSHD_DONE_CANCELLED) ? 1 : 0));
         setiparam("PSHD_SPAWN_ERR", (zlong)((dflags & PSHD_DONE_SPAWN_ERR) ? 1 : 0));
+        if (has_ru) {
+            setiparam("PSHD_UTIME_US", (zlong)utime_us);
+            setiparam("PSHD_STIME_US", (zlong)stime_us);
+            setiparam("PSHD_MAXRSS_KB", (zlong)maxrss_kb);
+            setiparam("PSHD_DURATION_MS", (zlong)duration_ms);
+        }
         setsparam("PSHD_OUTPUT", metafy((char *)obuf, (int)olen, META_DUP));
         setsparam("PSHD_STDERR", metafy((char *)ebuf, (int)elen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -544,6 +601,7 @@ static int deliver_async_event(ev_node_t *ev) {
         uint64_t total  = pshd_get_u64(pl + 8);
         uint32_t slen   = pshd_get_u32(pl + 16);
         if (20u + slen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("progress"));
         setiparam("PSHD_ID", (zlong)jid);
         setiparam("PSHD_JOB_ID", (zlong)jid);
@@ -552,6 +610,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setiparam("PSHD_BYTES", (zlong)total);
         setsparam("PSHD_OUTPUT", metafy((char *)(pl + 20), (int)slen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -560,12 +619,14 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t sidx = pshd_get_u32(pl + 4);
         uint32_t dlen = pshd_get_u32(pl + 8);
         if (12u + dlen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("stream_data"));
         setiparam("PSHD_ID", (zlong)jid);
         setiparam("PSHD_JOB_ID", (zlong)jid);
         setsparam("PSHD_STREAM", ztrdup(sidx == 0 ? "stdout" : "stderr"));
         setsparam("PSHD_OUTPUT", metafy((char *)(pl + 12), (int)dlen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -574,6 +635,7 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t cid  = pshd_get_u32(pl + 4);
         uint32_t ppid = pshd_get_u32(pl + 8);
         uint32_t puid = pshd_get_u32(pl + 12);
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("sock_accept"));
         setiparam("PSHD_ID", (zlong)cid);
         setiparam("PSHD_LISTENER_ID", (zlong)lid);
@@ -582,6 +644,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setiparam("PSHD_PEER_UID", (zlong)(int32_t)puid);
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -589,21 +652,25 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t cid  = pshd_get_u32(pl + 0);
         uint32_t dlen = pshd_get_u32(pl + 4);
         if (8u + dlen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("sock_data"));
         setiparam("PSHD_ID", (zlong)cid);
         setiparam("PSHD_CONN_ID", (zlong)cid);
         setsparam("PSHD_OUTPUT", metafy((char *)(pl + 8), (int)dlen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
     if (type == PSHD_MSG_SOCK_EOF && plen == 4u) {
         uint32_t cid = pshd_get_u32(pl + 0);
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("sock_eof"));
         setiparam("PSHD_ID", (zlong)cid);
         setiparam("PSHD_CONN_ID", (zlong)cid);
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -611,12 +678,14 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t cid  = pshd_get_u32(pl + 0);
         uint32_t elen = pshd_get_u32(pl + 4);
         if (8u + elen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("sock_closed"));
         setiparam("PSHD_ID", (zlong)cid);
         setiparam("PSHD_CONN_ID", (zlong)cid);
         setsparam("PSHD_OUTPUT", ztrdup(""));
         setsparam("PSHD_ERROR", metafy((char *)(pl + 8), (int)elen, META_DUP));
         err_param_dirty = (elen > 0);
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -625,6 +694,7 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t status = pshd_get_u32(pl + 4);
         uint32_t hlen   = pshd_get_u32(pl + 8);
         if (12u + hlen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("http_head"));
         setiparam("PSHD_ID", (zlong)hid);
         setiparam("PSHD_HTTP_ID", (zlong)hid);
@@ -632,6 +702,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setsparam("PSHD_HTTP_HEADERS", metafy((char *)(pl + 12), (int)hlen, META_DUP));
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -639,11 +710,13 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t hid  = pshd_get_u32(pl + 0);
         uint32_t dlen = pshd_get_u32(pl + 4);
         if (8u + dlen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("http_data"));
         setiparam("PSHD_ID", (zlong)hid);
         setiparam("PSHD_HTTP_ID", (zlong)hid);
         setsparam("PSHD_OUTPUT", metafy((char *)(pl + 8), (int)dlen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -663,6 +736,7 @@ static int deliver_async_event(ev_node_t *ev) {
         if (off + elen > plen) { free(pl); return 1; }
         const char *ebuf = (const char *)(pl + off);
 
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("http_done"));
         setiparam("PSHD_ID", (zlong)hid);
         setiparam("PSHD_HTTP_ID", (zlong)hid);
@@ -675,6 +749,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setsparam("PSHD_HTTP_HEADERS", metafy((char *)hbuf, (int)hlen, META_DUP));
         setsparam("PSHD_ERROR", metafy((char *)ebuf, (int)elen, META_DUP));
         err_param_dirty = (elen > 0);
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -683,6 +758,7 @@ static int deliver_async_event(ev_node_t *ev) {
         uint64_t fires = pshd_get_u64(pl + 4);
         uint32_t tlen  = pshd_get_u32(pl + 12);
         if (16u + tlen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("timer"));
         setiparam("PSHD_ID", (zlong)tid);
         setiparam("PSHD_TIMER_ID", (zlong)tid);
@@ -690,6 +766,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setsparam("PSHD_TAG", metafy((char *)(pl + 16), (int)tlen, META_DUP));
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -706,6 +783,7 @@ static int deliver_async_event(ev_node_t *ev) {
 
         char mbuf[64];
         format_watch_mask(mask, mbuf, sizeof(mbuf));
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("watch"));
         setiparam("PSHD_ID", (zlong)wid);
         setiparam("PSHD_WATCH_ID", (zlong)wid);
@@ -714,16 +792,19 @@ static int deliver_async_event(ev_node_t *ev) {
         setsparam("PSHD_WATCH_MASK", ztrdup(mbuf));
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
     if (type == PSHD_MSG_WS_OPENED && plen == 4u) {
         uint32_t wid = pshd_get_u32(pl + 0);
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("ws_open"));
         setiparam("PSHD_ID", (zlong)wid);
         setiparam("PSHD_WS_ID", (zlong)wid);
         setsparam("PSHD_OUTPUT", ztrdup(""));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -734,6 +815,7 @@ static int deliver_async_event(ev_node_t *ev) {
         if (12u + dlen > plen) { free(pl); return 1; }
         const char *wtype = (wflags & PSHD_WS_BINARY) ? "binary" :
                             ((wflags & PSHD_WS_PONG) ? "pong" : "text");
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("ws_msg"));
         setiparam("PSHD_ID", (zlong)wid);
         setiparam("PSHD_WS_ID", (zlong)wid);
@@ -742,6 +824,7 @@ static int deliver_async_event(ev_node_t *ev) {
         setiparam("PSHD_BYTES", (zlong)dlen);
         setsparam("PSHD_OUTPUT", metafy((char *)(pl + 12), (int)dlen, META_DUP));
         clear_err_if_dirty();
+        unqueue_signals();
         free(pl);
         return 0;
     }
@@ -750,6 +833,7 @@ static int deliver_async_event(ev_node_t *ev) {
         uint32_t code = pshd_get_u32(pl + 4);
         uint32_t elen = pshd_get_u32(pl + 8);
         if (12u + elen > plen) { free(pl); return 1; }
+        queue_signals();
         setsparam("PSHD_EVENT", ztrdup("ws_closed"));
         setiparam("PSHD_ID", (zlong)wid);
         setiparam("PSHD_WS_ID", (zlong)wid);
@@ -757,13 +841,16 @@ static int deliver_async_event(ev_node_t *ev) {
         setsparam("PSHD_OUTPUT", ztrdup(""));
         setsparam("PSHD_ERROR", metafy((char *)(pl + 12), (int)elen, META_DUP));
         err_param_dirty = (elen > 0);
+        unqueue_signals();
         free(pl);
         return 0;
     }
 
+    queue_signals();
     setsparam("PSHD_EVENT", ztrdup("error"));
     setsparam("PSHD_ERROR", metafy(pl ? (char *)pl : "", (int)plen, META_DUP));
     err_param_dirty = 1;
+    unqueue_signals();
     free(pl);
     return 1;
 }
@@ -889,26 +976,27 @@ static int submit_common_id(char *nam, char **args, uint32_t base_flags, uint32_
     for (char **a = args; *a; a++) argc++;
     if (argc == 0 || argc > PSHD_MAX_ARGC) { zwarnnam(nam, "invalid argc"); return 1; }
 
-    int slen_i = 0, clen_i = 0, oflen_i = 0;
-    char *slot_u = ztrdup(slot); unmetafy(slot_u, &slen_i);
-    char *cwd_u  = ztrdup(cwd);  unmetafy(cwd_u, &clen_i);
-    char *of_u   = ztrdup(out_file); unmetafy(of_u, &oflen_i);
-    char *env_u[PSHD_MAX_ENV_DELTAS]; int env_l[PSHD_MAX_ENV_DELTAS];
-    char *arg_u[PSHD_MAX_ARGC];       int arg_l[PSHD_MAX_ARGC];
+    raw_slice_t slot_s = pshd_unmeta_slice(slot);
+    raw_slice_t cwd_s  = pshd_unmeta_slice(cwd);
+    raw_slice_t of_s   = pshd_unmeta_slice(out_file);
+    raw_slice_t env_s[PSHD_MAX_ENV_DELTAS];
+    raw_slice_t arg_s[PSHD_MAX_ARGC];
 
-    size_t total = 32u + 4u + (size_t)slen_i + 4u + (size_t)clen_i + 4u + (size_t)oflen_i + 4u + 4u;
+    size_t total = 32u + 4u + slot_s.len + 4u + cwd_s.len + 4u + of_s.len + 4u + 4u;
     for (uint32_t i = 0; i < envc; i++) {
-        env_u[i] = ztrdup(envs[i]); unmetafy(env_u[i], &env_l[i]);
-        total += 4u + (size_t)env_l[i];
+        env_s[i] = pshd_unmeta_slice(envs[i]);
+        total += 4u + env_s[i].len;
     }
     for (uint32_t i = 0; i < argc; i++) {
-        arg_u[i] = ztrdup(args[i]); unmetafy(arg_u[i], &arg_l[i]);
-        total += 4u + (size_t)arg_l[i];
+        arg_s[i] = pshd_unmeta_slice(args[i]);
+        total += 4u + arg_s[i].len;
     }
 
     int rc = 1;
     if (total <= PSHD_MAX_FRAME) {
-        uint8_t *buf = (uint8_t *)malloc(total);
+        uint8_t stack_buf[4096];
+        uint8_t *heap_buf = NULL;
+        uint8_t *buf = (total <= sizeof(stack_buf)) ? stack_buf : (heap_buf = (uint8_t *)malloc(total));
         if (buf) {
             size_t off = 0;
             pshd_put_u32(buf + off, flags);        off += 4;
@@ -920,22 +1008,22 @@ static int submit_common_id(char *nam, char **args, uint32_t base_flags, uint32_
             pshd_put_u16(buf + off, pty_rows);     off += 2;
             pshd_put_u16(buf + off, pty_cols);     off += 2;
 
-            pshd_put_u32(buf + off, (uint32_t)slen_i); off += 4;
-            if (slen_i > 0) { memcpy(buf + off, slot_u, (size_t)slen_i); off += (size_t)slen_i; }
-            pshd_put_u32(buf + off, (uint32_t)clen_i); off += 4;
-            if (clen_i > 0) { memcpy(buf + off, cwd_u, (size_t)clen_i); off += (size_t)clen_i; }
-            pshd_put_u32(buf + off, (uint32_t)oflen_i); off += 4;
-            if (oflen_i > 0) { memcpy(buf + off, of_u, (size_t)oflen_i); off += (size_t)oflen_i; }
+            pshd_put_u32(buf + off, (uint32_t)slot_s.len); off += 4;
+            if (slot_s.len > 0) { memcpy(buf + off, slot_s.ptr, slot_s.len); off += slot_s.len; }
+            pshd_put_u32(buf + off, (uint32_t)cwd_s.len); off += 4;
+            if (cwd_s.len > 0) { memcpy(buf + off, cwd_s.ptr, cwd_s.len); off += cwd_s.len; }
+            pshd_put_u32(buf + off, (uint32_t)of_s.len); off += 4;
+            if (of_s.len > 0) { memcpy(buf + off, of_s.ptr, of_s.len); off += of_s.len; }
 
             pshd_put_u32(buf + off, envc); off += 4;
             for (uint32_t i = 0; i < envc; i++) {
-                pshd_put_u32(buf + off, (uint32_t)env_l[i]); off += 4;
-                if (env_l[i] > 0) { memcpy(buf + off, env_u[i], (size_t)env_l[i]); off += (size_t)env_l[i]; }
+                pshd_put_u32(buf + off, (uint32_t)env_s[i].len); off += 4;
+                if (env_s[i].len > 0) { memcpy(buf + off, env_s[i].ptr, env_s[i].len); off += env_s[i].len; }
             }
             pshd_put_u32(buf + off, argc); off += 4;
             for (uint32_t i = 0; i < argc; i++) {
-                pshd_put_u32(buf + off, (uint32_t)arg_l[i]); off += 4;
-                if (arg_l[i] > 0) { memcpy(buf + off, arg_u[i], (size_t)arg_l[i]); off += (size_t)arg_l[i]; }
+                pshd_put_u32(buf + off, (uint32_t)arg_s[i].len); off += 4;
+                if (arg_s[i].len > 0) { memcpy(buf + off, arg_s[i].ptr, arg_s[i].len); off += arg_s[i].len; }
             }
 
             uint32_t req = next_req_id++;
@@ -963,13 +1051,15 @@ static int submit_common_id(char *nam, char **args, uint32_t base_flags, uint32_
                 }
                 free(rpl);
             }
-            free(buf);
+            free(heap_buf);
         }
     }
 
-    zsfree(slot_u); zsfree(cwd_u); zsfree(of_u);
-    for (uint32_t i = 0; i < envc; i++) zsfree(env_u[i]);
-    for (uint32_t i = 0; i < argc; i++) zsfree(arg_u[i]);
+    pshd_slice_free(&slot_s, 0);
+    pshd_slice_free(&cwd_s, 0);
+    pshd_slice_free(&of_s, 0);
+    for (uint32_t i = 0; i < envc; i++) pshd_slice_free(&env_s[i], 0);
+    for (uint32_t i = 0; i < argc; i++) pshd_slice_free(&arg_s[i], 0);
     return rc;
 }
 
@@ -1089,19 +1179,19 @@ static int bin_pshd_sock_send(char *nam, char **args, UNUSED(Options ops), UNUSE
     args++;
     uint32_t sflags = 0;
     if (*args && !strcmp(*args, "-e")) { sflags |= PSHD_STDIN_EOF; args++; }
-    int dlen_i = 0;
-    char *data_u = NULL;
-    if (*args) { data_u = ztrdup(*args); unmetafy(data_u, &dlen_i); }
-    size_t plen = 8u + (size_t)dlen_i;
-    if (plen > PSHD_MAX_FRAME) { if (data_u) zsfree(data_u); return 1; }
-    uint8_t *pl = (uint8_t *)malloc(plen);
-    if (!pl) { if (data_u) zsfree(data_u); return 1; }
+    raw_slice_t data_s = *args ? pshd_unmeta_slice(*args) : (raw_slice_t){"", 0, NULL};
+    size_t plen = 8u + data_s.len;
+    if (plen > PSHD_MAX_FRAME) { pshd_slice_free(&data_s, 0); return 1; }
+    uint8_t stack_pl[4096];
+    uint8_t *heap_pl = NULL;
+    uint8_t *pl = (plen <= sizeof(stack_pl)) ? stack_pl : (heap_pl = (uint8_t *)malloc(plen));
+    if (!pl) { pshd_slice_free(&data_s, 0); return 1; }
     pshd_put_u32(pl + 0, cid);
     pshd_put_u32(pl + 4, sflags);
-    if (dlen_i > 0) memcpy(pl + 8, data_u, (size_t)dlen_i);
+    if (data_s.len > 0) memcpy(pl + 8, data_s.ptr, data_s.len);
     int sr = send_frame_nb(PSHD_MSG_SOCK_SEND, next_req_id++, pl, (uint32_t)plen, -1, 0);
-    free(pl);
-    if (data_u) zsfree(data_u);
+    free(heap_pl);
+    pshd_slice_free(&data_s, 0);
     return sr < 0 ? 2 : 0;
 }
 
@@ -1256,19 +1346,19 @@ static int bin_pshd_ws_send(char *nam, char **args, UNUSED(Options ops), UNUSED(
         else if (!strcmp(*args, "-p")) { wflags = PSHD_WS_PING; args++; }
         else { zwarnnam(nam, "unknown option: %s", *args); return 1; }
     }
-    int dlen_i = 0;
-    char *data_u = NULL;
-    if (*args) { data_u = ztrdup(*args); unmetafy(data_u, &dlen_i); }
-    size_t plen = 8u + (size_t)dlen_i;
-    if (plen > PSHD_MAX_FRAME) { if (data_u) zsfree(data_u); return 1; }
-    uint8_t *pl = (uint8_t *)malloc(plen);
-    if (!pl) { if (data_u) zsfree(data_u); return 1; }
+    raw_slice_t data_s = *args ? pshd_unmeta_slice(*args) : (raw_slice_t){"", 0, NULL};
+    size_t plen = 8u + data_s.len;
+    if (plen > PSHD_MAX_FRAME) { pshd_slice_free(&data_s, 0); return 1; }
+    uint8_t stack_pl[4096];
+    uint8_t *heap_pl = NULL;
+    uint8_t *pl = (plen <= sizeof(stack_pl)) ? stack_pl : (heap_pl = (uint8_t *)malloc(plen));
+    if (!pl) { pshd_slice_free(&data_s, 0); return 1; }
     pshd_put_u32(pl + 0, wid);
     pshd_put_u32(pl + 4, wflags);
-    if (dlen_i > 0) memcpy(pl + 8, data_u, (size_t)dlen_i);
+    if (data_s.len > 0) memcpy(pl + 8, data_s.ptr, data_s.len);
     int sr = send_frame_nb(PSHD_MSG_WS_SEND, next_req_id++, pl, (uint32_t)plen, -1, 0);
-    free(pl);
-    if (data_u) zsfree(data_u);
+    free(heap_pl);
+    pshd_slice_free(&data_s, 0);
     return sr < 0 ? 2 : 0;
 }
 
@@ -1284,6 +1374,117 @@ static int bin_pshd_ws_close(char *nam, char **args, UNUSED(Options ops), UNUSED
     return send_frame_nb(PSHD_MSG_WS_CLOSE, next_req_id++, pl, 6u, -1, 0) < 0 ? 2 : 0;
 }
 
+static int batch_extract_data(const ev_node_t *ev, uint32_t *out_id, uint32_t *out_sub,
+                              const char **out_data, uint32_t *out_len) {
+    if (!ev || !ev->pl) return 0;
+    if (ev->type == PSHD_MSG_STREAM_DATA && ev->plen >= 12u) {
+        uint32_t dlen = pshd_get_u32(ev->pl + 8);
+        if (12u + dlen > ev->plen) return 0;
+        *out_id = pshd_get_u32(ev->pl + 0);
+        *out_sub = pshd_get_u32(ev->pl + 4);
+        *out_data = (const char *)(ev->pl + 12);
+        *out_len = dlen;
+        return 1;
+    }
+    if ((ev->type == PSHD_MSG_SOCK_DATA || ev->type == PSHD_MSG_HTTP_DATA) && ev->plen >= 8u) {
+        uint32_t dlen = pshd_get_u32(ev->pl + 4);
+        if (8u + dlen > ev->plen) return 0;
+        *out_id = pshd_get_u32(ev->pl + 0);
+        *out_sub = 0;
+        *out_data = (const char *)(ev->pl + 8);
+        *out_len = dlen;
+        return 1;
+    }
+    if (ev->type == PSHD_MSG_WS_MSG && ev->plen >= 12u) {
+        uint32_t dlen = pshd_get_u32(ev->pl + 8);
+        if (12u + dlen > ev->plen) return 0;
+        *out_id = pshd_get_u32(ev->pl + 0);
+        *out_sub = pshd_get_u32(ev->pl + 4);
+        *out_data = (const char *)(ev->pl + 12);
+        *out_len = dlen;
+        return 1;
+    }
+    return 0;
+}
+
+static int deliver_batch_event(ev_node_t *first, char *batch_var, int batch_max) {
+    uint32_t id = 0, sub = 0, dlen = 0;
+    const char *dptr = NULL;
+    if (!batch_extract_data(first, &id, &sub, &dptr, &dlen)) {
+        queue_signals();
+        setiparam("PSHD_BATCH_COUNT", 0);
+        setaparam(batch_var, mkarray(NULL));
+        unqueue_signals();
+        return deliver_async_event(first);
+    }
+
+    /* Pull any already-buffered socket bytes without blocking to maximize coalescing */
+    (void)pump_inbound();
+
+    int cap = 16;
+    if (cap > batch_max) cap = batch_max;
+    char **items = (char **)zalloc((size_t)(cap + 1) * sizeof(char *));
+    int count = 0;
+    uint32_t type = first->type;
+    size_t total_bytes = dlen;
+
+    items[count++] = metafy((char *)dptr, (int)dlen, META_DUP);
+    free(first->pl);
+    free(first);
+
+    while (count < batch_max && evq_head && evq_head->type == type) {
+        uint32_t nid = 0, nsub = 0, nlen = 0;
+        const char *nptr = NULL;
+        if (!batch_extract_data(evq_head, &nid, &nsub, &nptr, &nlen) ||
+            nid != id || nsub != sub) {
+            break;
+        }
+        ev_node_t *nx = evq_pop_any();
+        if (count >= cap) {
+            int nc = cap * 2;
+            if (nc > batch_max) nc = batch_max;
+            items = (char **)zrealloc(items, (size_t)(nc + 1) * sizeof(char *));
+            cap = nc;
+        }
+        items[count++] = metafy((char *)nptr, (int)nlen, META_DUP);
+        total_bytes += nlen;
+        free(nx->pl);
+        free(nx);
+    }
+    items[count] = NULL;
+
+    queue_signals();
+    if (type == PSHD_MSG_STREAM_DATA) {
+        setsparam("PSHD_EVENT", ztrdup("stream_data"));
+        setiparam("PSHD_ID", (zlong)id);
+        setiparam("PSHD_JOB_ID", (zlong)id);
+        setsparam("PSHD_STREAM", ztrdup(sub == 0 ? "stdout" : "stderr"));
+    } else if (type == PSHD_MSG_SOCK_DATA) {
+        setsparam("PSHD_EVENT", ztrdup("sock_data"));
+        setiparam("PSHD_ID", (zlong)id);
+        setiparam("PSHD_CONN_ID", (zlong)id);
+    } else if (type == PSHD_MSG_HTTP_DATA) {
+        setsparam("PSHD_EVENT", ztrdup("http_data"));
+        setiparam("PSHD_ID", (zlong)id);
+        setiparam("PSHD_HTTP_ID", (zlong)id);
+    } else {
+        const char *wtype = (sub & PSHD_WS_BINARY) ? "binary" :
+                            ((sub & PSHD_WS_PONG) ? "pong" : "text");
+        setsparam("PSHD_EVENT", ztrdup("ws_msg"));
+        setiparam("PSHD_ID", (zlong)id);
+        setiparam("PSHD_WS_ID", (zlong)id);
+        setsparam("PSHD_WS_TYPE", ztrdup(wtype));
+        setiparam("PSHD_TRUNCATED", (zlong)((sub & PSHD_WS_TRUNCATED) ? 1 : 0));
+    }
+    setiparam("PSHD_BYTES", (zlong)total_bytes);
+    setiparam("PSHD_BATCH_COUNT", (zlong)count);
+    setsparam("PSHD_OUTPUT", ztrdup(items[0] ? items[0] : ""));
+    setaparam(batch_var, items);
+    clear_err_if_dirty();
+    unqueue_signals();
+    return 0;
+}
+
 static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int func)) {
     if (client_fd < 0) {
         if (ensure_connected() < 0) {
@@ -1294,6 +1495,8 @@ static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     int ext_fds[PSHD_MAX_POLL_FDS];
     int next_fds = 0;
     int timeout_ms = -1;
+    char *batch_var = NULL;
+    int batch_max = 64;
     while (*args && **args == '-') {
         if (!strcmp(*args, "-i") && args[1]) {
             if (next_fds >= PSHD_MAX_POLL_FDS) { zwarnnam(nam, "too many -i descriptors"); return 1; }
@@ -1302,6 +1505,14 @@ static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int
         } else if (!strcmp(*args, "-t") && args[1]) {
             timeout_ms = atoi(args[1]);
             args += 2;
+        } else if (!strcmp(*args, "-b") && args[1]) {
+            batch_var = args[1];
+            args += 2;
+        } else if (!strcmp(*args, "-n") && args[1]) {
+            batch_max = atoi(args[1]);
+            if (batch_max < 1) batch_max = 1;
+            if (batch_max > 4096) batch_max = 4096;
+            args += 2;
         } else {
             zwarnnam(nam, "unknown option: %s", *args);
             return 1;
@@ -1309,7 +1520,10 @@ static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     }
 
     ev_node_t *queued = evq_pop_any();
-    if (queued) return deliver_async_event(queued);
+    if (queued) {
+        return batch_var ? deliver_batch_event(queued, batch_var, batch_max)
+                         : deliver_async_event(queued);
+    }
 
     int64_t deadline = (timeout_ms >= 0) ? (cli_now_ms() + (int64_t)timeout_ms) : -1;
 
@@ -1339,7 +1553,10 @@ static int bin_pshd_poll(char *nam, char **args, UNUSED(Options ops), UNUSED(int
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (pump_inbound() < 0) { setsparam("PSHD_EVENT", ztrdup("dead")); return 2; }
             queued = evq_pop_any();
-            if (queued) return deliver_async_event(queued);
+            if (queued) {
+                return batch_var ? deliver_batch_event(queued, batch_var, batch_max)
+                                 : deliver_async_event(queued);
+            }
         }
 
         int ready_count = 0, first_ready = -1;
@@ -1594,19 +1811,19 @@ static int bin_pshd_send(char *nam, char **args, UNUSED(Options ops), UNUSED(int
     args++;
     uint32_t sflags = 0;
     if (*args && !strcmp(*args, "-e")) { sflags |= PSHD_STDIN_EOF; args++; }
-    int dlen_i = 0;
-    char *data_u = NULL;
-    if (*args) { data_u = ztrdup(*args); unmetafy(data_u, &dlen_i); }
-    size_t plen = 8u + (size_t)dlen_i;
-    if (plen > PSHD_MAX_FRAME) { if (data_u) zsfree(data_u); return 1; }
-    uint8_t *pl = (uint8_t *)malloc(plen);
-    if (!pl) { if (data_u) zsfree(data_u); return 1; }
+    raw_slice_t data_s = *args ? pshd_unmeta_slice(*args) : (raw_slice_t){"", 0, NULL};
+    size_t plen = 8u + data_s.len;
+    if (plen > PSHD_MAX_FRAME) { pshd_slice_free(&data_s, 0); return 1; }
+    uint8_t stack_pl[4096];
+    uint8_t *heap_pl = NULL;
+    uint8_t *pl = (plen <= sizeof(stack_pl)) ? stack_pl : (heap_pl = (uint8_t *)malloc(plen));
+    if (!pl) { pshd_slice_free(&data_s, 0); return 1; }
     pshd_put_u32(pl + 0, jid);
     pshd_put_u32(pl + 4, sflags);
-    if (dlen_i > 0) memcpy(pl + 8, data_u, (size_t)dlen_i);
+    if (data_s.len > 0) memcpy(pl + 8, data_s.ptr, data_s.len);
     int sr = send_frame_nb(PSHD_MSG_STDIN, next_req_id++, pl, (uint32_t)plen, -1, 0);
-    free(pl);
-    if (data_u) zsfree(data_u);
+    free(heap_pl);
+    pshd_slice_free(&data_s, 0);
     return sr < 0 ? 2 : 0;
 }
 
