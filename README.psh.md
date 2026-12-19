@@ -1,5 +1,16 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc11** delivers twenty rounds (**Rounds 147–166**) across five waves:
+strictly `libc.so.6`-only `bin/psh` (0.417 ms / 81 syscalls cold startup, −61.4%
+non-debug `lib/`), unified Clinger/Eisel-Lemire float parsing, Phase E2 mixed
+float+array+cond Loop VM, buffered `read`/fast `print`, CoW `pparams`, parse-cached
+nofork `$(...)`, **`pshd` Protocol v5** (`vfork`/`pidfd`/`memfd`, native SSE, TCP +
+zero-fork HTTP/1.1 server, cross-client KV/Pub-Sub/lease locks, DAGs & concurrency
+pools, Landlock + seccomp `--no-net` sandboxing, headless VT100 PTY screen buffer,
+recursive `inotify` `-R`, native `pshd_search`), **`psh/json` v2**, native **`psh/toml`**,
+**`psh/util` v2**, **`psh/prof` v2**, and lazy-`dlopen` **`psh/sqlite`** (+ FTS5).
+[rc11 release notes](Releases/1.0.0-rc11.md)
+
 psh **1.0.0-rc10** delivers ten optimization, footprint, and ergonomics rounds
 (**Rounds 137–146**) — pure-C IEEE-754 `convfloat()`, ELF `--dynamic-list` and
 `pshd` slimming (`−9.4%` `.text`, `−52%` `.dynsym`, `−78%` `libexec/pshd`),
@@ -43,7 +54,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc10 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc11 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

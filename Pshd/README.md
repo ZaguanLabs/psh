@@ -2,7 +2,7 @@
 
 `pshd` is a single-threaded, per-invocation C runtime bundled as an integral part of `psh` (`libexec/pshd`, discovered via `psh-config --pshd`), paired with the opt-in native client module `psh/pshd` ([Src/Modules/psh_pshd.c](../Src/Modules/psh_pshd.c)).
 
-Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP/ACP stdio brokers, `AF_UNIX` relay listeners, `inotifywait` file watchers, timer loops, or async HTTP/SSE/WebSocket connections, one tiny `pshd` process (~195 KiB idle PSS before HTTP/WS, linking only `libc.so.6`) multiplexes all workloads over Linux `epoll(7)` (with POSIX `poll(2)` fallback) using dynamically grown high-scale tables (up to 1024 jobs, 1024 sockets, 1024 timers, 1024 watches, 256 HTTP, 256 WebSockets, 128 leased clients; 0 bytes allocated when idle).
+Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP/ACP stdio brokers, `AF_UNIX`/TCP relay listeners, in-shell HTTP/1.1 servers, `inotifywait` file watchers, timer loops, sandboxing, or async HTTP/SSE/WebSocket connections, one tiny `pshd` process (~139 KiB binary, ~255 KiB idle PSS / 124 KiB Private_Dirty before HTTP/WS/PCRE2, linking only `libc.so.6`) multiplexes all workloads over Linux `epoll(7)` (with POSIX `poll(2)` fallback) using dynamically grown high-scale tables (up to 1024 jobs, 1024 sockets, 1024 timers, 1024 watches, 256 HTTP, 256 WebSockets, 4096 KV entries, 1024 subscriptions, 512 locks, 128 leased clients; 0 bytes allocated when idle).
 
 ## Entrypoints & zero-boilerplate ergonomics
 
@@ -16,26 +16,29 @@ Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP
 3. **Explicit open & scoped child leases (`pshd_open`, `pshd_lease`, `pshd_attach`):**
    Explicit `pshd_open [-u VAR]... [pshd_bin build_id]` remains supported for custom credential scrubbing or testing. The primary client can mint scoped child sockets via `SCM_RIGHTS` (`pshd_lease` → `PSHD_LEASE_FD`, attached by children via `pshd_attach`) without spawning extra daemons.
 
-## Unified subsystems (protocol v4)
+## Unified subsystems (protocol v5)
 
-1. **Supervised jobs & PTYs (`pshd_submit`, `pshd_send`, `pshd_signal`, `pshd_resize`, `pshd_cancel`, `pshd_wait`):**
-   - Monotonic debounce (`-d`), latest-wins slot superseding (`-s`), explicit cancel (`PSHD_CANCELLED=1`, `PSHD_EXIT=130`), arbitrary PGID signal delivery (`pshd_signal <id> INT|TERM|HUP|USR1|STOP|CONT|...`), timeouts + `SIGTERM`/`SIGKILL` grace (`-t`, `-g`), `RLIMIT_FSIZE` (`-f`), detached mode (`-D`), separate stderr (`-S`), streaming progress (`-P`), interactive PTYs (`-p ROWSxCOLS`), direct O(1)-RAM stdout-to-file capture (`-o <path>`, reporting `PSHD_BYTES`), and UTF-8 / ANSI CSI+OSC safe head+tail truncation ([Pshd/src/utf8_ansi.h](src/utf8_ansi.h)) with lazy tail allocation.
-   - PID-reuse-safe PGID teardown via POSIX `waitid(P_ALL, ..., WEXITED | WNOHANG | WNOWAIT)` → `kill(-pid, SIGKILL)` → `waitpid(pid)`, plus Linux `PR_SET_CHILD_SUBREAPER=1` (with clean PGID fallback where unavailable).
+1. **Supervised jobs, PTYs, DAGs, pools & Linux sandboxing (`pshd_submit`, `pshd_exec`, `pshd_send`, `pshd_signal`, `pshd_resize`, `pshd_pty_screen`, `pshd_cancel`, `pshd_wait`):**
+   - Linux `clone(CLONE_VM|CLONE_VFORK)` fast spawning (−51% post-`libcurl` spawn latency), `pidfd_open` zero-latency reaping, and `wait4` rusage telemetry (`PSHD_UTIME_US`, `PSHD_STIME_US`, `PSHD_MAXRSS_KB`, `PSHD_DURATION_MS`).
+   - Monotonic debounce (`-d`), latest-wins slot superseding (`-s`), concurrency pools (`-q pool[:N]`), DAG dependencies (`--after` / `--after-ok` with automatic multi-hop cascade cancel), clean-room env (`-E`), binary `--stdin`/`--stdin-file`, zero-copy `SCM_RIGHTS` `memfd` payloads up to 16 MiB, arbitrary PGID signals (`pshd_signal`), timeouts + grace (`-t`, `-g`), and UTF-8 / ANSI CSI+OSC safe truncation.
+   - Unprivileged Linux sandboxing: Landlock filesystem rulesets (`--landlock-ro`, `--landlock-rw`, `--landlock-exec`), seccomp BPF `--no-net` (denies `AF_INET`/`AF_INET6`/`AF_PACKET` with `EACCES`, keeps `AF_UNIX`), and per-job `--mem-max`, `--cpu-max`, `--nofile-max`, `--nproc-max`.
+   - Opt-in headless VT100/ANSI PTY screen buffer (`--vterm` + `pshd_pty_screen [-a] [-d]`): UTF-8 wide chars, 24-bit RGB SGR, primary + alternate screen (`?1049h/l`), OSC 0/2 title, dirty row tracking, resize, and automatic DSR/DA1/DA2 query replies.
 2. **Long-lived bidirectional child streams (`pshd_stream`):**
-   - Non-blocking stdin/stdout/stderr pipes with raw chunk or `-l` `\n`-delimited line framing, `-S` separate stderr (`PSHD_STREAM=stdout|stderr`), OS pipe backpressure via `pshd_credit`, coalescing flat outbound queues (~510k lines/sec), and clean EOF via `pshd_send <id> -e`.
-3. **`AF_UNIX` socket listeners & connections (`pshd_listen`, `pshd_connect`, `pshd_sock_send`, `pshd_sock_close`):**
-   - Raw or `-l` line-delimited framing, `0600` default permissions (`-m`), `-r` stale socket unlink, `-U` same-UID peer enforcement via `SO_PEERCRED` (`PSHD_PEER_PID`, `PSHD_PEER_UID` on `sock_accept`), non-blocking send queue with `-e` (`SHUT_WR`) half-close + `sock_eof` event on peer half-close, credit flow control, automatic listener unlink on close/exit, and scoped client ownership.
+   - Non-blocking stdin/stdout/stderr pipes with raw chunk, `-l` `\n`-delimited, `-0` NUL-delimited, or `--content-length` (LSP/MCP/ACP) framing (`pshd_send -L`), `-S` separate stderr, OS pipe backpressure via `pshd_credit`, and clean EOF via `pshd_send <id> -e`.
+3. **`AF_UNIX` / TCP sockets & lightweight HTTP/1.1 server (`pshd_listen`, `pshd_connect`, `pshd_sock_send`, `pshd_sock_close`, `pshd_http_reply`):**
+   - `AF_UNIX` and `tcp://host:port` (IPv4/IPv6, ephemeral `:0` reporting `PSHD_LISTEN_PORT` and `PSHD_PEER_ADDR`), raw / `-l` / `-0` / `--content-length` framing, `-U` same-UID `SO_PEERCRED` enforcement, `-e` half-close, and zero-fork in-shell HTTP/1.1 server mode (`pshd_listen --http` → `http_req` + `pshd_http_reply`).
 4. **Lazy-`dlopen` `libcurl` async HTTP / SSE & WebSockets (`pshd_http`, `pshd_ws_open`, `pshd_ws_send`, `pshd_ws_close`):**
    - Zero link-time `libcurl` dependency (`ldd libexec/pshd` links only `libc.so.6`) and 0 bytes `libcurl`/TLS PSS overhead until the first HTTP or WebSocket call (`PSHD_CAP_HTTP_LOADED` bit 4, `PSHD_CAP_WS` bit 32).
-   - Direct `epoll`/`poll` integration via `curl_multi_socket_action()` with automatic HTTP/1.1 & HTTP/2 connection pooling.
-   - HTTP supports buffered responses, `-s` raw chunk streaming & `-l` SSE line streaming with byte-accurate `CURL_WRITEFUNC_PAUSE` / `curl_easy_pause` TCP backpressure via `pshd_credit`, `-I` (`HEAD`), `--connect-timeout <ms>`, `-f|--data-file <path>` streaming uploads (no frame size limit), `-o <path>` streaming downloads to disk in O(1) RAM, `-X`, `-H`, `-d`, `-t`, `-L`, `-k`, `--cacert`, `--unix-socket`, and instant mid-stream `pshd_cancel`.
-   - WebSockets support `ws://`, `wss://` (`--cacert` / `-k`), `--unix-socket`, non-blocking handshake (`ws_open`), text & binary NUL-safe frames (`-b`, `-p`), RFC 6455 multi-fragment message reassembly, automatic `PONG` reply to server `PING`, non-blocking outbound frame queues, credit flow control, and clean close codes (`ws_closed`, `PSHD_WS_CODE`).
-   - Credentials (`Authorization` headers, request bodies) travel only over the private `socketpair(2)`, never enter `environ`, and are wiped immediately with `pshd_secure_wipe()`.
-5. **Native monotonic timers (`pshd_timer`) & lazy Linux `inotify` watcher (`pshd_watch`, `pshd_unwatch`):**
-   - One-shot or drift-free repeating (`-r`) timers with optional named debounce slot (`-s slot`) — 0 extra FDs, 0 idle bytes.
-   - Lazy `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)` initialized on first `pshd_watch` (`PSHD_CAP_WATCH` bit 8) with optional per-watch coalescing debounce (`-d ms`), shared-`wd` reference safety, and portable `PSHD_WATCH_MASK` (`modify,create,delete,move,attrib,self`).
+   - Direct `epoll`/`poll` integration via `curl_multi_socket_action()` with automatic HTTP/1.1 & HTTP/2 connection pooling, `--proxy`, `--noproxy`, `--compressed`, native WHATWG `--sse` (`http_sse` event coalescing `event:`/`id:`/`retry:`/multi-line `data:`), bidirectional zero-copy `memfd` bodies up to 16 MiB, streaming uploads (`-f`) & downloads (`-o`), `-I` (`HEAD`), and instant mid-stream `pshd_cancel` with automatic stale-frame drain.
+   - WebSockets support `ws://`, `wss://`, `--unix-socket`, non-blocking handshake, text/binary/ping frames, RFC 6455 fragment reassembly, automatic `PONG`, and clean close codes.
+5. **Native timers (`pshd_timer`), recursive `inotify` watcher (`pshd_watch -R`), & native file search (`pshd_search`):**
+   - O(log N) min-heap monotonic one-shot/repeating timers with debounce slots (0 extra FDs).
+   - Lazy Linux `inotify` watcher supporting single paths or recursive directory trees (`-R --ignore a,b`, auto-watching newly created subdirectories) with coalescing debounce (`-d ms`).
+   - Native `openat` directory walker & fast content search (`pshd_search`) respecting `.gitignore`, `-g` globs, `--ignore`, binary skipping, fast literal search, and lazy-`dlopen` `libpcre2-8.so.0` JIT regex (`-r`, 0 B mapped when unused).
+6. **Cross-client reactive KV, Pub/Sub event bus & lease-scoped locks (`pshd_kv`, `pshd_pub`, `pshd_sub`, `pshd_unsub`, `pshd_lock`):**
+   - In-memory KV (`get`/`set`/`del`/`cas`/`keys`/TTL) automatically publishing `kv:<key>` events on mutation; exact and prefix (`*`) Pub/Sub across leased clients; FIFO lease-scoped locks with timeouts and automatic crash-proof handoff on client disconnect/SIGKILL.
 
-## Builtin summary (`zmodload psh/pshd` — 25 builtins)
+## Builtin summary (`zmodload psh/pshd` — 33 builtins)
 
 | Builtin | Purpose |
 | --- | --- |
@@ -49,14 +52,21 @@ Instead of spawning extra `psh` helper subshells for subprocess supervision, MCP
 | `pshd_connect [-l] [-c max_chunk] <path>` | Non-blocking `AF_UNIX` client connection; sets `REPLY`. |
 | `pshd_sock_send <conn_id> [-e] [data]` | Queue non-blocking bytes to a socket (with optional `-e` `SHUT_WR` half-close). |
 | `pshd_sock_close <id>` | Close listener (unlinking socket file) or connection. |
-| `pshd_http [opts] <url>` | Async HTTP/HTTPS/SSE/HEAD/file transfer (`-X -H -d -f/--data-file -o -t --connect-timeout -m -s -l -I -L -k --cacert --unix-socket`); sets `REPLY`. |
+| `pshd_http_reply <conn_id> [-s code] [-H hdr]... [-c] [body]` | Send an HTTP/1.1 response on a `--http` listener connection. |
+| `pshd_http [opts] <url>` | Async HTTP/HTTPS/SSE/HEAD/file transfer (`-X -H -d -f/--data-file -o -t --connect-timeout -m -s -l --sse --proxy --noproxy --compressed -I -L -k --cacert --unix-socket`); sets `REPLY`. |
 | `pshd_ws_open [opts] <ws\|wss url>` | Non-blocking WebSocket connection (`-H -t --connect-timeout -m -k --cacert --unix-socket`); sets `REPLY`. |
 | `pshd_ws_send <ws_id> [-b] [-p] [data]` | Queue non-blocking text, binary (`-b`), or ping (`-p`) WebSocket frame. |
 | `pshd_ws_close <ws_id> [code]` | Send RFC 6455 close frame (default 1000) and close WebSocket. |
 | `pshd_timer [-r] [-s slot] <delay_ms> [tag]` | Schedule one-shot or repeating monotonic timer (named `-s` replaces existing slot); sets `REPLY`. |
-| `pshd_watch [-d debounce_ms] <path>` | Watch a file or directory for filesystem changes (lazy Linux `inotify`); sets `REPLY`. |
+| `pshd_watch [-R] [--ignore a,b] [-d debounce_ms] <path>` | Watch a file, directory, or recursive directory tree (`-R`) for changes (lazy Linux `inotify`); sets `REPLY`. |
 | `pshd_unwatch <watch_id>` | Remove a filesystem watch (`pshd_cancel <watch_id>` also works). |
-| `pshd_poll [-i fd]... [-t timeout_ms]` | Unified poll over `pshd` + external FDs: `0`=event (`done`, `progress`, `stream_data`, `sock_accept`, `sock_data`, `sock_eof`, `sock_closed`, `http_head`, `http_data`, `http_done`, `ws_open`, `ws_msg`, `ws_closed`, `timer`, `watch`), `3`=`fd`, `4`=`timeout`, `2`=`dead`. |
+| `pshd_search [-r] [-i] [-l] [-g glob] [-m max] [--ignore a,b] <root> [pattern]` | Native `openat` directory walk & literal / lazy-`dlopen` PCRE2 (`-r`) search respecting `.gitignore`; sets `reply`, `PSHD_SEARCH_MATCHES`, `PSHD_SEARCH_FILES`. |
+| `pshd_kv get\|set\|del\|cas\|keys ...` | Cross-client in-memory reactive KV store (optional `-t ttl_ms`; mutations publish `kv:<key>`). |
+| `pshd_pub <topic> [payload]` | Publish an event to all matching subscribers; sets `REPLY` to delivery count. |
+| `pshd_sub <pattern>` / `pshd_unsub <sub_id>` | Subscribe to exact or prefix (`*`) topics (`PSHD_EVENT=pub`, `PSHD_TOPIC`, `PSHD_OUTPUT`). |
+| `pshd_lock acquire [-t ms]\|try\|release <name>` | Lease-scoped mutual exclusion locks with FIFO queueing and automatic handoff on disconnect/SIGKILL. |
+| `pshd_pty_screen [-a] [-d] <job_id>` | Snapshot a `--vterm` PTY's rendered UTF-8/ANSI screen grid, cursor, title, alt-screen state, and dirty rows. |
+| `pshd_poll [-i fd]... [-I id[,id...]]... [-b arr [-n max]] [-t ms]` | Unified poll with C-side `-I` ID demux and `-b` batch drain over `pshd` + external FDs (`0`=event, `3`=fd, `4`=timeout, `2`=dead). |
 | `pshd_wait <id> [-t timeout_ms]` | Wait for `<id>`'s terminal event (`done`, `http_done`, `sock_closed`, `ws_closed`, `timer`), keeping other queued events in FIFO order for `pshd_poll`. |
 | `pshd_send <id> [-e] [data]` | Queue non-blocking stdin/PTY bytes to a job or stream (optional `-e` EOF). |
 | `pshd_signal <id> <SIG>` | Send a signal (`INT`, `TERM`, `HUP`, `USR1`, `STOP`, `CONT`, or number) to a running job/stream's PGID. |

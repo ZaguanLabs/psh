@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc10**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc11**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,19 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+rc11 delivers twenty optimization, footprint, and runtime rounds (**Rounds 147–166**):
+strictly `libc.so.6`-only `bin/psh` (**0.417 ms** / **81 syscalls** cold startup — **1.45×**
+faster than Zsh, **−61.4%** runtime `lib/` via split `.so` debug symbols), Clinger/Eisel-Lemire
+float parsing, Phase E2 mixed float+array+cond Loop VM, buffered `read`/fast `print`, CoW
+`pparams`, O(N²) pattern/flusher fixes, **`pshd` Protocol v5** (`vfork`/`pidfd`/`memfd`,
+native SSE, TCP + in-shell HTTP/1.1 server, cross-client KV/Pub-Sub/lease locks, job DAGs &
+pools, Landlock + seccomp `--no-net` sandboxing, headless VT100 PTY screen buffer, recursive
+`inotify` `-R`, native `pshd_search` with lazy PCRE2), plus **`psh/json` v2**, native
+**`psh/toml`**, **`psh/util` v2**, **`psh/prof` v2** (flamegraph/Chrome-trace/`SIGPROF`),
+and lazy-`dlopen` **`psh/sqlite`** (+ FTS5) — running up to **1.44×** faster than rc10 and
+**17.05×** faster than pristine Zsh 5.9.2 with lower idle PSS/Private_Dirty than stock Zsh.
+[rc11 release notes](Releases/1.0.0-rc11.md)
 
 rc10 delivers ten optimization, footprint, and ergonomics rounds (**Rounds 137–146**):
 pure-C IEEE-754 `convfloat()`, ELF `--dynamic-list` & `.eh_frame` slimming (`−8.5%`
@@ -61,7 +74,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc10 (zsh 5.9.2)
+# psh 1.0.0-rc11 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

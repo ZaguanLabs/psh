@@ -5,10 +5,10 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc10**, with bundled `pshd` (`psh/pshd`), opt-in `psh/util` and `psh/prof`
-modules, and seven companion projects.
+is **1.0.0-rc11**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
+`psh/toml`, `psh/sqlite`, `psh/util`, and `psh/prof` modules, and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc10.md) ·
+[Release notes](../Releases/1.0.0-rc11.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Pshd runtime](../Pshd/README.md) ·
@@ -16,14 +16,14 @@ modules, and seven companion projects.
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc10.tar.xz` from
+Download the attached `psh-1.0.0-rc11.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc10.tar.xz
-cd psh-1.0.0-rc10
+tar -xf psh-1.0.0-rc11.tar.xz
+cd psh-1.0.0-rc11
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -38,6 +38,28 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc11
+
+Twenty optimization, runtime, and capability rounds (**Rounds 147–166**) across five
+waves make `bin/psh` strictly **`libc.so.6`-only** (cutting cold startup to **0.417 ms**
+and **81 syscalls** — **1.45×** faster and **55.5%** fewer syscalls than pristine Zsh 5.9.2,
+with **−61.4%** smaller non-debug `lib/` via split `.so` debug symbols and precompiled
+`.zwc` digests), add unified Clinger/Eisel-Lemire float parsing, Phase E2 mixed
+float+array+cond Loop VM, buffered `read`/fast `print`, CoW `pparams`, and parse-cached
+nofork `$(...)` — pushing customer workloads up to **1.44×** faster than rc10 and
+**17.05×** faster than pristine Zsh 5.9.2 (`endgame` **1.44×** vs rc10 / **10.25×** vs Zsh,
+`zcoder` skill-fold **1.24×** vs rc10). On the runtime side, **`pshd` Protocol v5**
+(139 KiB, `libc.so.6`-only, 255 KiB idle PSS / 124 KiB Private_Dirty) adds Linux
+`clone(CLONE_VM|CLONE_VFORK)` + `pidfd_open`, zero-copy `SCM_RIGHTS` `memfd` (16 MiB),
+native WHATWG `--sse`, TCP sockets + zero-fork in-shell HTTP/1.1 server, cross-client
+reactive KV + Pub/Sub + crash-proof lease locks, job DAGs & concurrency pools, unprivileged
+Linux Landlock + seccomp `--no-net` sandboxing, headless VT100/ANSI PTY screen buffers
+(`--vterm`), recursive `inotify` watching (`-R`), and native `openat` + lazy-`dlopen`
+PCRE2 search (`pshd_search`) — alongside full RFC 8259 **`psh/json` v2**, native
+**`psh/toml`** (**28–84×** faster TOML), **`psh/util` v2**, **`psh/prof` v2** (O(1)
+flamegraph/Chrome-trace + `SIGPROF` sampler), and lazy-`dlopen` **`psh/sqlite`** (+ FTS5).
+[rc11 release notes](../Releases/1.0.0-rc11.md)
 
 ## New in rc10
 
@@ -144,7 +166,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc10
+## Help test rc11
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,
