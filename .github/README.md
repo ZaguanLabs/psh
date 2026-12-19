@@ -5,10 +5,10 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc12**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
+is **1.0.0-rc13**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
 `psh/toml`, `psh/sqlite`, `psh/util`, and `psh/prof` modules, and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc12.md) ·
+[Release notes](../Releases/1.0.0-rc13.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Pshd runtime](../Pshd/README.md) ·
@@ -16,14 +16,14 @@ is **1.0.0-rc12**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/js
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc12.tar.xz` from
+Download the attached `psh-1.0.0-rc13.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc12.tar.xz
-cd psh-1.0.0-rc12
+tar -xf psh-1.0.0-rc13.tar.xz
+cd psh-1.0.0-rc13
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -38,6 +38,15 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc13
+
+Bug-fix release on top of `v1.0.0-rc12`: initializes `cli_inf.pending_fd` to `-1`
+in `Src/Modules/psh_pshd.c` so the first `pshd_open`, `pshd_close`, `pshd_attach`,
+or `zmodload -u psh/pshd` never calls `close(0)` on the shell's stdin, ensures
+`PSHD_FD` and `PSHD_LEASE_FD` are allocated on descriptors `>= 3`, and adds
+lifecycle FD 0 regression coverage in `Pshd/tests/test_pshd.py`.
+[rc13 release notes](../Releases/1.0.0-rc13.md)
 
 ## New in rc12
 
@@ -176,7 +185,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc12
+## Help test rc13
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

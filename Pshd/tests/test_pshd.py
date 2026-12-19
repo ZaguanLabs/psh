@@ -2543,9 +2543,143 @@ def test_recursive_watch_and_native_search():
         assert "R165_ALL_OK" in r.stdout, r.stdout
 
 
+def test_stdin_fd0_preserved_across_lifecycle():
+    """Loading, opening, attaching, closing, or unloading psh/pshd must never close or reuse FD 0."""
+    def run_case(script: str, stdin_text: str):
+        full = (
+            f'emulate -R zsh\n'
+            f'module_path=("{MOD_DIR}" $module_path)\n'
+            f'PSHD_BIN="{PSHD_BIN}"\n'
+            f'BUILD_ID="{BUILD_ID}"\n'
+            f'{script}\n'
+        )
+        return subprocess.run(
+            [PSH_BIN, "-dfc", full],
+            input=stdin_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+        )
+
+    # 1. pshd_open + pshd_close preserves FD 0 and assigns PSHD_FD >= 3
+    r = run_case('''
+        zmodload psh/pshd || exit 2
+        before=$(readlink /proc/$$/fd/0)
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 3
+        after_open=$(readlink /proc/$$/fd/0 2>/dev/null)
+        fd=$PSHD_FD
+        IFS= read -r line1 || exit 4
+        pshd_close
+        after_close=$(readlink /proc/$$/fd/0 2>/dev/null)
+        IFS= read -r line2 || exit 5
+        print -r -- "open_ok=$fd:$line1:$line2"
+        [[ -n $before && $before == $after_open && $before == $after_close && $fd -ge 3 ]]
+    ''', "alpha\nbeta\n")
+    assert r.returncode == 0, f"open case failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert ":alpha:beta" in r.stdout, r.stdout
+
+    # 2. pshd_close without prior pshd_open preserves FD 0
+    r = run_case('''
+        zmodload psh/pshd || exit 2
+        before=$(readlink /proc/$$/fd/0)
+        pshd_close
+        after=$(readlink /proc/$$/fd/0 2>/dev/null)
+        IFS= read -r line || exit 3
+        print -r -- "close_only=$line"
+        [[ -n $before && $before == $after ]]
+    ''', "still-open\n")
+    assert r.returncode == 0, f"close_only failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "close_only=still-open" in r.stdout, r.stdout
+
+    # 3. zmodload -u psh/pshd without prior pshd_open preserves FD 0
+    r = run_case('''
+        zmodload psh/pshd || exit 2
+        before=$(readlink /proc/$$/fd/0)
+        zmodload -u psh/pshd || exit 3
+        after=$(readlink /proc/$$/fd/0 2>/dev/null)
+        IFS= read -r line || exit 4
+        print -r -- "unload_only=$line"
+        [[ -n $before && $before == $after ]]
+    ''', "after-unload\n")
+    assert r.returncode == 0, f"unload_only failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "unload_only=after-unload" in r.stdout, r.stdout
+
+    # 4. pshd_attach in a fresh process preserves FD 0
+    r = run_case(f'''
+        zmodload psh/pshd || exit 2
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 3
+        pshd_lease || exit 4
+        lfd=$PSHD_LEASE_FD
+        (( lfd >= 3 )) || exit 5
+        "{PSH_BIN}" -dfc '
+            emulate -R zsh
+            module_path=("{MOD_DIR}" $module_path)
+            zmodload psh/pshd || exit 10
+            before=$(readlink /proc/$$/fd/0)
+            pshd_attach "$1" || exit 11
+            after_attach=$(readlink /proc/$$/fd/0 2>/dev/null)
+            IFS= read -r line || exit 12
+            pshd_close
+            after_close=$(readlink /proc/$$/fd/0 2>/dev/null)
+            print -r -- "attach_ok=$PSHD_FD:$line"
+            [[ -n $before && $before == $after_attach && $before == $after_close ]]
+        ' _ "$lfd" <<< "child-stdin" || exit 6
+        pshd_close
+    ''', "")
+    assert r.returncode == 0, f"attach case failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "attach_ok=-1:child-stdin" in r.stdout, r.stdout
+
+    # 5. Pre-closed FD 0: pshd_open and pshd_lease still allocate FDs >= 3 (attachable)
+    r = run_case(f'''
+        exec <&-
+        zmodload psh/pshd || exit 2
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 3
+        ofd=$PSHD_FD
+        pshd_lease || exit 4
+        lfd=$PSHD_LEASE_FD
+        (( ofd >= 3 && lfd >= 3 )) || {{ print -r -- "LOW_FD=$ofd:$lfd"; exit 5; }}
+        "{PSH_BIN}" -dfc '
+            emulate -R zsh
+            module_path=("{MOD_DIR}" $module_path)
+            zmodload psh/pshd || exit 10
+            pshd_attach "$1" || exit 11
+            pshd_submit -t 5000 -- /bin/echo lease-ok || exit 12
+            pshd_poll -t 5000 || exit 13
+            print -r -- "leased=$PSHD_OUTPUT"
+            pshd_close
+        ' _ "$lfd" </dev/null || exit 6
+        pshd_close
+        print -r -- "closed0_ok=$ofd:$lfd"
+    ''', "")
+    assert r.returncode == 0, f"closed0 case failed: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "leased=lease-ok" in r.stdout and "closed0_ok=" in r.stdout, r.stdout
+
+    # 6. `pshd run` (PSHD_INHERITED_FD auto-attach) + immediate pshd_close preserves FD 0
+    script = (
+        f'emulate -R zsh; module_path=("{MOD_DIR}" $module_path); zmodload psh/pshd || exit 99; '
+        f'before=$(readlink /proc/$$/fd/0); '
+        f'pshd_open || exit 1; '
+        f'after_open=$(readlink /proc/$$/fd/0 2>/dev/null); '
+        f'pshd_close; '
+        f'after_close=$(readlink /proc/$$/fd/0 2>/dev/null); '
+        f'IFS= read -r line || exit 2; '
+        f'print -r -- "run_fd0=$line"; '
+        f'[[ -n $before && $before == $after_open && $before == $after_close ]]'
+    )
+    p = subprocess.run(
+        [PSHD_BIN, "run", "--psh", PSH_BIN, "--", "-dfc", script],
+        input="inherited-stdin\n",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
+    )
+    assert p.returncode == 0, f"pshd run fd0 failed: rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+    assert "run_fd0=inherited-stdin" in p.stdout, p.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
+        test_stdin_fd0_preserved_across_lifecycle,
         test_auto_bootstrap_and_pshd_run,
         test_env_scrub_and_deltas_and_rlimit,
         test_stdin_pipe,

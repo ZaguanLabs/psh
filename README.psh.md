@@ -1,5 +1,12 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc13** fixes a critical `psh/pshd` regression from rc11/rc12 where
+`cli_inf.pending_fd` was left zero-initialized in `.bss` (`0` instead of `-1`),
+causing the first `pshd_open`, `pshd_close`, `pshd_attach`, or module unload to
+call `close(0)` on the shell's stdin. It also ensures `PSHD_FD` and
+`PSHD_LEASE_FD` are allocated on descriptors `>= 3` and adds lifecycle FD 0
+regression coverage. [rc13 release notes](Releases/1.0.0-rc13.md)
+
 psh **1.0.0-rc12** fixes split-symbol `.debug` module allowlisting in
 `Packaging/install.py refresh-modules`, guards the Landlock post-check in
 `Pshd/tests/test_pshd.py` on kernels without Landlock, and isolates suite stdin
@@ -59,7 +66,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc12 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc13 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

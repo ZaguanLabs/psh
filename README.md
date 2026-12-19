@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc12**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc13**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,14 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+rc13 fixes a critical regression introduced after rc10 in `psh/pshd`
+(`Src/Modules/psh_pshd.c`), where `cli_inf.pending_fd` was left zero-initialized
+in `.bss` (`0` instead of `-1`), causing the first `pshd_open`, `pshd_close`,
+`pshd_attach`, or `zmodload -u psh/pshd` to execute `close(0)` and destroy the
+shell's stdin. It also guards `PSHD_FD` and `PSHD_LEASE_FD` allocation against
+low descriptors (`< 3`) and adds regression coverage in `Pshd/tests/test_pshd.py`.
+[rc13 release notes](Releases/1.0.0-rc13.md)
 
 rc12 fixes three packaging and test-harness issues found during multi-host rollout
 of rc11: split `.debug` module allowlisting in `Packaging/install.py refresh-modules`,
@@ -80,7 +88,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc12 (zsh 5.9.2)
+# psh 1.0.0-rc13 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

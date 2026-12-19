@@ -82,7 +82,7 @@ static pid_t daemon_pid = 0;
 static uint32_t next_req_id = 1;
 static ev_node_t *evq_head = NULL;
 static ev_node_t *evq_tail = NULL;
-static cli_in_frame_t cli_inf;
+static cli_in_frame_t cli_inf = { .pending_fd = -1 };
 static uint8_t *cli_rbuf = NULL;
 static size_t cli_rbuf_pos = 0;
 static size_t cli_rbuf_len = 0;
@@ -283,6 +283,27 @@ static void set_nosigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+static int ensure_fd_ge3(int fd, int cloexec) {
+    if (fd < 0 || fd >= 3) {
+        if (fd >= 0 && cloexec) set_cloexec(fd);
+        return fd;
+    }
+    int nfd;
+#ifdef F_DUPFD_CLOEXEC
+    if (cloexec) {
+        nfd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    } else {
+        nfd = fcntl(fd, F_DUPFD, 3);
+    }
+#else
+    nfd = fcntl(fd, F_DUPFD, 3);
+    if (nfd >= 0 && cloexec) set_cloexec(nfd);
+#endif
+    if (nfd < 0) return -1;
+    close(fd);
+    return nfd;
 }
 
 static int is_async_msg(uint32_t type) {
@@ -684,7 +705,9 @@ static int open_internal(const char *bin_path, const char *build_id,
     close_daemon();
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return -1;
-    set_cloexec(sv[0]);
+    int cfd = ensure_fd_ge3(sv[0], 1);
+    if (cfd < 0) { close(sv[0]); close(sv[1]); return -1; }
+    sv[0] = cfd;
     set_nonblock(sv[0]);
     set_nosigpipe(sv[0]);
 
@@ -1265,6 +1288,9 @@ static int bin_pshd_lease(UNUSED(char *nam), UNUSED(char **args), UNUSED(Options
     if (ensure_connected() < 0) return 2;
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) return 1;
+    int lfd = ensure_fd_ge3(sv[0], 0);
+    if (lfd < 0) { close(sv[0]); close(sv[1]); return 1; }
+    sv[0] = lfd;
     set_cloexec(sv[1]);
 
     uint32_t req = next_req_id++;
