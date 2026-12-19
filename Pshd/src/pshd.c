@@ -122,10 +122,16 @@ typedef struct {
     char slot_name[PSHD_MAX_SLOT_LEN + 1];
 
     int debouncing;
+    int waiting;
+    int dep_failed;
     int64_t spawn_at_ms;
     uint8_t *deferred_pl;
     uint32_t deferred_plen;
     int stdin_memfd;
+    char pool_name[PSHD_MAX_SLOT_LEN + 1];
+    uint32_t pool_limit;
+    uint32_t dep_count;
+    uint32_t deps[PSHD_MAX_DEPS];
 
     pid_t pid;
     int pidfd;
@@ -168,6 +174,7 @@ typedef struct {
 
     capture_t out;
     capture_t err;
+    pshd_vterm_t *vterm;
 } job_t;
 
 typedef struct {
@@ -200,6 +207,112 @@ static uint64_t stat_timed_out = 0;
 static trace_entry_t trace_ring[TRACE_RING_SIZE];
 static size_t trace_head = 0;
 static size_t trace_count = 0;
+
+#define COMPLETED_RING_SIZE 512
+typedef struct {
+    uint32_t id;
+    int      owner;
+    int      ok;
+} job_outcome_t;
+
+static job_outcome_t completed_ring[COMPLETED_RING_SIZE];
+static size_t completed_head = 0;
+static size_t completed_count = 0;
+
+#define POOL_CFG_MAX 64
+typedef struct {
+    int      used;
+    int      owner;
+    char     name[PSHD_MAX_SLOT_LEN + 1];
+    uint32_t limit;
+} pool_cfg_t;
+
+static pool_cfg_t pool_cfgs[POOL_CFG_MAX];
+static int in_scheduler = 0;
+
+static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp);
+static void schedule_waiting_jobs(void);
+
+static void record_job_outcome(uint32_t id, int owner, int ok) {
+    completed_ring[completed_head].id    = id;
+    completed_ring[completed_head].owner = owner;
+    completed_ring[completed_head].ok    = ok;
+    completed_head = (completed_head + 1u) % COMPLETED_RING_SIZE;
+    if (completed_count < COMPLETED_RING_SIZE) completed_count++;
+}
+
+static uint32_t pool_set_or_get_limit(int owner, const char *name, uint32_t req_limit) {
+    if (!name || !name[0]) return 0;
+    int free_idx = -1;
+    for (int i = 0; i < POOL_CFG_MAX; i++) {
+        if (pool_cfgs[i].used && pool_cfgs[i].owner == owner &&
+            strcmp(pool_cfgs[i].name, name) == 0) {
+            if (req_limit > 0) pool_cfgs[i].limit = req_limit;
+            return pool_cfgs[i].limit;
+        }
+        if (!pool_cfgs[i].used && free_idx < 0) free_idx = i;
+    }
+    int slot = free_idx >= 0 ? free_idx : 0;
+    pool_cfgs[slot].used  = 1;
+    pool_cfgs[slot].owner = owner;
+    snprintf(pool_cfgs[slot].name, sizeof(pool_cfgs[slot].name), "%s", name);
+    pool_cfgs[slot].limit = req_limit > 0 ? req_limit : 1u;
+    return pool_cfgs[slot].limit;
+}
+
+static void pool_clear_client(int ci) {
+    for (int i = 0; i < POOL_CFG_MAX; i++) {
+        if (pool_cfgs[i].used && pool_cfgs[i].owner == ci)
+            pool_cfgs[i].used = 0;
+    }
+}
+
+static uint32_t pool_running_count(int owner, const char *name) {
+    if (!name || !name[0]) return 0;
+    uint32_t cnt = 0;
+    for (int i = 0; i < jobs_cap; i++) {
+        job_t *e = jobs[i];
+        if (e && e->owner == owner && !e->debouncing && !e->waiting && e->pid > 0 &&
+            e->pool_name[0] && strcmp(e->pool_name, name) == 0) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+/* Returns: 1 = ready, 0 = deps still active, -1 = failed --after-ok dep */
+static int job_deps_status(const job_t *j) {
+    if (j->dep_count == 0) return 1;
+    int after_ok = (j->flags & PSHD_JOB_AFTER_OK) != 0;
+    int any_pending = 0;
+    for (uint32_t d = 0; d < j->dep_count; d++) {
+        uint32_t dep_id = j->deps[d];
+        int is_active = 0;
+        for (int i = 0; i < jobs_cap; i++) {
+            if (jobs[i] && jobs[i]->owner == j->owner && jobs[i]->id == dep_id) {
+                is_active = 1;
+                break;
+            }
+        }
+        if (is_active) {
+            any_pending = 1;
+            continue;
+        }
+        int found = 0, ok = 0;
+        for (size_t k = 0; k < completed_count; k++) {
+            size_t idx = (completed_head + COMPLETED_RING_SIZE - 1u - k) % COMPLETED_RING_SIZE;
+            if (completed_ring[idx].id == dep_id && completed_ring[idx].owner == j->owner) {
+                found = 1;
+                ok = completed_ring[idx].ok;
+                break;
+            }
+        }
+        if (after_ok && (!found || !ok)) {
+            return -1;
+        }
+    }
+    return any_pending ? 0 : 1;
+}
 
 /* --- Exported internal helpers (declared in pshd_internal.h) --- */
 
@@ -971,6 +1084,8 @@ static void job_free(job_t *j) {
     pshd_bq_free(&j->stdin_q);
     capture_free(&j->out);
     capture_free(&j->err);
+    pshd_vterm_free(j->vterm);
+    j->vterm = NULL;
     free(j);
 }
 
@@ -990,7 +1105,11 @@ static void emit_job_done(job_t *j) {
     if (j->err.truncated) dflags |= PSHD_DONE_ERR_TRUNC;
     if (j->cancelled) dflags |= PSHD_DONE_CANCELLED;
     if (j->spawn_err) dflags |= PSHD_DONE_SPAWN_ERR;
+    if (j->dep_failed) dflags |= PSHD_DONE_DEP_FAILED;
 
+    int job_ok = (j->exit_code == 0 && !j->timed_out && !j->cancelled &&
+                  !j->spawn_err && !j->dep_failed);
+    record_job_outcome(j->id, j->owner, job_ok);
     record_trace(j, dflags);
     stat_completed++;
     if (j->timed_out) stat_timed_out++;
@@ -1044,6 +1163,72 @@ static void emit_job_done(job_t *j) {
         free(e_owned);
     }
     job_free(j);
+    if (!in_scheduler) schedule_waiting_jobs();
+}
+
+static void finish_silent_job(job_t *j) {
+    if (!j) return;
+    record_job_outcome(j->id, j->owner, 0);
+    job_free(j);
+    if (!in_scheduler) schedule_waiting_jobs();
+}
+
+static void schedule_waiting_jobs(void) {
+    if (in_scheduler || jobs_count == 0) return;
+    in_scheduler = 1;
+    int progress = 1;
+    while (progress) {
+        progress = 0;
+        /* Pick the lowest-id waiting job that is actionable (FIFO order) */
+        job_t *best = NULL;
+        int best_act = 0; /* -1 = dep fail cancel, 1 = ready to spawn */
+        for (int i = 0; i < jobs_cap; i++) {
+            job_t *j = jobs[i];
+            if (!j || !j->waiting || j->debouncing) continue;
+            int dst = job_deps_status(j);
+            if (dst == 0) continue;
+            int act = 0;
+            if (dst < 0) {
+                act = -1;
+            } else {
+                if (j->pool_name[0]) {
+                    uint32_t lim = pool_set_or_get_limit(j->owner, j->pool_name, 0);
+                    if (pool_running_count(j->owner, j->pool_name) >= lim) continue;
+                }
+                act = 1;
+            }
+            if (!best || j->id < best->id) {
+                best = j;
+                best_act = act;
+            }
+        }
+        if (!best) break;
+        progress = 1;
+        best->waiting = 0;
+        if (best_act < 0) {
+            stat_cancelled++;
+            best->cancelled = 1;
+            best->dep_failed = 1;
+            best->exit_code = 130;
+            emit_job_done(best);
+        } else {
+            uint8_t *dpl = best->deferred_pl;
+            uint32_t dplen = best->deferred_plen;
+            best->deferred_pl = NULL;
+            best->deferred_plen = 0;
+            pshd_submit_spec_t sp;
+            if (!dpl || pshd_parse_submit(dpl, dplen, &sp) < 0 ||
+                spawn_job_from_spec(best, &sp) < 0) {
+                free(dpl);
+                best->spawn_err = 1;
+                best->exit_code = 127;
+                emit_job_done(best);
+            } else {
+                free(dpl);
+            }
+        }
+    }
+    in_scheduler = 0;
 }
 
 static void maybe_emit_progress(job_t *j, int64_t now) {
@@ -1076,11 +1261,13 @@ static void maybe_emit_progress(job_t *j, int64_t now) {
 static void cancel_job(job_t *j, int graceful, int silent) {
     if (!j) return;
     if (silent) j->silent_cancel = 1;
-    if (j->debouncing) {
+    if (j->debouncing || j->waiting) {
+        j->debouncing = 0;
+        j->waiting = 0;
         stat_cancelled++;
         j->cancelled = 1;
         j->exit_code = 130;
-        if (j->silent_cancel) job_free(j);
+        if (j->silent_cancel) finish_silent_job(j);
         else emit_job_done(j);
         return;
     }
@@ -1102,7 +1289,7 @@ static void cancel_job(job_t *j, int graceful, int silent) {
     if (j->silent_cancel) {
         if (j->out_fd >= 0) { pshd_io_del(j->out_fd); close(j->out_fd); j->out_fd = -1; }
         if (j->err_fd >= 0) { pshd_io_del(j->err_fd); close(j->err_fd); j->err_fd = -1; }
-        if (j->reaped) job_free(j);
+        if (j->reaped) finish_silent_job(j);
     } else if (j->reaped && job_io_closed(j)) {
         emit_job_done(j);
     } else {
@@ -1431,11 +1618,12 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
 
     pid_t pid = -1;
     int child_errno = 0;
+    int need_sandbox = pshd_sandbox_needed(sp);
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
-    if (!vfork_stack) {
+    if (!need_sandbox && !vfork_stack) {
         vfork_stack = (uint8_t *)malloc(VFORK_STACK_SIZE);
     }
-    if (vfork_stack) {
+    if (!need_sandbox && vfork_stack) {
         int env_owned = 0, path_owned = 0, resolve_errno = 0;
         int clean_env = (sp->flags & PSHD_JOB_CLEAN_ENV) != 0;
         char **child_envp = build_child_envp(env_strs, sp->env_count, clean_env, &env_owned);
@@ -1557,6 +1745,13 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
                 _exit(125);
             }
 
+            if (need_sandbox && pshd_sandbox_apply(sp) < 0) {
+                int e = errno;
+                ssize_t w = write(exec_err_p[1], &e, sizeof(e));
+                (void)w;
+                _exit(125);
+            }
+
             execvp(argv[0], argv);
             int e = errno;
             ssize_t w = write(exec_err_p[1], &e, sizeof(e));
@@ -1575,6 +1770,10 @@ static int spawn_job_from_spec(job_t *j, const pshd_submit_spec_t *sp) {
         close(pty_s);
         j->out_fd = pty_m;
         j->is_pty = 1;
+        if (sp->flags & PSHD_JOB_VTERM) {
+            j->vterm = pshd_vterm_new(sp->pty_rows ? sp->pty_rows : 24,
+                                      sp->pty_cols ? sp->pty_cols : 80);
+        }
     } else {
         close(out_p[1]);
         j->out_fd = out_p[0];
@@ -1666,7 +1865,7 @@ static void finish_reaped_job(job_t *matched, int st, const struct rusage *ru) {
     matched->stdin_eof_pending = 0;
     if (matched->in_fd >= 0) { pshd_io_del(matched->in_fd); close(matched->in_fd); matched->in_fd = -1; }
     if (job_io_closed(matched)) {
-        if (matched->silent_cancel) job_free(matched);
+        if (matched->silent_cancel) finish_silent_job(matched);
         else emit_job_done(matched);
     }
 }
@@ -1698,7 +1897,7 @@ static void drain_sigchld_and_reap(void) {
         pid_t pid = si.si_pid;
         job_t *matched = NULL;
         for (int i = 0; i < jobs_cap; i++) {
-            if (jobs[i] && !jobs[i]->debouncing && jobs[i]->pid == pid) {
+            if (jobs[i] && !jobs[i]->debouncing && !jobs[i]->waiting && jobs[i]->pid == pid) {
                 matched = jobs[i];
                 break;
             }
@@ -1737,6 +1936,8 @@ static void close_client(int ci) {
     pshd_sock_close_client(ci);
     pshd_http_close_client(ci);
     pshd_tw_close_client(ci);
+    pshd_bus_close_client(ci);
+    pool_clear_client(ci);
     if (cl->inf.pending_fd >= 0) close(cl->inf.pending_fd);
     for (int i = 0; i < cl->out_fds_count; i++) {
         if (cl->out_fds[i].fd >= 0) close(cl->out_fds[i].fd);
@@ -1805,6 +2006,14 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         memcpy(j->slot_name, sp.slot, sp.slot_len);
         j->slot_name[sp.slot_len] = '\0';
     }
+    if (sp.pool_len > 0) {
+        memcpy(j->pool_name, sp.pool, sp.pool_len);
+        j->pool_name[sp.pool_len] = '\0';
+        j->pool_limit = pool_set_or_get_limit(ci, j->pool_name, sp.pool_limit);
+    }
+    j->dep_count = sp.dep_count;
+    for (uint32_t d = 0; d < sp.dep_count; d++) j->deps[d] = sp.deps[d];
+
     if (!(sp.flags & PSHD_JOB_STREAM_BIDIR)) {
         int spill = (sp.flags & PSHD_JOB_SPILL_FULL) != 0;
         capture_init(&j->out, sp.max_bytes, spill);
@@ -1818,6 +2027,7 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         j->err.spill_fd = -1;
     }
 
+    int trigger_sched = 0;
     if (sp.debounce_ms > 0) {
         j->deferred_pl = (uint8_t *)malloc(plen);
         if (!j->deferred_pl) {
@@ -1829,6 +2039,28 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
         j->deferred_plen = plen;
         j->debouncing = 1;
         j->spawn_at_ms = pshd_now_ms() + (int64_t)sp.debounce_ms;
+    } else if (j->dep_count > 0 || j->pool_name[0]) {
+        int dst = job_deps_status(j);
+        int pool_ok = (!j->pool_name[0] ||
+                       pool_running_count(ci, j->pool_name) < j->pool_limit);
+        if (dst == 1 && pool_ok) {
+            if (spawn_job_from_spec(j, &sp) < 0) {
+                job_free(j);
+                pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "spawn failed", 12);
+                return;
+            }
+        } else {
+            j->deferred_pl = (uint8_t *)malloc(plen);
+            if (!j->deferred_pl) {
+                job_free(j);
+                pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "out of memory", 13);
+                return;
+            }
+            memcpy(j->deferred_pl, pl, plen);
+            j->deferred_plen = plen;
+            j->waiting = 1;
+            if (dst < 0) trigger_sched = 1;
+        }
     } else {
         if (spawn_job_from_spec(j, &sp) < 0) {
             job_free(j);
@@ -1841,6 +2073,7 @@ static void handle_submit(int ci, uint32_t req_id, const uint8_t *pl, uint32_t p
     uint8_t ack[4];
     pshd_put_u32(ack, j->id);
     pshd_client_push_frame(ci, PSHD_MSG_ACK, req_id, ack, 4);
+    if (trigger_sched) schedule_waiting_jobs();
 }
 
 static void handle_add_client(int ci, uint32_t req_id, int new_fd) {
@@ -1966,7 +2199,8 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
             uint32_t cflags = pshd_get_u32(pl + 4);
             job_t *j = find_owned_job(ci, id);
             if (j) cancel_job(j, (cflags & PSHD_CANCEL_GRACEFUL) != 0, 0);
-            else if (!pshd_http_cancel(ci, id)) pshd_tw_cancel(ci, id);
+            else if (!pshd_http_cancel(ci, id) && !pshd_tw_cancel(ci, id))
+                pshd_bus_cancel(ci, id);
         }
         break;
     case PSHD_MSG_SIGNAL:
@@ -1974,7 +2208,7 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
             uint32_t id = pshd_get_u32(pl);
             uint32_t signo = pshd_get_u32(pl + 4);
             job_t *j = find_owned_job(ci, id);
-            if (j && !j->debouncing && !j->reaped && j->pid > 0 && signo > 0 && signo < 64u) {
+            if (j && !j->debouncing && !j->waiting && !j->reaped && j->pid > 0 && signo > 0 && signo < 64u) {
                 kill(-j->pid, (int)signo);
             }
         }
@@ -2015,6 +2249,19 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
                 ws.ws_row = rows;
                 ws.ws_col = cols;
                 ioctl(j->out_fd, TIOCSWINSZ, &ws);
+                if (j->vterm) pshd_vterm_resize(j->vterm, rows, cols);
+            }
+        }
+        break;
+    case PSHD_MSG_PTY_SCREEN:
+        if (plen == 8u) {
+            uint32_t jid = pshd_get_u32(pl);
+            uint32_t rflags = pshd_get_u32(pl + 4);
+            job_t *j = find_owned_job(ci, jid);
+            if (!j) {
+                pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "job not found", 13);
+            } else {
+                pshd_vterm_push_screen(ci, req_id, jid, j->vterm, rflags);
             }
         }
         break;
@@ -2068,6 +2315,24 @@ static void dispatch_frame(int ci, uint32_t type, uint32_t req_id,
         break;
     case PSHD_MSG_WATCH_DEL:
         pshd_watch_handle_del(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_KV_OP:
+        pshd_bus_handle_kv(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_PUB:
+        pshd_bus_handle_pub(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_SUB:
+        pshd_bus_handle_sub(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_UNSUB:
+        pshd_bus_handle_unsub(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_LOCK_OP:
+        pshd_bus_handle_lock(ci, req_id, pl, plen);
+        break;
+    case PSHD_MSG_SEARCH:
+        pshd_search_handle(ci, req_id, pl, plen);
         break;
     case PSHD_MSG_STATS:
         handle_stats(ci, req_id);
@@ -2196,7 +2461,7 @@ static int pump_client_read(int ci) {
 static void teardown_all_and_exit(void) {
     for (int i = 0; i < jobs_cap; i++) {
         job_t *j = jobs[i];
-        if (j && !j->debouncing && !j->detached && j->pid > 0 && !j->reaped) {
+        if (j && !j->debouncing && !j->waiting && !j->detached && j->pid > 0 && !j->reaped) {
             kill(-j->pid, SIGKILL);
         }
     }
@@ -2208,6 +2473,8 @@ static void teardown_all_and_exit(void) {
     pshd_sock_teardown_all();
     pshd_http_teardown_all();
     pshd_tw_teardown_all();
+    pshd_bus_teardown_all();
+    pshd_search_teardown();
     for (int i = 0; i < clients_cap; i++) {
         if (clients[i]) close_client(i);
     }
@@ -2267,6 +2534,14 @@ static int perform_handshake(void) {
     return 0;
 }
 
+static void vterm_reply_cb(void *ctx, const uint8_t *data, size_t len) {
+    job_t *j = (job_t *)ctx;
+    if (!j || !j->is_pty || j->out_fd < 0 || len == 0) return;
+    if (pshd_bq_push(&j->stdin_q, data, len, PSHD_STDINQ_LIMIT) == 0) {
+        job_flush_stdin(j);
+    }
+}
+
 static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
                          uint32_t stream_idx, int64_t now) {
     uint8_t tmp[32768];
@@ -2285,6 +2560,9 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
         }
         ssize_t r = read(*fd_ptr, tmp, want);
         if (r > 0) {
+            if (j->vterm && stream_idx == 0) {
+                pshd_vterm_feed(j->vterm, tmp, (size_t)r, vterm_reply_cb, j);
+            }
             if (j->is_bidir) {
                 if (j->cancelled) {
                     continue;
@@ -2337,7 +2615,7 @@ static void drain_job_fd(job_t *j, int *fd_ptr, capture_t *cap, line_buf_t *lb,
         }
     }
     if (j->reaped && job_io_closed(j)) {
-        if (j->silent_cancel) job_free(j);
+        if (j->silent_cancel) finish_silent_job(j);
         else emit_job_done(j);
     } else {
         job_sync_io(j);
@@ -2382,6 +2660,7 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
         }
     }
 #endif
+    daemon_caps |= pshd_sandbox_probe_caps();
     devnull_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 
     static const char *const scrub_vars[] = {
@@ -2410,6 +2689,7 @@ static void init_daemon_runtime(int primary_fd, int extra_scrub_argc, char **ext
     pshd_sock_init();
     pshd_http_init();
     pshd_tw_init();
+    pshd_bus_init();
 
     if (alloc_client_slot(0) != 0) _exit(1);
     clients[0] = (client_t *)calloc(1, sizeof(client_t));
@@ -2438,9 +2718,12 @@ static void run_event_loop(void) {
         int64_t now = pshd_now_ms();
         pshd_tw_tick(now);
         pshd_http_tick(now);
+        pshd_bus_tick(now);
         int timeout_ms = pshd_http_next_timeout_ms(now);
         int tw_to = pshd_tw_next_timeout_ms(now);
         if (tw_to >= 0 && (timeout_ms < 0 || tw_to < timeout_ms)) timeout_ms = tw_to;
+        int bus_to = pshd_bus_next_timeout_ms(now);
+        if (bus_to >= 0 && (timeout_ms < 0 || bus_to < timeout_ms)) timeout_ms = bus_to;
 
         if (jobs_count > 0) {
             for (int i = 0; i < jobs_cap; i++) {
@@ -2449,6 +2732,12 @@ static void run_event_loop(void) {
 
                 if (j->debouncing) {
                     if (now >= j->spawn_at_ms) {
+                        j->debouncing = 0;
+                        if (j->dep_count > 0 || j->pool_name[0]) {
+                            j->waiting = 1;
+                            schedule_waiting_jobs();
+                            continue;
+                        }
                         pshd_submit_spec_t sp;
                         uint8_t *dpl = j->deferred_pl;
                         uint32_t dplen = j->deferred_plen;
@@ -2456,7 +2745,6 @@ static void run_event_loop(void) {
                         j->deferred_plen = 0;
                         if (pshd_parse_submit(dpl, dplen, &sp) < 0 || spawn_job_from_spec(j, &sp) < 0) {
                             free(dpl);
-                            j->debouncing = 0;
                             j->spawn_err = 1;
                             j->exit_code = 127;
                             emit_job_done(j);
@@ -2469,6 +2757,7 @@ static void run_event_loop(void) {
                         continue;
                     }
                 }
+                if (j->waiting) continue;
 
                 if (!j->reaped) {
                     if (j->kill_at_ms > 0) {

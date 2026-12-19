@@ -94,6 +94,8 @@ def main():
         "Src/Modules/psh_json.mdd",
         "Src/Modules/psh_toml.c",
         "Src/Modules/psh_toml.mdd",
+        "Src/Modules/psh_sqlite.c",
+        "Src/Modules/psh_sqlite.mdd",
         "Src/Modules/psh_pshd.c",
         "Src/Modules/psh_pshd.mdd",
         "Src/Modules/psh_util.c",
@@ -109,6 +111,10 @@ def main():
         "Pshd/src/pshd_sock.c",
         "Pshd/src/pshd_http.c",
         "Pshd/src/pshd_watch.c",
+        "Pshd/src/pshd_bus.c",
+        "Pshd/src/pshd_sandbox.c",
+        "Pshd/src/pshd_vterm.c",
+        "Pshd/src/pshd_search.c",
         "Pshd/src/utf8_ansi.h",
     ]
     for name in [*psh_sources, "Packaging/elf.py", "Packaging/version.py"]:
@@ -221,6 +227,10 @@ def main():
          str(core / "Pshd/src/pshd_sock.c"),
          str(core / "Pshd/src/pshd_http.c"),
          str(core / "Pshd/src/pshd_watch.c"),
+         str(core / "Pshd/src/pshd_bus.c"),
+        str(core / "Pshd/src/pshd_sandbox.c"),
+        str(core / "Pshd/src/pshd_vterm.c"),
+        str(core / "Pshd/src/pshd_search.c"),
          *pshd_opt_ld, *pshd_harden_ld,
          "-o", str(pshd_bin), *pshd_libs],
         core, logs / "pshd-build.log")

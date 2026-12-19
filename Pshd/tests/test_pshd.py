@@ -2061,6 +2061,485 @@ def test_v5_http_sse_proxy_memfd_and_tcp_http_server():
         srv.server_close()
 
 
+def test_kv_pubsub_and_lease_locks():
+    """Round 162: Cross-client reactive KV (get/set/del/cas/keys/ttl + kv:* sub),
+    Pub/Sub exact + prefix wildcard across leased clients, and lease-scoped locks
+    with automatic crash-proof handoff on SIGKILL."""
+    r = run_psh('''
+        zmodload zsh/zselect || exit 98
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+
+        # 1. KV set/get/del/cas/keys/ttl + reactive kv:* subscription
+        pshd_sub "kv:app:*" || exit 2
+        kv_sub=$REPLY
+        pshd_kv set "app:mode" "dev" || exit 3
+        (( PSHD_KV_VER >= 1 )) || exit 4
+        pshd_poll -I "$kv_sub" -t 3000 || exit 5
+        [[ "$PSHD_EVENT" == "pub" && "$PSHD_TOPIC" == "kv:app:mode" && "$PSHD_OUTPUT" == "dev" ]] || exit 6
+
+        pshd_kv get "app:mode" || exit 7
+        [[ "$REPLY" == "dev" ]] || exit 8
+
+        # CAS mismatch returns 1 and sets REPLY to current value
+        if pshd_kv cas "app:mode" "wrong" "prod"; then exit 9; fi
+        [[ "$REPLY" == "dev" ]] || exit 10
+
+        # CAS match succeeds and fires kv:app:mode pub event
+        pshd_kv cas "app:mode" "dev" "prod" || exit 11
+        pshd_poll -I "$kv_sub" -t 3000 || exit 12
+        [[ "$PSHD_EVENT" == "pub" && "$PSHD_OUTPUT" == "prod" ]] || exit 13
+
+        pshd_kv set "app:host" "localhost" || exit 14
+        pshd_poll -I "$kv_sub" -t 3000 || exit 15
+        pshd_kv set "other:key" "x" || exit 16
+        pshd_kv keys "app:" || exit 17
+        (( ${#reply} == 2 && PSHD_KV_COUNT == 2 )) || { print -r -- "BAD_KEYS=${reply[*]} cnt=$PSHD_KV_COUNT"; exit 18; }
+
+        # TTL expiry
+        pshd_kv set -t 80 "temp:k" "ephemeral" || exit 19
+        pshd_kv get "temp:k" || exit 20
+        [[ "$REPLY" == "ephemeral" ]] || exit 21
+        zselect -t 15
+        if pshd_kv get "temp:k"; then exit 22; fi
+
+        pshd_kv del "app:host" || exit 23
+        pshd_poll -I "$kv_sub" -t 3000 || exit 24
+        [[ "$PSHD_TOPIC" == "kv:app:host" && -z "$PSHD_OUTPUT" ]] || exit 25
+        pshd_unsub "$kv_sub" || exit 26
+
+        # 2. Cross-client Pub/Sub across leased child client
+        pshd_sub "build.*" || exit 27
+        bsub=$REPLY
+        pshd_sub "exact.topic" || exit 28
+        esub=$REPLY
+        pshd_lease || exit 29
+        lfd=$PSHD_LEASE_FD
+        (
+            pshd_attach "$lfd" || exit 50
+            pshd_pub "build.done" "artifact-42" || exit 51
+            [[ "$REPLY" == "1" ]] || exit 52
+            pshd_pub "exact.topic" "bulls-eye" || exit 53
+            pshd_kv set "shared:from_child" "hello-parent" || exit 54
+            pshd_close
+        ) &
+        cpid=$!
+        exec {lfd}>&-
+        pshd_poll -I "$bsub" -t 3000 || exit 30
+        [[ "$PSHD_EVENT" == "pub" && "$PSHD_TOPIC" == "build.done" && "$PSHD_OUTPUT" == "artifact-42" ]] || exit 31
+        pshd_poll -I "$esub" -t 3000 || exit 32
+        [[ "$PSHD_EVENT" == "pub" && "$PSHD_TOPIC" == "exact.topic" && "$PSHD_OUTPUT" == "bulls-eye" ]] || exit 33
+        wait "$cpid" || exit 34
+        pshd_kv get "shared:from_child" || exit 35
+        [[ "$REPLY" == "hello-parent" ]] || exit 36
+        pshd_unsub "$bsub"
+        pshd_unsub "$esub"
+
+        # 3. Lease-scoped locks: try, timeout, release, and SIGKILL automatic handoff!
+        pshd_lock try "mutex-a" || exit 37
+        if pshd_lock try "mutex-a"; then exit 38; fi
+        pshd_lock release "mutex-a" || exit 39
+        if pshd_lock release "mutex-a"; then exit 40; fi
+
+        # Spawn leased child that holds "deploy-lock" forever, then SIGKILL it while parent awaits!
+        pshd_sub "lock.ready" || exit 41
+        rsub=$REPLY
+        pshd_lease || exit 42
+        lfd2=$PSHD_LEASE_FD
+        (
+            pshd_attach "$lfd2" || exit 60
+            pshd_lock acquire "deploy-lock" || exit 61
+            pshd_pub "lock.ready" "held" || exit 62
+            zselect -t 3000
+        ) &
+        holder_pid=$!
+        exec {lfd2}>&-
+        pshd_poll -I "$rsub" -t 3000 || exit 43
+        [[ "$PSHD_OUTPUT" == "held" ]] || exit 44
+        pshd_unsub "$rsub"
+
+        # Verify try fails and timed acquire times out while holder is alive
+        if pshd_lock try "deploy-lock"; then exit 45; fi
+        if pshd_lock acquire -t 100 "deploy-lock"; then exit 46; fi
+        (( PSHD_TIMED_OUT == 1 )) || exit 47
+
+        # Kill the holder after 120ms from a killer subshell while parent blocks on acquire!
+        ( zselect -t 12; kill -9 "$holder_pid" 2>/dev/null ) &
+        kpid=$!
+        pshd_lock acquire -t 3000 "deploy-lock" || exit 48
+        (( PSHD_LOCK_ID > 0 && PSHD_TIMED_OUT == 0 )) || exit 49
+        wait "$kpid" 2>/dev/null
+        wait "$holder_pid" 2>/dev/null
+        pshd_lock release "deploy-lock" || exit 50
+
+        print -r -- "R162_BUS_OK"
+        pshd_close
+    ''')
+    assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+    assert "R162_BUS_OK" in r.stdout, r.stdout
+
+
+def test_job_dags_pools_and_linux_sandbox():
+    """Round 163: Concurrency pools (-q pool:N), DAG dependencies (--after / --after-ok
+    with cascade cancel), Landlock RO/RW/EXEC sandbox, seccomp --no-net, and extra rlimits."""
+    import shlex
+    with tempfile.TemporaryDirectory(prefix="pshd-r163-") as td:
+        ro_dir = os.path.join(td, "ro")
+        rw_dir = os.path.join(td, "rw")
+        sec_dir = os.path.join(td, "secret")
+        pool_log = os.path.join(td, "pool.log")
+        dag_log = os.path.join(td, "dag.log")
+        os.makedirs(ro_dir)
+        os.makedirs(rw_dir)
+        os.makedirs(sec_dir)
+        with open(os.path.join(ro_dir, "ok.txt"), "w") as f:
+            f.write("RO_DATA")
+        with open(os.path.join(sec_dir, "secret.txt"), "w") as f:
+            f.write("TOP_SECRET")
+
+        ll_py = (
+            f"import os, errno\n"
+            f"assert open({os.path.join(ro_dir, 'ok.txt')!r}).read() == 'RO_DATA'\n"
+            f"open({os.path.join(rw_dir, 'out.txt')!r}, 'w').write('WRITTEN')\n"
+            f"try:\n"
+            f"    open({os.path.join(ro_dir, 'nope.txt')!r}, 'w').write('x')\n"
+            f"    raise SystemExit(11)\n"
+            f"except PermissionError:\n"
+            f"    pass\n"
+            f"try:\n"
+            f"    open({os.path.join(sec_dir, 'secret.txt')!r}).read()\n"
+            f"    raise SystemExit(12)\n"
+            f"except PermissionError:\n"
+            f"    pass\n"
+            f"print('LL_OK')\n"
+        )
+        nonet_py = (
+            "import socket, errno\n"
+            "for fam in (socket.AF_INET, socket.AF_INET6):\n"
+            "    try:\n"
+            "        s = socket.socket(fam, socket.SOCK_STREAM)\n"
+            "        s.close()\n"
+            "        raise SystemExit(21)\n"
+            "    except PermissionError:\n"
+            "        pass\n"
+            "u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "u.close()\n"
+            "print('NONET_OK')\n"
+        )
+        rlim_py = (
+            "import resource\n"
+            "nf = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+            "ma = resource.getrlimit(resource.RLIMIT_AS)\n"
+            "assert nf == (24, 24), nf\n"
+            "assert ma == (256*1024*1024, 256*1024*1024), ma\n"
+            "print('RLIM_OK')\n"
+        )
+        pool_py = (
+            f"import fcntl, os, time\n"
+            f"log = {pool_log!r}\n"
+            f"with open(log, 'a') as f:\n"
+            f"    fcntl.flock(f, fcntl.LOCK_EX); f.write('+\\n'); f.flush()\n"
+            f"time.sleep(0.08)\n"
+            f"with open(log, 'a') as f:\n"
+            f"    fcntl.flock(f, fcntl.LOCK_EX); f.write('-\\n'); f.flush()\n"
+        )
+
+        r = run_psh(f'''
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+
+            # 1. Concurrency pool cap (-q build:2 across 5 jobs)
+            typeset -a pids=()
+            for i in {{1..5}}; do
+                if (( i == 1 )); then
+                    pshd_submit -q "build:2" -t 5000 -- python3 -c {shlex.quote(pool_py)} || exit 2
+                else
+                    pshd_submit -q "build" -t 5000 -- python3 -c {shlex.quote(pool_py)} || exit 2
+                fi
+                pids+=("$REPLY")
+            done
+            for j in "${{pids[@]}}"; do
+                pshd_wait "$j" -t 5000 || exit 3
+                (( PSHD_EXIT == 0 )) || {{ print -r -- "POOL_ERR exit=$PSHD_EXIT out=$PSHD_OUTPUT"; exit 4; }}
+            done
+
+            # 1b. Serial pool cap (-q serial:1 must not self-block!)
+            pshd_submit -q "serial:1" -t 5000 -- /bin/echo s1 || exit 41
+            js1=$REPLY
+            pshd_submit -q "serial" --after-ok "$js1" -t 5000 -- /bin/echo s2 || exit 42
+            pshd_wait "$REPLY" -t 5000 || exit 43
+            [[ "$PSHD_OUTPUT" == $'s2\\n' ]] || exit 44
+            pshd_wait "$js1" -t 5000 || exit 45
+
+            # 2. Diamond DAG (--after-ok) + failure cascade + unconditional --after
+            pshd_submit -t 5000 -- /bin/sh -c 'sleep 0.05; echo A >> "{dag_log}"; echo A' || exit 5
+            ja=$REPLY
+            pshd_submit -t 5000 -- /bin/sh -c 'sleep 0.03; echo B >> "{dag_log}"; echo B' || exit 6
+            jb=$REPLY
+            pshd_submit --after-ok "${{ja}},${{jb}}" -t 5000 -- /bin/sh -c 'echo C >> "{dag_log}"; echo C' || exit 7
+            jc=$REPLY
+            pshd_wait "$jc" -t 5000 || exit 8
+            (( PSHD_EXIT == 0 && PSHD_DEP_FAILED == 0 )) || exit 9
+            pshd_wait "$ja" -t 5000 || exit 10
+            pshd_wait "$jb" -t 5000 || exit 11
+
+            # Failure cascade: F1 (exit 7) -> F2 (--after-ok F1) -> F3 (--after-ok F2), plus U1 (--after F1)
+            pshd_submit -t 5000 -- /bin/sh -c 'sleep 0.04; exit 7' || exit 12
+            jf1=$REPLY
+            pshd_submit --after-ok "$jf1" -t 5000 -- /bin/sh -c 'echo SHOULD_NOT_RUN >> "{dag_log}"' || exit 13
+            jf2=$REPLY
+            pshd_submit --after-ok "$jf2" -t 5000 -- /bin/sh -c 'echo SHOULD_NOT_RUN2 >> "{dag_log}"' || exit 14
+            jf3=$REPLY
+            pshd_submit --after "$jf1" -t 5000 -- /bin/sh -c 'echo AFTER_ANY >> "{dag_log}"; echo U1' || exit 15
+            ju1=$REPLY
+
+            pshd_wait "$jf3" -t 5000 || exit 16
+            (( PSHD_CANCELLED == 1 && PSHD_DEP_FAILED == 1 )) || {{ print -r -- "BAD_F3 c=$PSHD_CANCELLED df=$PSHD_DEP_FAILED"; exit 17; }}
+            pshd_wait "$jf2" -t 5000 || exit 18
+            (( PSHD_CANCELLED == 1 && PSHD_DEP_FAILED == 1 )) || exit 19
+            pshd_wait "$ju1" -t 5000 || exit 20
+            (( PSHD_EXIT == 0 && PSHD_DEP_FAILED == 0 )) || exit 21
+            [[ "$PSHD_OUTPUT" == $'U1\\n' ]] || exit 22
+            pshd_wait "$jf1" -t 5000 || exit 23
+            (( PSHD_EXIT == 7 )) || exit 24
+
+            # 3. Landlock sandbox (if kernel supports it)
+            if (( (PSHD_CAPS & 256) != 0 )); then
+                pshd_exec --landlock-exec /usr --landlock-exec /lib64 --landlock-exec /bin \
+                    --landlock-ro /etc --landlock-ro "{ro_dir}" --landlock-rw "{rw_dir}" \
+                    -t 5000 -- python3 -c {shlex.quote(ll_py)} || {{ print -r -- "LL_FAIL rc=$? out=$REPLY err=$PSHD_STDERR"; exit 25; }}
+                [[ "$REPLY" == *"LL_OK"* ]] || exit 26
+            fi
+
+            # 4. Seccomp --no-net (if kernel supports it)
+            if (( (PSHD_CAPS & 512) != 0 )); then
+                pshd_exec --no-net -t 5000 -- python3 -c {shlex.quote(nonet_py)} || {{ print -r -- "NONET_FAIL rc=$? out=$REPLY"; exit 27; }}
+                [[ "$REPLY" == *"NONET_OK"* ]] || exit 28
+            fi
+
+            # 5. Extra rlimits (--nofile-max & --mem-max)
+            pshd_exec --nofile-max 24 --mem-max 256M -t 5000 -- python3 -c {shlex.quote(rlim_py)} || {{ print -r -- "RLIM_FAIL rc=$? out=$REPLY"; exit 29; }}
+            [[ "$REPLY" == *"RLIM_OK"* ]] || exit 30
+
+            print -r -- "R163_ALL_OK caps=$PSHD_CAPS"
+            pshd_close
+        ''')
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "R163_ALL_OK" in r.stdout, r.stdout
+
+        # Verify pool concurrency never exceeded 2!
+        cur, peak = 0, 0
+        for line in Path(pool_log).read_text().splitlines():
+            if line == "+":
+                cur += 1
+                peak = max(peak, cur)
+            elif line == "-":
+                cur -= 1
+        assert cur == 0 and peak == 2, f"Expected pool peak concurrency == 2, got peak={peak} cur={cur}"
+
+        # Verify DAG execution order: C ran after both A and B, SHOULD_NOT_RUN absent, AFTER_ANY ran!
+        dag_lines = Path(dag_log).read_text().splitlines()
+        assert "SHOULD_NOT_RUN" not in dag_lines and "SHOULD_NOT_RUN2" not in dag_lines, dag_lines
+        assert dag_lines.index("C") > dag_lines.index("A") and dag_lines.index("C") > dag_lines.index("B"), dag_lines
+        assert "AFTER_ANY" in dag_lines, dag_lines
+        assert Path(rw_dir, "out.txt").read_text() == "WRITTEN"
+
+
+def test_vterm_headless_pty_screen_and_auto_reply():
+    """Round 164: Headless VT100/ANSI PTY screen buffer (--vterm + pshd_pty_screen),
+    UTF-8 wide chars, 24-bit SGR ANSI snapshot, alt screen (?1049h/l), OSC title,
+    dirty tracking, dynamic resize, and automatic DSR/DA1 query replies."""
+    import shlex
+    tui_py = (
+        "import os, sys, tty, termios, select\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "tty.setraw(fd)\n"
+        "try:\n"
+        "    def read_until(end_ch):\n"
+        "        out = b''\n"
+        "        while True:\n"
+        "            r, _, _ = select.select([fd], [], [], 3.0)\n"
+        "            if not r: return b'TIMEOUT'\n"
+        "            ch = os.read(fd, 1)\n"
+        "            if not ch: break\n"
+        "            out += ch\n"
+        "            if ch == end_ch: break\n"
+        "        return out\n"
+        "    os.write(1, b'\\x1b]2;Demo TUI\\x07')\n"
+        "    os.write(1, b'\\x1b[3;5H\\x1b[1;38;2;255;128;0mHello \\xf0\\x9f\\x8c\\x8d\\x1b[0m')\n"
+        "    os.write(1, b'\\x1b[6n')\n"
+        "    dsr = read_until(b'R')\n"
+        "    os.write(1, b'\\x1b[c')\n"
+        "    da1 = read_until(b'c')\n"
+        "    os.write(1, b'\\x1b[4;1HDSR=' + dsr.replace(b'\\x1b', b'ESC') + b' DA=' + da1.replace(b'\\x1b', b'ESC'))\n"
+        "    os.write(1, b'\\x1b[?1049h\\x1b[?25l\\x1b[1;1HALT SCREEN')\n"
+        "    while os.read(fd, 1) != b'q': pass\n"
+        "    os.write(1, b'\\x1b[?1049l\\x1b[?25h')\n"
+        "    while os.read(fd, 1) != b'x': pass\n"
+        "finally:\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+    )
+    r = run_psh(f'''
+        zmodload zsh/zselect || exit 98
+        pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+        pshd_submit -p 6x40 --vterm -t 8000 -- python3 -c {shlex.quote(tui_py)} || exit 2
+        jid=$REPLY
+
+        # Wait up to 2s for ALT SCREEN to render (proves DSR & DA1 auto-replies did not hang!)
+        integer ready=0
+        for _ in {{1..40}}; do
+            pshd_pty_screen "$jid" || exit 3
+            if [[ $PSHD_VTERM_ALT == 1 && "${{reply[1]}}" == "ALT SCREEN" ]]; then
+                ready=1
+                break
+            fi
+            zselect -t 5
+        done
+        (( ready == 1 )) || {{ print -r -- "NOT_READY alt=$PSHD_VTERM_ALT r1=[${{reply[1]}}] full=[$REPLY]"; exit 4; }}
+        (( PSHD_VTERM_ROWS == 6 && PSHD_VTERM_COLS == 40 && PSHD_VTERM_CURSOR_VISIBLE == 0 )) || exit 5
+        [[ "$PSHD_VTERM_TITLE" == "Demo TUI" ]] || exit 6
+
+        # Dirty tracking: first -d returns dirty rows and clears, second -d is empty
+        pshd_pty_screen -d "$jid" || exit 7
+        [[ -n "$PSHD_VTERM_DIRTY" ]] || exit 8
+        pshd_pty_screen -d "$jid" || exit 9
+        [[ -z "$PSHD_VTERM_DIRTY" ]] || exit 10
+
+        # Dynamic resize marks all rows dirty and updates dimensions
+        pshd_resize "$jid" 8 50 || exit 11
+        pshd_pty_screen "$jid" || exit 12
+        (( PSHD_VTERM_ROWS == 8 && PSHD_VTERM_COLS == 50 )) || exit 13
+
+        # Leave alt screen and verify primary screen (UTF-8 wide char, 24-bit SGR, DSR/DA1)
+        pshd_send "$jid" "q" || exit 14
+        integer back=0
+        for _ in {{1..40}}; do
+            pshd_pty_screen "$jid" || exit 15
+            if [[ $PSHD_VTERM_ALT == 0 && $PSHD_VTERM_CURSOR_VISIBLE == 1 ]]; then
+                back=1
+                break
+            fi
+            zselect -t 5
+        done
+        (( back == 1 )) || exit 16
+        [[ "${{reply[3]}}" == "    Hello 🌍" ]] || {{ print -r -- "BAD_R3=[${{reply[3]}}]"; exit 17; }}
+        [[ "${{reply[4]}}" == *"DSR=ESC[3;13R"* && "${{reply[4]}}" == *"DA=ESC[?1;2c"* ]] || {{ print -r -- "BAD_R4=[${{reply[4]}}]"; exit 18; }}
+
+        # Verify ANSI color snapshot (-a) preserves 24-bit RGB & bold SGR
+        pshd_pty_screen -a "$jid" || exit 19
+        [[ "${{reply[3]}}" == *$'\\x1b[0;1;38;2;255;128;0mHello 🌍\\x1b[0m'* ]] || {{ print -r -- "BAD_ANSI=[${{reply[3]}}]"; exit 20; }}
+
+        pshd_send "$jid" "x" || exit 21
+        pshd_wait "$jid" -t 5000 || exit 22
+        (( PSHD_EXIT == 0 )) || exit 23
+        print -r -- "R164_VTERM_OK"
+        pshd_close
+    ''')
+    assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+    assert "R164_VTERM_OK" in r.stdout, r.stdout
+
+
+def test_recursive_watch_and_native_search():
+    """Round 165: Recursive inotify watcher (-R, --ignore, dynamic new subdir auto-watch)
+    and native directory walker + fast literal / lazy-dlopen PCRE2 regex search (pshd_search)."""
+    with tempfile.TemporaryDirectory(prefix="pshd-r165-") as td:
+        os.makedirs(os.path.join(td, "a", "b"))
+        os.makedirs(os.path.join(td, "ignored_dir"))
+        os.makedirs(os.path.join(td, "build"))
+        os.makedirs(os.path.join(td, ".git"))
+        with open(os.path.join(td, ".gitignore"), "w") as f:
+            f.write("*.log\n!keep.log\nbuild/\n")
+        with open(os.path.join(td, "a", "b", "code.c"), "w") as f:
+            f.write("int main() {\n    return NEEDLE_foo42_bar;\n}\n")
+        with open(os.path.join(td, "a", "notes.txt"), "w") as f:
+            f.write("hello needle_FOO99_BAR world\n")
+        with open(os.path.join(td, "skip.log"), "w") as f:
+            f.write("NEEDLE in ignored log\n")
+        with open(os.path.join(td, "keep.log"), "w") as f:
+            f.write("NEEDLE in negated keep.log\n")
+        with open(os.path.join(td, "build", "gen.c"), "w") as f:
+            f.write("NEEDLE in build dir\n")
+        with open(os.path.join(td, ".git", "HEAD"), "w") as f:
+            f.write("NEEDLE in .git\n")
+        with open(os.path.join(td, "bin.dat"), "wb") as f:
+            f.write(b"NEEDLE\x00binary_payload\n")
+
+        r = run_psh(f'''
+            zmodload zsh/zselect || exit 98
+            pshd_open "$PSHD_BIN" "$BUILD_ID" || exit 1
+
+            # 1. Recursive watch (-R --ignore ignored_dir)
+            pshd_watch -R --ignore "ignored_dir" "{td}" || exit 2
+            wid=$REPLY
+
+            # Write into ignored_dir (must be ignored) and existing nested subdir a/b
+            print "skip" > "{td}/ignored_dir/x.txt"
+            print "v2" >> "{td}/a/b/code.c"
+            integer saw_nested=0
+            for _ in {{1..20}}; do
+                pshd_poll -I "$wid" -t 500 || break
+                [[ "$PSHD_WATCH_NAME" == *ignored_dir* ]] && exit 3
+                if [[ "$PSHD_WATCH_NAME" == "a/b/code.c" ]]; then
+                    saw_nested=1
+                    break
+                fi
+            done
+            (( saw_nested == 1 )) || exit 4
+
+            # Dynamically create a brand-new subdir and write inside it!
+            mkdir -p "{td}/fresh/deep"
+            zselect -t 5
+            print "hello" > "{td}/fresh/deep/newfile.txt"
+            integer saw_fresh=0
+            for _ in {{1..20}}; do
+                pshd_poll -I "$wid" -t 500 || break
+                if [[ "$PSHD_WATCH_NAME" == "fresh/deep/newfile.txt" ]]; then
+                    saw_fresh=1
+                    break
+                fi
+            done
+            (( saw_fresh == 1 )) || exit 5
+            pshd_unwatch "$wid" || exit 6
+
+            # 2. Verify libpcre2 is NOT mapped before -r is used (lazy dlopen!)
+            if grep -q "pcre2" "/proc/$PSHD_PID/maps" 2>/dev/null; then
+                print -r -- "PCRE2_EAGERLY_LOADED"
+                exit 7
+            fi
+
+            # 3. Native file-list mode (respects .gitignore + !keep.log + skips .git)
+            pshd_search --ignore "ignored_dir,fresh" "{td}" || exit 8
+            local joined="${{(j:|:)reply}}"
+            [[ "$joined" == *"a/b/code.c"* && "$joined" == *"keep.log"* ]] || {{ print -r -- "BAD_LIST=$joined"; exit 9; }}
+            [[ "$joined" != *"skip.log"* && "$joined" != *"build/gen.c"* && "$joined" != *".git"* ]] || {{ print -r -- "GITIGNORE_LEAK=$joined"; exit 10; }}
+
+            # 4. Literal content search (skips binary bin.dat & ignored files)
+            pshd_search --ignore "ignored_dir,fresh" "{td}" "NEEDLE" || exit 11
+            (( PSHD_SEARCH_MATCHES == 2 )) || {{ print -r -- "BAD_LIT=$PSHD_SEARCH_MATCHES: ${{reply[*]}}"; exit 12; }}
+
+            # 5. Case-insensitive + glob (-i -g "*.c")
+            pshd_search -i -g "*.c" --ignore "ignored_dir,fresh" "{td}" "needle" || exit 13
+            (( PSHD_SEARCH_MATCHES == 1 )) || exit 14
+            [[ "${{reply[1]}}" == "a/b/code.c:2:"* ]] || {{ print -r -- "BAD_GLOB=${{reply[1]}}"; exit 15; }}
+
+            # 6. Files-only (-l -i)
+            pshd_search -l -i --ignore "ignored_dir,fresh" "{td}" "needle" || exit 16
+            (( PSHD_SEARCH_MATCHES == 3 )) || {{ print -r -- "BAD_L=$PSHD_SEARCH_MATCHES: ${{reply[*]}}"; exit 17; }}
+
+            # 7. PCRE2 regex (-r -i) — lazy-dlopens libpcre2-8.so.0 on demand
+            pshd_search -r -i --ignore "ignored_dir,fresh" "{td}" "foo[0-9]+_bar" || exit 18
+            (( PSHD_SEARCH_MATCHES == 2 )) || {{ print -r -- "BAD_RE=$PSHD_SEARCH_MATCHES: ${{reply[*]}}"; exit 19; }}
+
+            # 8. Zero matches returns exit 1 cleanly with empty PSHD_ERROR
+            if pshd_search "{td}" "ZZZ_NO_MATCH_999"; then exit 20; fi
+            (( PSHD_SEARCH_MATCHES == 0 )) && [[ -z "$PSHD_ERROR" ]] || exit 21
+
+            print -r -- "R165_ALL_OK"
+            pshd_close
+        ''')
+        assert r.returncode == 0, f"rc={r.returncode} err={r.stderr} out={r.stdout}"
+        assert "R165_ALL_OK" in r.stdout, r.stdout
+
+
 def main():
     tests = [
         test_handshake_and_basic,
@@ -2094,6 +2573,10 @@ def main():
         test_rusage_batch_poll_and_vfork_edge_cases,
         test_v5_demux_cancel_drain_clean_env_stdin_nul_content_length,
         test_v5_http_sse_proxy_memfd_and_tcp_http_server,
+        test_kv_pubsub_and_lease_locks,
+        test_job_dags_pools_and_linux_sandbox,
+        test_vterm_headless_pty_screen_and_auto_reply,
+        test_recursive_watch_and_native_search,
     ]
     for fn in tests:
         t0 = time.monotonic()

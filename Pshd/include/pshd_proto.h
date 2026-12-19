@@ -29,6 +29,8 @@
 #define PSHD_MAX_ENV_LEN     (32u * 1024u)
 #define PSHD_MAX_SLOT_LEN    63u
 #define PSHD_MAX_TAG_LEN     255u
+#define PSHD_MAX_DEPS        16u
+#define PSHD_MAX_LANDLOCK    32u
 #define PSHD_MAX_CWD_LEN     4095u
 #define PSHD_MAX_SOCK_PATH   255u
 #define PSHD_MAX_UNIX_PATH   107u
@@ -104,6 +106,62 @@ enum pshd_msg_type {
     PSHD_MSG_WS_OPENED    = 53,  /* [u32 ws_id] */
     PSHD_MSG_WS_MSG       = 54,  /* [u32 ws_id][u32 ws_flags][u32 len][bytes] */
     PSHD_MSG_WS_CLOSED    = 55,  /* [u32 ws_id][u32 close_code][u32 err_len][err] */
+
+    /* Cross-client Reactive KV, Pub/Sub Event Bus, and Lease-Scoped Locks */
+    PSHD_MSG_KV_OP        = 60,  /* [u32 op][u32 ttl_ms][u32 klen][k][u32 vlen][v][u32 elen][exp] */
+    PSHD_MSG_KV_RESP      = 61,  /* [u32 status][u64 ver][u32 vlen][val] */
+    PSHD_MSG_PUB          = 62,  /* [u32 tlen][topic][u32 plen][payload] */
+    PSHD_MSG_SUB          = 63,  /* [u32 tlen][pattern] */
+    PSHD_MSG_UNSUB        = 64,  /* [u32 sub_id] */
+    PSHD_MSG_PUB_EV       = 65,  /* [u32 sub_id][u32 tlen][topic][u32 plen][payload] */
+    PSHD_MSG_LOCK_OP      = 66,  /* [u32 op][u32 timeout_ms][u32 nlen][name] */
+    PSHD_MSG_LOCK_RESP    = 67,  /* [u32 status][u32 lock_id] */
+
+    /* Headless VT100/ANSI PTY Screen Buffer */
+    PSHD_MSG_PTY_SCREEN      = 68, /* [u32 job_id][u32 req_flags] */
+    PSHD_MSG_PTY_SCREEN_RESP = 69, /* [u32 jid][u16 r][u16 c][u16 cr][u16 cc][u32 fl][u32 tl][t][u32 dl][d][u32 bl][rows\0...] */
+
+    /* Native Directory Walker & Fast Content Search */
+    PSHD_MSG_SEARCH          = 70,
+    PSHD_MSG_SEARCH_RESP     = 71, /* [u32 matches][u32 files][u32 flags][u32 dlen][records\0...] */
+};
+
+enum pshd_vterm_flags {
+    PSHD_VTERM_F_ANSI  = 1u << 0,
+    PSHD_VTERM_F_DIRTY = 1u << 1,
+};
+
+enum pshd_watch_flags {
+    PSHD_WATCH_RECURSIVE = 1u << 0,
+    PSHD_WATCH_HAS_IGN   = 1u << 1,
+};
+
+enum pshd_search_flags {
+    PSHD_SEARCH_REGEX        = 1u << 0,
+    PSHD_SEARCH_ICASE        = 1u << 1,
+    PSHD_SEARCH_FILES_ONLY   = 1u << 2,
+    PSHD_SEARCH_HIDDEN       = 1u << 3,
+    PSHD_SEARCH_NO_GITIGNORE = 1u << 4,
+};
+
+enum pshd_kv_op {
+    PSHD_KV_GET  = 1,
+    PSHD_KV_SET  = 2,
+    PSHD_KV_DEL  = 3,
+    PSHD_KV_CAS  = 4,
+    PSHD_KV_KEYS = 5,
+};
+
+enum pshd_lock_op {
+    PSHD_LOCK_ACQUIRE = 1,
+    PSHD_LOCK_TRY     = 2,
+    PSHD_LOCK_RELEASE = 3,
+};
+
+enum pshd_landlock_mode {
+    PSHD_LL_RO   = 1,
+    PSHD_LL_RW   = 2,
+    PSHD_LL_EXEC = 3,
 };
 
 /* Daemon capability bits reported in MSG_READY & STATS */
@@ -116,6 +174,8 @@ enum pshd_caps {
     PSHD_CAP_WS          = 1u << 5,
     PSHD_CAP_PIDFD       = 1u << 6,
     PSHD_CAP_MEMFD       = 1u << 7,
+    PSHD_CAP_LANDLOCK    = 1u << 8,
+    PSHD_CAP_SECCOMP     = 1u << 9,
 };
 
 /* Job / stream submission flags */
@@ -132,17 +192,22 @@ enum pshd_job_flags {
     PSHD_JOB_NUL_MODE        = 1u << 9,  /* Emit NUL-delimited records (trailing NUL stripped) */
     PSHD_JOB_CONTENT_LENGTH  = 1u << 10, /* Emit Content-Length: N\r\n\r\n<body> frames */
     PSHD_JOB_STDIN_MEMFD     = 1u << 11, /* Child stdin attached via SCM_RIGHTS memfd */
+    PSHD_JOB_HAS_EXT         = 1u << 12, /* Trailing DAG / concurrency pool / sandbox block */
+    PSHD_JOB_AFTER_OK        = 1u << 13, /* Cascade-cancel unless all --after deps exited 0 */
+    PSHD_JOB_NO_NET          = 1u << 14, /* Seccomp filter blocking AF_INET/AF_INET6/AF_PACKET */
+    PSHD_JOB_VTERM           = 1u << 15, /* Maintain headless VT100/ANSI PTY screen buffer */
 };
 
 /* Job / HTTP completion flags */
 enum pshd_done_flags {
-    PSHD_DONE_TIMED_OUT = 1u << 0,
-    PSHD_DONE_TRUNCATED = 1u << 1,
-    PSHD_DONE_CANCELLED = 1u << 2,
-    PSHD_DONE_SPAWN_ERR = 1u << 3,
-    PSHD_DONE_ERR_TRUNC = 1u << 4,
-    PSHD_DONE_HTTP_ERR  = 1u << 5,
-    PSHD_DONE_MEMFD     = 1u << 6, /* Output/body delivered zero-copy via SCM_RIGHTS memfd */
+    PSHD_DONE_TIMED_OUT  = 1u << 0,
+    PSHD_DONE_TRUNCATED  = 1u << 1,
+    PSHD_DONE_CANCELLED  = 1u << 2,
+    PSHD_DONE_SPAWN_ERR  = 1u << 3,
+    PSHD_DONE_ERR_TRUNC  = 1u << 4,
+    PSHD_DONE_HTTP_ERR   = 1u << 5,
+    PSHD_DONE_MEMFD      = 1u << 6, /* Output/body delivered zero-copy via SCM_RIGHTS memfd */
+    PSHD_DONE_DEP_FAILED = 1u << 7, /* Cascade-cancelled due to failed --after-ok dependency */
 };
 
 /* Socket flags */
@@ -342,6 +407,20 @@ typedef struct {
     uint32_t argc;
     const uint8_t *argv_ptrs[PSHD_MAX_ARGC];
     uint32_t argv_lens[PSHD_MAX_ARGC];
+    /* Optional extension fields (present when flags & PSHD_JOB_HAS_EXT) */
+    uint32_t pool_limit;
+    const uint8_t *pool;
+    uint32_t pool_len;
+    uint32_t dep_count;
+    uint32_t deps[PSHD_MAX_DEPS];
+    uint64_t rlimit_as;
+    uint32_t rlimit_cpu;
+    uint32_t rlimit_nofile;
+    uint32_t rlimit_nproc;
+    uint32_t landlock_count;
+    uint32_t landlock_modes[PSHD_MAX_LANDLOCK];
+    const uint8_t *landlock_ptrs[PSHD_MAX_LANDLOCK];
+    uint32_t landlock_lens[PSHD_MAX_LANDLOCK];
 } pshd_submit_spec_t;
 
 static inline int pshd_parse_submit(const uint8_t *pl, uint32_t plen, pshd_submit_spec_t *out) {
@@ -427,6 +506,56 @@ static inline int pshd_parse_submit(const uint8_t *pl, uint32_t plen, pshd_submi
         out->argv_ptrs[i] = pl + off;
         out->argv_lens[i] = alen;
         off += alen;
+    }
+
+    out->pool_limit = 0;
+    out->pool = NULL;
+    out->pool_len = 0;
+    out->dep_count = 0;
+    out->rlimit_as = 0;
+    out->rlimit_cpu = 0;
+    out->rlimit_nofile = 0;
+    out->rlimit_nproc = 0;
+    out->landlock_count = 0;
+
+    if (out->flags & PSHD_JOB_HAS_EXT) {
+        if (off + 8u > plen) return -1;
+        out->pool_limit = pshd_get_u32(pl + off); off += 4;
+        uint32_t pln = pshd_get_u32(pl + off); off += 4;
+        if (pln > PSHD_MAX_SLOT_LEN || pln > plen - off) return -1;
+        if (pshd_has_nul(pl + off, pln)) return -1;
+        out->pool = pl + off;
+        out->pool_len = pln;
+        off += pln;
+
+        if (off + 4u > plen) return -1;
+        uint32_t dc = pshd_get_u32(pl + off); off += 4;
+        if (dc > PSHD_MAX_DEPS || dc * 4u > plen - off) return -1;
+        out->dep_count = dc;
+        for (uint32_t i = 0; i < dc; i++) {
+            out->deps[i] = pshd_get_u32(pl + off); off += 4;
+        }
+
+        if (off + 24u > plen) return -1;
+        out->rlimit_as     = pshd_get_u64(pl + off); off += 8;
+        out->rlimit_cpu    = pshd_get_u32(pl + off); off += 4;
+        out->rlimit_nofile = pshd_get_u32(pl + off); off += 4;
+        out->rlimit_nproc  = pshd_get_u32(pl + off); off += 4;
+        uint32_t llc       = pshd_get_u32(pl + off); off += 4;
+        if (llc > PSHD_MAX_LANDLOCK) return -1;
+        out->landlock_count = llc;
+        for (uint32_t i = 0; i < llc; i++) {
+            if (off + 8u > plen) return -1;
+            uint32_t mode = pshd_get_u32(pl + off); off += 4;
+            uint32_t lp_len = pshd_get_u32(pl + off); off += 4;
+            if (mode < PSHD_LL_RO || mode > PSHD_LL_EXEC) return -1;
+            if (lp_len == 0 || lp_len > PSHD_MAX_CWD_LEN || lp_len > plen - off) return -1;
+            if (pshd_has_nul(pl + off, lp_len)) return -1;
+            out->landlock_modes[i] = mode;
+            out->landlock_ptrs[i] = pl + off;
+            out->landlock_lens[i] = lp_len;
+            off += lp_len;
+        }
     }
 
     if (off != plen) return -1;
@@ -616,12 +745,14 @@ static inline int pshd_parse_timer(const uint8_t *pl, uint32_t plen, pshd_timer_
     return 0;
 }
 
-/* Watch add spec: [u32 flags][u32 debounce_ms][u32 path_len][path] */
+/* Watch add spec: [u32 flags][u32 debounce_ms][u32 path_len][path]([u32 ign_len][ign]) */
 typedef struct {
     uint32_t flags;
     uint32_t debounce_ms;
     const uint8_t *path;
     uint32_t path_len;
+    const uint8_t *ignore;
+    uint32_t ignore_len;
 } pshd_watch_spec_t;
 
 static inline int pshd_parse_watch(const uint8_t *pl, uint32_t plen, pshd_watch_spec_t *out) {
@@ -629,10 +760,23 @@ static inline int pshd_parse_watch(const uint8_t *pl, uint32_t plen, pshd_watch_
     out->flags       = pshd_get_u32(pl + 0);
     out->debounce_ms = pshd_get_u32(pl + 4);
     uint32_t pathl   = pshd_get_u32(pl + 8);
-    if (pathl == 0 || pathl > PSHD_MAX_CWD_LEN || 12u + pathl != plen) return -1;
+    if (pathl == 0 || pathl > PSHD_MAX_CWD_LEN || pathl > plen - 12u) return -1;
     if (pshd_has_nul(pl + 12, pathl)) return -1;
     out->path = pl + 12;
     out->path_len = pathl;
+    out->ignore = NULL;
+    out->ignore_len = 0;
+    uint32_t off = 12u + pathl;
+    if (out->flags & PSHD_WATCH_HAS_IGN) {
+        if (off + 4u > plen) return -1;
+        uint32_t ilen = pshd_get_u32(pl + off); off += 4;
+        if (ilen > 1024u || ilen > plen - off) return -1;
+        if (pshd_has_nul(pl + off, ilen)) return -1;
+        out->ignore = pl + off;
+        out->ignore_len = ilen;
+        off += ilen;
+    }
+    if (off != plen) return -1;
     return 0;
 }
 

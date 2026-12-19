@@ -10,11 +10,14 @@
 
 #include "pshd_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -36,18 +39,35 @@ typedef struct {
     uint32_t tag_len;
 } timer_ent_t;
 
+#define WATCH_MAX_SUBS    4096
+#define WATCH_MAX_DEPTH   64
+#define WATCH_MAX_IGNORES 32
+
+typedef struct {
+    int wd;
+    char *rel;
+    uint32_t rlen;
+} watch_sub_t;
+
 typedef struct {
     int owner;
     uint32_t id;
     int wd;
+    int recursive;
     uint32_t debounce_ms;
     char *path;
     uint32_t path_len;
 
+    watch_sub_t *subs;
+    int subs_len;
+    int subs_cap;
+    char *ignores[WATCH_MAX_IGNORES];
+    int n_ignores;
+
     int pending;
     uint32_t pending_mask;
     int64_t flush_at_ms;
-    char pending_name[256];
+    char pending_name[512];
     uint32_t pending_name_len;
 } watch_ent_t;
 
@@ -250,6 +270,116 @@ static int alloc_watch_slot(void) {
     return idx;
 }
 
+#if defined(__linux__)
+static int watch_wd_used_elsewhere(int wd) {
+    for (int i = 0; i < watches_cap; i++) {
+        watch_ent_t *o = watches[i];
+        if (!o) continue;
+        if (o->wd == wd) return 1;
+        for (int k = 0; k < o->subs_len; k++) {
+            if (o->subs[k].wd == wd) return 1;
+        }
+    }
+    return 0;
+}
+
+static int watch_is_ignored(const watch_ent_t *w, const char *name) {
+    for (int i = 0; i < w->n_ignores; i++) {
+        if (strcmp(w->ignores[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static const uint32_t WATCH_IMASK =
+    IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE |
+    IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB |
+    IN_DELETE_SELF | IN_MOVE_SELF;
+
+static void watch_add_sub_entry(watch_ent_t *w, int wd, const char *rel, size_t rlen) {
+    for (int k = 0; k < w->subs_len; k++) {
+        if (w->subs[k].wd == wd) return;
+    }
+    if (w->subs_len >= WATCH_MAX_SUBS) return;
+    if (w->subs_len >= w->subs_cap) {
+        int nc = w->subs_cap ? w->subs_cap * 2 : 16;
+        if (nc > WATCH_MAX_SUBS) nc = WATCH_MAX_SUBS;
+        watch_sub_t *ns = (watch_sub_t *)realloc(w->subs, (size_t)nc * sizeof(*ns));
+        if (!ns) return;
+        w->subs = ns;
+        w->subs_cap = nc;
+    }
+    char *rcopy = (char *)malloc(rlen + 1u);
+    if (!rcopy) return;
+    if (rlen > 0) memcpy(rcopy, rel, rlen);
+    rcopy[rlen] = '\0';
+    w->subs[w->subs_len].wd = wd;
+    w->subs[w->subs_len].rel = rcopy;
+    w->subs[w->subs_len].rlen = (uint32_t)rlen;
+    w->subs_len++;
+}
+
+static void watch_walk_dir(watch_ent_t *w, int dirfd, const char *rel, size_t rlen, int depth) {
+    if (depth > WATCH_MAX_DEPTH || w->subs_len >= WATCH_MAX_SUBS) return;
+    int dupfd = dup(dirfd);
+    if (dupfd < 0) return;
+    pshd_set_cloexec(dupfd);
+    DIR *d = fdopendir(dupfd);
+    if (!d) { close(dupfd); return; }
+
+    struct dirent *de;
+    char child_rel[PSHD_MAX_CWD_LEN + 2];
+    char full_path[PSHD_MAX_CWD_LEN + 2];
+
+    while (w->subs_len < WATCH_MAX_SUBS && (de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
+            continue;
+        if (watch_is_ignored(w, name)) continue;
+
+        int is_dir = 0;
+#ifdef DT_DIR
+        if (de->d_type == DT_DIR) is_dir = 1;
+        else if (de->d_type == DT_LNK || de->d_type == DT_REG) continue;
+        else
+#endif
+        {
+            struct stat st;
+            if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
+            is_dir = S_ISDIR(st.st_mode);
+        }
+        if (!is_dir) continue;
+
+        size_t nlen = strlen(name);
+        size_t clen;
+        if (rlen == 0) {
+            if (nlen >= sizeof(child_rel)) continue;
+            memcpy(child_rel, name, nlen + 1u);
+            clen = nlen;
+        } else {
+            if (rlen + 1u + nlen >= sizeof(child_rel)) continue;
+            memcpy(child_rel, rel, rlen);
+            child_rel[rlen] = '/';
+            memcpy(child_rel + rlen + 1u, name, nlen + 1u);
+            clen = rlen + 1u + nlen;
+        }
+        if (w->path_len + 1u + clen >= sizeof(full_path)) continue;
+        memcpy(full_path, w->path, w->path_len);
+        full_path[w->path_len] = '/';
+        memcpy(full_path + w->path_len + 1u, child_rel, clen + 1u);
+
+        int subfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (subfd < 0) continue;
+        int swd = inotify_add_watch(inotify_fd, full_path, WATCH_IMASK);
+        if (swd >= 0) {
+            watch_add_sub_entry(w, swd, child_rel, clen);
+            watch_walk_dir(w, subfd, child_rel, clen, depth + 1);
+        }
+        close(subfd);
+    }
+    closedir(d);
+}
+#endif
+
 static void free_watch_slot(int idx) {
     if (idx < 0 || idx >= watches_cap || !watches[idx]) return;
     watch_ent_t *w = watches[idx];
@@ -257,15 +387,21 @@ static void free_watch_slot(int idx) {
     watches[idx] = NULL;
     if (watches_count > 0) watches_count--;
 #if defined(__linux__)
-    int wd = w->wd;
-    if (inotify_fd >= 0 && wd >= 0) {
-        int shared = 0;
-        for (int i = 0; i < watches_cap; i++) {
-            if (watches[i] && watches[i]->wd == wd) { shared = 1; break; }
+    if (inotify_fd >= 0) {
+        if (w->recursive) {
+            for (int k = 0; k < w->subs_len; k++) {
+                int swd = w->subs[k].wd;
+                if (swd >= 0 && !watch_wd_used_elsewhere(swd))
+                    inotify_rm_watch(inotify_fd, swd);
+            }
+        } else if (w->wd >= 0 && !watch_wd_used_elsewhere(w->wd)) {
+            inotify_rm_watch(inotify_fd, w->wd);
         }
-        if (!shared) inotify_rm_watch(inotify_fd, wd);
     }
 #endif
+    for (int k = 0; k < w->subs_len; k++) free(w->subs[k].rel);
+    free(w->subs);
+    for (int i = 0; i < w->n_ignores; i++) free(w->ignores[i]);
     free(w->path);
     free(w);
 }
@@ -318,10 +454,7 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
     memcpy(path, sp.path, sp.path_len);
     path[sp.path_len] = '\0';
 
-    uint32_t imask = IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE |
-                     IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB |
-                     IN_DELETE_SELF | IN_MOVE_SELF;
-    int wd = inotify_add_watch(inotify_fd, path, imask);
+    int wd = inotify_add_watch(inotify_fd, path, WATCH_IMASK);
     if (wd < 0) {
         const char *msg = strerror(errno);
         free(path);
@@ -331,11 +464,7 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
 
     watch_ent_t *w = (watch_ent_t *)calloc(1, sizeof(*w));
     if (!w) {
-        int still_used = 0;
-        for (int i = 0; i < watches_cap; i++) {
-            if (watches[i] && watches[i]->wd == wd) { still_used = 1; break; }
-        }
-        if (!still_used) inotify_rm_watch(inotify_fd, wd);
+        if (!watch_wd_used_elsewhere(wd)) inotify_rm_watch(inotify_fd, wd);
         free(path);
         pshd_client_push_frame(ci, PSHD_MSG_ERROR, req_id, "oom", 3);
         return;
@@ -343,9 +472,38 @@ void pshd_watch_handle_add(int ci, uint32_t req_id, const uint8_t *pl, uint32_t 
     w->owner = ci;
     w->id = pshd_alloc_id();
     w->wd = wd;
+    w->recursive = (sp.flags & PSHD_WATCH_RECURSIVE) != 0;
     w->debounce_ms = sp.debounce_ms;
     w->path = path;
     w->path_len = sp.path_len;
+
+    if (sp.ignore_len > 0 && sp.ignore) {
+        uint32_t pos = 0;
+        while (pos < sp.ignore_len && w->n_ignores < WATCH_MAX_IGNORES) {
+            uint32_t start = pos;
+            while (pos < sp.ignore_len && sp.ignore[pos] != ',') pos++;
+            uint32_t seg = pos - start;
+            if (seg > 0) {
+                char *s = (char *)malloc(seg + 1u);
+                if (s) {
+                    memcpy(s, sp.ignore + start, seg);
+                    s[seg] = '\0';
+                    w->ignores[w->n_ignores++] = s;
+                }
+            }
+            if (pos < sp.ignore_len && sp.ignore[pos] == ',') pos++;
+        }
+    }
+
+    if (w->recursive) {
+        watch_add_sub_entry(w, wd, "", 0);
+        int rfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (rfd >= 0) {
+            watch_walk_dir(w, rfd, "", 0, 0);
+            close(rfd);
+        }
+    }
+
     watches[slot] = w;
     watches_count++;
 
@@ -476,7 +634,21 @@ void pshd_tw_on_io(int64_t now) {
             if (off + step > (size_t)len) break;
             off += step;
 
-            if (ev->mask & IN_IGNORED) continue;
+            if (ev->mask & IN_IGNORED) {
+                for (int i = 0; i < watches_cap; i++) {
+                    watch_ent_t *w = watches[i];
+                    if (!w || !w->recursive) continue;
+                    for (int k = 1; k < w->subs_len; k++) {
+                        if (w->subs[k].wd == ev->wd) {
+                            free(w->subs[k].rel);
+                            w->subs[k] = w->subs[w->subs_len - 1];
+                            w->subs_len--;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             uint32_t pm = 0;
             if (ev->mask & (IN_MODIFY | IN_CLOSE_WRITE)) pm |= PSHD_WATCH_MODIFY;
             if (ev->mask & IN_CREATE)                    pm |= PSHD_WATCH_CREATE;
@@ -491,7 +663,56 @@ void pshd_tw_on_io(int64_t now) {
 
             for (int i = 0; i < watches_cap; i++) {
                 watch_ent_t *w = watches[i];
-                if (!w || w->wd != ev->wd) continue;
+                if (!w) continue;
+                const char *ev_name = name;
+                uint32_t ev_nlen = nlen;
+                char rel_buf[PSHD_MAX_CWD_LEN + 2];
+
+                if (w->recursive) {
+                    int found = -1;
+                    for (int k = 0; k < w->subs_len; k++) {
+                        if (w->subs[k].wd == ev->wd) { found = k; break; }
+                    }
+                    if (found < 0) continue;
+                    if (nlen > 0 && watch_is_ignored(w, name)) continue;
+                    if (w->subs[found].rlen > 0) {
+                        if (nlen > 0) {
+                            size_t tl = (size_t)w->subs[found].rlen + 1u + (size_t)nlen;
+                            if (tl < sizeof(rel_buf)) {
+                                memcpy(rel_buf, w->subs[found].rel, w->subs[found].rlen);
+                                rel_buf[w->subs[found].rlen] = '/';
+                                memcpy(rel_buf + w->subs[found].rlen + 1u, name, nlen);
+                                rel_buf[tl] = '\0';
+                                ev_name = rel_buf;
+                                ev_nlen = (uint32_t)tl;
+                            }
+                        } else {
+                            ev_name = w->subs[found].rel;
+                            ev_nlen = w->subs[found].rlen;
+                        }
+                    }
+                    if ((ev->mask & IN_ISDIR) && (ev->mask & (IN_CREATE | IN_MOVED_TO)) && ev_nlen > 0) {
+                        char full_sub[PSHD_MAX_CWD_LEN + 2];
+                        if (w->path_len + 1u + ev_nlen < sizeof(full_sub)) {
+                            memcpy(full_sub, w->path, w->path_len);
+                            full_sub[w->path_len] = '/';
+                            memcpy(full_sub + w->path_len + 1u, ev_name, ev_nlen);
+                            full_sub[w->path_len + 1u + ev_nlen] = '\0';
+                            int swd = inotify_add_watch(inotify_fd, full_sub, WATCH_IMASK);
+                            if (swd >= 0) {
+                                watch_add_sub_entry(w, swd, ev_name, ev_nlen);
+                                int sfd = open(full_sub, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                                if (sfd >= 0) {
+                                    watch_walk_dir(w, sfd, ev_name, ev_nlen, 1);
+                                    close(sfd);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (w->wd != ev->wd) continue;
+                }
+
                 if (w->debounce_ms > 0) {
                     if (!w->pending) {
                         w->pending = 1;
@@ -499,14 +720,14 @@ void pshd_tw_on_io(int64_t now) {
                     }
                     w->pending_mask |= pm;
                     w->flush_at_ms = now + (int64_t)w->debounce_ms;
-                    if (nlen > 0) {
-                        uint32_t c = nlen < sizeof(w->pending_name) - 1 ? nlen : (uint32_t)(sizeof(w->pending_name) - 1);
-                        memcpy(w->pending_name, name, c);
+                    if (ev_nlen > 0) {
+                        uint32_t c = ev_nlen < sizeof(w->pending_name) - 1 ? ev_nlen : (uint32_t)(sizeof(w->pending_name) - 1);
+                        memcpy(w->pending_name, ev_name, c);
                         w->pending_name[c] = '\0';
                         w->pending_name_len = c;
                     }
                 } else {
-                    emit_watch_ev(w, pm, name, nlen);
+                    emit_watch_ev(w, pm, ev_name, ev_nlen);
                 }
             }
         }

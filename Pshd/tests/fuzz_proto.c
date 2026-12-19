@@ -98,6 +98,24 @@ static size_t build_valid_submit(uint8_t *buf) {
     return off;
 }
 
+static size_t build_valid_submit_ext(uint8_t *buf) {
+    size_t off = build_valid_submit(buf);
+    pshd_put_u32(buf + 0, PSHD_JOB_HAS_EXT | PSHD_JOB_AFTER_OK | PSHD_JOB_NO_NET);
+    pshd_put_u32(buf + off, 2); off += 4; /* pool_limit */
+    pshd_put_u32(buf + off, 5); off += 4; memcpy(buf + off, "build", 5); off += 5;
+    pshd_put_u32(buf + off, 2); off += 4; /* dep_count */
+    pshd_put_u32(buf + off, 1); off += 4;
+    pshd_put_u32(buf + off, 2); off += 4;
+    pshd_put_u64(buf + off, 67108864ULL); off += 8; /* rlimit_as */
+    pshd_put_u32(buf + off, 5); off += 4;           /* rlimit_cpu */
+    pshd_put_u32(buf + off, 64); off += 4;          /* rlimit_nofile */
+    pshd_put_u32(buf + off, 16); off += 4;          /* rlimit_nproc */
+    pshd_put_u32(buf + off, 1); off += 4;           /* landlock_count */
+    pshd_put_u32(buf + off, PSHD_LL_RO); off += 4;
+    pshd_put_u32(buf + off, 4); off += 4; memcpy(buf + off, "/tmp", 4); off += 4;
+    return off;
+}
+
 static size_t build_valid_sock(uint8_t *buf) {
     size_t off = 0;
     pshd_put_u32(buf + off, PSHD_SOCK_LINE_MODE); off += 4;
@@ -159,8 +177,9 @@ int main(int argc, char **argv) {
     unsigned long iters = argc > 1 ? strtoul(argv[1], NULL, 10) : 200000ul;
     test_utf8_ansi_properties();
 
-    uint8_t b_sub[512], b_sock[128], b_http[512], b_tmr[128], b_wat[128];
+    uint8_t b_sub[512], b_subx[512], b_sock[128], b_http[512], b_tmr[128], b_wat[128];
     size_t l_sub = build_valid_submit(b_sub);
+    size_t l_subx = build_valid_submit_ext(b_subx);
     size_t l_sock = build_valid_sock(b_sock);
     size_t l_http = build_valid_http(b_http);
     size_t l_tmr = build_valid_timer(b_tmr);
@@ -172,7 +191,8 @@ int main(int argc, char **argv) {
     pshd_timer_spec_t tsp;
     pshd_watch_spec_t wsp;
 
-    assert(pshd_parse_submit(b_sub, (uint32_t)l_sub, &sp) == 0 && sp.stdin_data_len == 5);
+    assert(pshd_parse_submit(b_sub, (uint32_t)l_sub, &sp) == 0 && sp.stdin_data_len == 5 && sp.dep_count == 0);
+    assert(pshd_parse_submit(b_subx, (uint32_t)l_subx, &sp) == 0 && sp.pool_limit == 2 && sp.dep_count == 2 && sp.landlock_count == 1);
     assert(pshd_parse_sock(b_sock, (uint32_t)l_sock, &ssp) == 0);
     assert(pshd_parse_http(b_http, (uint32_t)l_http, &hsp) == 0 && hsp.body_len == 9);
     assert(pshd_parse_timer(b_tmr, (uint32_t)l_tmr, &tsp) == 0);
@@ -193,6 +213,7 @@ int main(int argc, char **argv) {
     }
 
     for (size_t t = 0; t < l_sub; t++) assert(pshd_parse_submit(b_sub, (uint32_t)t, &sp) == -1);
+    for (size_t t = 0; t < l_subx; t++) assert(pshd_parse_submit(b_subx, (uint32_t)t, &sp) == -1);
     for (size_t t = 0; t < l_sock; t++) assert(pshd_parse_sock(b_sock, (uint32_t)t, &ssp) == -1);
     for (size_t t = 0; t < l_http; t++) assert(pshd_parse_http(b_http, (uint32_t)t, &hsp) == -1);
     for (size_t t = 0; t < l_tmr; t++) assert(pshd_parse_timer(b_tmr, (uint32_t)t, &tsp) == -1);
@@ -201,7 +222,7 @@ int main(int argc, char **argv) {
     uint8_t buf[2048];
     unsigned long accepted = 0;
     for (unsigned long i = 0; i < iters; i++) {
-        uint32_t mode = xorshift32() % 9;
+        uint32_t mode = xorshift32() % 10;
         size_t len = 0;
         if (mode == 0) {
             len = xorshift32() % sizeof(buf);
@@ -211,8 +232,9 @@ int main(int argc, char **argv) {
             if (pshd_parse_http(buf, (uint32_t)len, &hsp) == 0) accepted++;
             if (pshd_parse_timer(buf, (uint32_t)len, &tsp) == 0) accepted++;
             if (pshd_parse_watch(buf, (uint32_t)len, &wsp) == 0) accepted++;
-        } else if (mode == 1) {
-            len = l_sub; mutate_into(buf, b_sub, len);
+        } else if (mode == 1 || mode == 6) {
+            len = (mode == 1) ? l_sub : l_subx;
+            mutate_into(buf, (mode == 1) ? b_sub : b_subx, len);
             if (pshd_parse_submit(buf, (uint32_t)len, &sp) == 0) {
                 accepted++;
                 assert(sp.slot >= buf && sp.slot + sp.slot_len <= buf + len);
@@ -223,6 +245,10 @@ int main(int argc, char **argv) {
                 for (uint32_t a = 0; a < sp.argc; a++) {
                     assert(sp.argv_ptrs[a] >= buf && sp.argv_ptrs[a] + sp.argv_lens[a] <= buf + len);
                     assert(!pshd_has_nul(sp.argv_ptrs[a], sp.argv_lens[a]));
+                }
+                for (uint32_t ll = 0; ll < sp.landlock_count; ll++) {
+                    assert(sp.landlock_ptrs[ll] >= buf && sp.landlock_ptrs[ll] + sp.landlock_lens[ll] <= buf + len);
+                    assert(!pshd_has_nul(sp.landlock_ptrs[ll], sp.landlock_lens[ll]));
                 }
             }
         } else if (mode == 2) {

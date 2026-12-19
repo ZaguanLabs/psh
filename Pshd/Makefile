@@ -22,7 +22,7 @@ else
   HARDEN_EXE_LDFLAGS :=
 endif
 
-PSHD_SRCS := src/pshd.c src/pshd_io.c src/pshd_sock.c src/pshd_http.c src/pshd_watch.c
+PSHD_SRCS := src/pshd.c src/pshd_io.c src/pshd_sock.c src/pshd_http.c src/pshd_watch.c src/pshd_bus.c src/pshd_sandbox.c src/pshd_vterm.c src/pshd_search.c
 PSHD_HDRS := include/pshd_proto.h src/pshd_internal.h src/utf8_ansi.h
 
 .PHONY: all pshd module fuzz test clean

@@ -119,4 +119,40 @@ int  pshd_tw_next_timeout_ms(int64_t now);
 void pshd_tw_tick(int64_t now);
 void pshd_tw_on_io(int64_t now);
 
+/* Cross-client KV, Pub/Sub & lease-scoped locks (pshd_bus.c) */
+void pshd_bus_init(void);
+void pshd_bus_handle_kv(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_bus_handle_pub(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_bus_handle_sub(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_bus_handle_unsub(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_bus_handle_lock(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+int  pshd_bus_cancel(int ci, uint32_t id);
+int  pshd_bus_next_timeout_ms(int64_t now);
+void pshd_bus_tick(int64_t now);
+void pshd_bus_close_client(int ci);
+void pshd_bus_teardown_all(void);
+int  pshd_bus_kv_count(void);
+int  pshd_bus_sub_count(void);
+int  pshd_bus_lock_count(void);
+
+/* Unprivileged Linux sandboxing & extra rlimits (pshd_sandbox.c) */
+uint32_t pshd_sandbox_probe_caps(void);
+int      pshd_sandbox_needed(const pshd_submit_spec_t *sp);
+int      pshd_sandbox_apply(const pshd_submit_spec_t *sp);
+
+/* Headless VT100/ANSI PTY Screen Buffer (pshd_vterm.c) */
+typedef struct pshd_vterm pshd_vterm_t;
+typedef void (*pshd_vterm_reply_fn)(void *ctx, const uint8_t *data, size_t len);
+pshd_vterm_t *pshd_vterm_new(uint16_t rows, uint16_t cols);
+void          pshd_vterm_free(pshd_vterm_t *vt);
+void          pshd_vterm_resize(pshd_vterm_t *vt, uint16_t rows, uint16_t cols);
+void          pshd_vterm_feed(pshd_vterm_t *vt, const uint8_t *data, size_t len,
+                              pshd_vterm_reply_fn reply_cb, void *reply_ctx);
+void          pshd_vterm_push_screen(int ci, uint32_t req_id, uint32_t job_id,
+                                     pshd_vterm_t *vt, uint32_t req_flags);
+
+/* Native Directory Walker & Fast Content Search (pshd_search.c) */
+void pshd_search_handle(int ci, uint32_t req_id, const uint8_t *pl, uint32_t plen);
+void pshd_search_teardown(void);
+
 #endif /* PSHD_INTERNAL_H */
