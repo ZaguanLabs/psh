@@ -49,7 +49,8 @@ fallback) — achieving **8.78×** geometric-mean speedup over rc13 across all 1
 customer workloads (**2.22×–29.40×**; **8.23×** across all 18 customer + app
 benchmarks) and **57.32×** geometric-mean speedup over pristine Zsh 5.9.2
 (**20.90×–172.67×**; **50.77×** across all 18 benchmarks), with `chat-layout`
-and `coder-layout` up to **29.4×** faster than rc13 (**172.7×** vs Zsh) and
+and `coder-layout` up to **29.4×** faster than rc13 (**67.4×–78.5×** vs Zsh),
+`fetch-encode` **172.7×** faster than Zsh (**9.73×** vs rc13), and
 `zjson-encode-array` **19.25×** faster than rc13 (**64.0×** vs Zsh), while
 keeping `bin/psh` strictly **`libc.so.6`-only** with lazy JIT slab allocation
 and zero new compatibility departures.
