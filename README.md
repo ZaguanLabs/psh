@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc13**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0-rc14**, based on Zsh 5.9.2, is an experimental performance fork.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,16 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+rc14 delivers four compiler-grade execution waves (**Waves A, B, C1, and C2**):
+fast-path `emulate -L`/locals/substitutions, typed numeric array shadow views, a
+zero-dependency x86-64 hot-loop JIT, and a whole-function x86-64 Super-IR JIT
+(with `PSH_NO_JIT=1` fallback) — delivering **8.78×** geometric-mean speedup over
+rc13 across all 14 customer workloads (**2.22×–29.40×**; **8.23×** across all 18
+customer + app benchmarks) and **57.32×** over stock Zsh 5.9.2 (**20.90×–172.67×**;
+**50.77×** across all 18 benchmarks), while keeping `bin/psh` strictly
+`libc.so.6`-only with lazy JIT slab allocation and 100% unchanged Oh My Zsh
+compatibility. [rc14 release notes](Releases/1.0.0-rc14.md)
 
 rc13 fixes a critical regression introduced after rc10 in `psh/pshd`
 (`Src/Modules/psh_pshd.c`), where `cli_inf.pending_fd` was left zero-initialized
@@ -88,7 +98,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc13 (zsh 5.9.2)
+# psh 1.0.0-rc14 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

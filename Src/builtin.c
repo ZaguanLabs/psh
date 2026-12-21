@@ -2526,6 +2526,10 @@ typeset_single(char *cname, char *pname, Param pm, int func,
 	}
 	if (altpm->gsu.a != &stdarray_gsu)
 	    (void)altpm->gsu.a->getfn(altpm);
+	else {
+	    psh_slab_materialize(altpm);
+	    psh_num_arr_flush_and_drop(altpm);
+	}
 	tdp->joinchar = joinchar;
 	tdp->arrptr = &altpm->u.arr;
 
@@ -3245,13 +3249,15 @@ bin_functions(char *name, char **argv, Options ops, int func)
 	on |= PM_UNALIASED|PM_UNDEFINED;
     else if (OPT_PLUS(ops,'U'))
 	off |= PM_UNALIASED;
-    if (OPT_MINUS(ops,'t'))
+    if (OPT_MINUS(ops,'t')) {
 	on |= PM_TAGGED;
-    else if (OPT_PLUS(ops,'t'))
+	psh_any_traced_funcs = 1;
+    } else if (OPT_PLUS(ops,'t'))
 	off |= PM_TAGGED;
-    if (OPT_MINUS(ops,'T'))
+    if (OPT_MINUS(ops,'T')) {
 	on |= PM_TAGGED_LOCAL;
-    else if (OPT_PLUS(ops,'T'))
+	psh_any_traced_funcs = 1;
+    } else if (OPT_PLUS(ops,'T'))
 	off |= PM_TAGGED_LOCAL;
     if (OPT_MINUS(ops,'W'))
 	on |= PM_WARNNESTED;

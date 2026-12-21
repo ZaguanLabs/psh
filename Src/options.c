@@ -598,6 +598,9 @@ installemulation(int new_emulation, char *new_opts)
 }
 
 /**/
+int psh_any_traced_funcs;
+
+/**/
 void
 emulate(const char *zsh_name, int fully, int *new_emulation, char *new_opts)
 {
@@ -620,7 +623,7 @@ emulate(const char *zsh_name, int fully, int *new_emulation, char *new_opts)
 	*new_emulation |= EMULATE_FULLY;
     installemulation(*new_emulation, new_opts);
 
-    if (funcstack && funcstack->tp == FS_FUNC) {
+    if (psh_any_traced_funcs && funcstack && funcstack->tp == FS_FUNC) {
 	/*
 	 * We are inside a function.  Decide if it's traced.
 	 * Pedantic note: the function in the function table isn't
@@ -633,6 +636,76 @@ emulate(const char *zsh_name, int fully, int *new_emulation, char *new_opts)
 	    new_opts[XTRACE] = 1;
 	}
     }
+}
+
+/* Fast helper for execpline() IC: `emulate -L [-R] zsh/sh/ksh/csh`. */
+/**/
+void
+psh_fast_emulate_local(int mode_emul)
+{
+    psh_opts_cow_shield();
+    emulation = mode_emul;
+    installemulation(mode_emul, opts);
+    if (psh_any_traced_funcs && funcstack && funcstack->tp == FS_FUNC) {
+	Shfunc shf = (Shfunc)shfunctab->getnode(shfunctab, funcstack->name);
+	if (shf && (shf->node.flags & (PM_TAGGED|PM_TAGGED_LOCAL)))
+	    opts[XTRACE] = 1;
+    }
+    opts[LOCALOPTIONS] = opts[LOCALTRAPS] = opts[LOCALPATTERNS] = 1;
+    clearpatterndisables();
+}
+
+/* Check if an option number is a plain boolean option safe for direct
+ * execpline() IC application (no side-effect hooks in dosetopt). */
+/**/
+int
+psh_optno_is_simple(int optno)
+{
+    int a = optno < 0 ? -optno : optno;
+    if (a <= 0 || a >= OPT_SIZE)
+	return 0;
+    if (a == RESTRICTED || a == EXECOPT || a == INTERACTIVE ||
+	a == SHINSTDIN || a == SINGLECOMMAND || a == USEZLE ||
+	a == PRIVILEGED || a == MONITOR || a == EMACSMODE || a == VIMODE ||
+	a == SUNKEYBOARDHACK || a == BANGHIST || a == LOCALOPTIONS)
+	return 0;
+    return 1;
+}
+
+/* Fast helper for execpline() IC: apply pre-resolved option numbers
+ * (positive = set, negative = unset), with optional leading LOCALOPTIONS. */
+/**/
+void
+psh_fast_setopt_codes(const short *optnos, int nopts, int set_localopts)
+{
+    int i;
+    int old_mb = opts[MULTIBYTE];
+
+    if (set_localopts) {
+	psh_opts_cow_shield();
+	opts[LOCALOPTIONS] = 1;
+    } else {
+	psh_opts_cow_materialize();
+    }
+    for (i = 0; i < nopts; i++) {
+	int o = optnos[i];
+	if (o > 0)
+	    opts[o] = 1;
+	else
+	    opts[-o] = 0;
+    }
+    if (opts[MULTIBYTE] != old_mb)
+	psh_inittyptab_multibyte_only();
+}
+
+/* Return 1 iff optiontab is still unmodified standard table. */
+/**/
+int
+psh_optiontab_is_std(void)
+{
+    return (optiontab == orig_optiontab && !optiontab->scantab &&
+	    optiontab->nodes == orig_optiontab_nodes &&
+	    optiontab->ct == orig_optiontab_ct);
 }
 
 /* setopt, unsetopt */
@@ -675,8 +748,10 @@ bin_setopt(char *nam, char **args, UNUSED(Options ops), int isun)
 		    args++;
 		if (!*args) {
 		    zwarnnam(nam, "string expected after -o");
-		    if (opts[MULTIBYTE] != old_mb || opts[BANGHIST] != old_bh)
+		    if (opts[BANGHIST] != old_bh)
 			inittyptab();
+		    else if (opts[MULTIBYTE] != old_mb)
+			psh_inittyptab_multibyte_only();
 		    return 1;
 		}
 		if(!(optno = optlookup(*args))) {
@@ -744,8 +819,10 @@ bin_setopt(char *nam, char **args, UNUSED(Options ops), int isun)
 	    args++;
 	}
     }
-    if (opts[MULTIBYTE] != old_mb || opts[BANGHIST] != old_bh)
+    if (opts[BANGHIST] != old_bh)
 	inittyptab();
+    else if (opts[MULTIBYTE] != old_mb)
+	psh_inittyptab_multibyte_only();
     return retval;
 }
 

@@ -29,6 +29,7 @@
 
 #include "zsh.mdh"
 #include "exec.pro"
+#include "psh_fjit.h"
 #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
 #include <spawn.h>
 #define PSH_HAVE_POSIX_SPAWN 1
@@ -50,6 +51,8 @@ enum {
 struct funcsave {
     char *saved_opts;
     struct funcsave *prev_cow;
+    struct funcsave *saved_cow_chain;
+    char cow_shield;
     char saved_xtrace, saved_printexitvalue, saved_localoptions,
 	 saved_localloops, saved_warnnestedvar;
     char *argv0;
@@ -59,11 +62,51 @@ struct funcsave {
     int breaks, contflag, loops, emulation, noerrexit, oflags, restore_sticky;
     Emulation_options sticky;
     struct funcstack fstack;
+    char name_buf[64];
+    char file_buf[192];
 };
 typedef struct funcsave *Funcsave;
 
 /* Copy-on-write opts[] snapshot chain for active doshfunc() frames. */
 static struct funcsave *psh_opts_cow_head;
+static struct funcsave *psh_active_funcsave;
+
+#define PSH_OPTS_POOL_MAX 16
+static char *psh_opts_pool[PSH_OPTS_POOL_MAX];
+static int psh_opts_pool_count;
+
+static inline char *
+psh_opts_alloc(void)
+{
+    if (psh_opts_pool_count > 0)
+	return psh_opts_pool[--psh_opts_pool_count];
+    return (char *)zalloc(OPT_SIZE);
+}
+
+static inline void
+psh_opts_free(char *p)
+{
+    if (psh_opts_pool_count < PSH_OPTS_POOL_MAX)
+	psh_opts_pool[psh_opts_pool_count++] = p;
+    else
+	zfree(p, OPT_SIZE);
+}
+
+static void
+psh_opts_flush_chain_from(struct funcsave *fs, const char *src_opts)
+{
+    queue_signals();
+    while (fs) {
+	struct funcsave *prev = fs->prev_cow;
+	fs->prev_cow = NULL;
+	if (!fs->saved_opts) {
+	    fs->saved_opts = psh_opts_alloc();
+	    memcpy(fs->saved_opts, src_opts, OPT_SIZE);
+	}
+	fs = prev;
+    }
+    unqueue_signals();
+}
 
 #if defined(__GNUC__) || defined(__clang__)
 static __attribute__((cold, noinline)) void
@@ -72,21 +115,9 @@ static void
 #endif
 psh_opts_cow_flush(void)
 {
-    struct funcsave *fs;
-
-    queue_signals();
-    fs = psh_opts_cow_head;
+    struct funcsave *fs = psh_opts_cow_head;
     psh_opts_cow_head = NULL;
-    while (fs) {
-	struct funcsave *prev = fs->prev_cow;
-	fs->prev_cow = NULL;
-	if (!fs->saved_opts) {
-	    fs->saved_opts = (char *)zalloc(OPT_SIZE);
-	    memcpy(fs->saved_opts, opts, OPT_SIZE);
-	}
-	fs = prev;
-    }
-    unqueue_signals();
+    psh_opts_flush_chain_from(fs, opts);
 }
 
 /**/
@@ -95,6 +126,29 @@ psh_opts_cow_materialize(void)
 {
     if (psh_opts_cow_head)
 	psh_opts_cow_flush();
+}
+
+/* Snapshot only the innermost active function frame when entering a
+ * LOCALOPTIONS-scoped mutation (`emulate -L`, `setopt localoptions ...`).
+ * Outer frames stay parked in saved_cow_chain with zero copies if this frame
+ * restores opts on exit. */
+/**/
+void
+psh_opts_cow_shield(void)
+{
+    struct funcsave *fs = psh_active_funcsave;
+    if (fs && psh_opts_cow_head == fs && !fs->saved_opts) {
+	queue_signals();
+	fs->saved_cow_chain = fs->prev_cow;
+	fs->prev_cow = NULL;
+	psh_opts_cow_head = NULL;
+	fs->cow_shield = 1;
+	fs->saved_opts = psh_opts_alloc();
+	memcpy(fs->saved_opts, opts, OPT_SIZE);
+	unqueue_signals();
+    } else if (psh_opts_cow_head) {
+	psh_opts_cow_flush();
+    }
 }
 
 /* Pool of reusable 9-slot heap-allocated pparams vectors for 0..8-arg calls. */
@@ -1806,16 +1860,18 @@ static int esprefork, esglob = 1;
  * Allocated lazily so static .bss stays unchanged.  Invalidated via
  * psh_eprog_gen (Eprog frees) and psh_cmdtab_gen (shfunctab/builtintab
  * mutations). */
-#define PSH_CMD_IC_SIZE       512
-#define PSH_CMD_IC_MASK       (PSH_CMD_IC_SIZE - 1)
-#define PSH_CMD_IC_SHFUNC     (1u << 0)
-#define PSH_CMD_IC_BUILTIN    (1u << 1)
-#define PSH_CMD_IC_NO_TOKENS  (1u << 2)
-#define PSH_CMD_IC_FAST_RET   (1u << 3)
-#define PSH_CMD_IC_FAST_BRK   (1u << 4)
-#define PSH_CMD_IC_FAST_CONT  (1u << 5)
-#define PSH_CMD_IC_FAST_TRUE  (1u << 6)
-#define PSH_CMD_IC_FAST_FALSE (1u << 7)
+#define PSH_CMD_IC_SIZE        512
+#define PSH_CMD_IC_MASK        (PSH_CMD_IC_SIZE - 1)
+#define PSH_CMD_IC_SHFUNC      (1u << 0)
+#define PSH_CMD_IC_BUILTIN     (1u << 1)
+#define PSH_CMD_IC_NO_TOKENS   (1u << 2)
+#define PSH_CMD_IC_FAST_RET    (1u << 3)
+#define PSH_CMD_IC_FAST_BRK    (1u << 4)
+#define PSH_CMD_IC_FAST_CONT   (1u << 5)
+#define PSH_CMD_IC_FAST_TRUE   (1u << 6)
+#define PSH_CMD_IC_FAST_FALSE  (1u << 7)
+#define PSH_CMD_IC_FAST_EMUL   (1u << 8)
+#define PSH_CMD_IC_FAST_SETOPT (1u << 9)
 
 struct psh_cmd_ic {
     Wordcode pc;
@@ -1823,8 +1879,11 @@ struct psh_cmd_ic {
     unsigned long cmdtab_gen;
     HashNode hn;
     int fast_val;
-    unsigned char flags;
+    short fast_opts[4];
+    unsigned short flags;
     unsigned char local_mode; /* 1=scalar, 2=int, 3=array, 4=hash */
+    unsigned char n_fast_opts;
+    unsigned char fast_localopts;
 };
 
 static struct psh_cmd_ic *psh_cmd_ic;
@@ -2120,7 +2179,20 @@ psh_exec_fast_local(Estate state, int argc, int postassigns,
 	    int n = WC_ASSIGN_NUM(ac);
 	    if (n == 0) {
 		arrvals[i] = NULL;
+	    } else if (postassigns == 1 && n == 1 && (*pc & 1)) {
+		const char *raw_v = psh_decode_wc_str(strs, *pc, valshort[0]);
+		const char *csrc = NULL;
+		size_t cslen = 0;
+		if (psh_try_charsplit_raw(raw_v, &csrc, &cslen) &&
+		    psh_fast_local_commit_charsplit(names[0], oldpms[0],
+						    modes[0], csrc, cslen)) {
+		    setunderscore("-a");
+		    state->pc = endpc;
+		    return 0;
+		}
+		goto slow_local_arr;
 	    } else {
+	      slow_local_arr: {
 		int ahtok = 0;
 		LinkList vl;
 		state->pc = pc;
@@ -2144,6 +2216,7 @@ psh_exec_fast_local(Estate state, int argc, int postassigns,
 		    return 1;
 		}
 		arrvals[i] = vl ? zlinklist2array(vl, 1) : NULL;
+	      }
 	    }
 	} else {
 	    /* local_mode == 4 (empty local -A map=()) */
@@ -2401,14 +2474,40 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 	if (ctype == WC_SIMPLE || ctype == WC_TYPESET) {
 	    int argc = (ctype == WC_SIMPLE) ?
 		WC_SIMPLE_ARGC(cmdcode) : WC_TYPESET_ARGC(cmdcode);
-	    if (argc >= 1 && !((cmdpc[1]) & 1)) {
+	    int cmd0_tok = (argc >= 1) ? (int)((cmdpc[1]) & 1) : 1;
+	    char cmd0_dash[64];
+	    const char *cmd0_plain = NULL;
+	    if (argc >= 1) {
+		if (!cmd0_tok) {
+		    cmd0_plain = ecrawstr(state->prog, cmdpc + 1, NULL);
+		} else if (ctype == WC_SIMPLE) {
+		    const char *raw0 = ecrawstr(state->prog, cmdpc + 1, NULL);
+		    if (raw0) {
+			size_t dl = 0;
+			const char *rp = raw0;
+			while (*rp && dl < sizeof(cmd0_dash) - 1) {
+			    if (*rp == Dash) { cmd0_dash[dl++] = '-'; rp++; }
+			    else if (itok(*rp)) { dl = 0; break; }
+			    else { cmd0_dash[dl++] = *rp++; }
+			}
+			if (dl > 0 && *rp == '\0') {
+			    cmd0_dash[dl] = '\0';
+			    cmd0_plain = cmd0_dash;
+			}
+		    }
+		}
+	    }
+	    if (cmd0_plain) {
 		HashNode hn = NULL;
 		int is_shfunc = 0, is_builtin = 0;
 		int postassigns = 0;
 		Wordcode assignspc = NULL;
 		int bad_procsubst = 0;
-		unsigned char ic_flags = 0;
+		unsigned short ic_flags = 0;
 		unsigned char local_mode = 0;
+		unsigned char n_fast_opts = 0;
+		unsigned char fast_localopts = 0;
+		short fast_opts[4];
 		int fast_val = -1;
 		int can_cache = !(state->prog->flags & EF_HEAP);
 		struct psh_cmd_ic *ic = NULL;
@@ -2425,6 +2524,11 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 			ic_flags = ic->flags;
 			local_mode = ic->local_mode;
 			fast_val = ic->fast_val;
+			if (ic_flags & PSH_CMD_IC_FAST_SETOPT) {
+			    n_fast_opts = ic->n_fast_opts;
+			    fast_localopts = ic->fast_localopts;
+			    memcpy(fast_opts, ic->fast_opts, sizeof(fast_opts));
+			}
 			is_shfunc = (ic_flags & PSH_CMD_IC_SHFUNC) != 0;
 			is_builtin = (ic_flags & PSH_CMD_IC_BUILTIN) != 0;
 			if (ctype == WC_TYPESET) {
@@ -2436,7 +2540,7 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 		}
 
 		{
-		    const char *cmd0 = ecrawstr(state->prog, cmdpc + 1, NULL);
+		    const char *cmd0 = cmd0_plain;
 		    if (cmd0 && cmd0[0] && cmd0[0] != '%' &&
 			!(interact && unset(RMSTARSILENT) && isset(SHINSTDIN) &&
 			  cmd0[0] == 'r' && cmd0[1] == 'm' && cmd0[2] == '\0')) {
@@ -2516,6 +2620,78 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 					    ic_flags |= PSH_CMD_IC_FAST_TRUE;
 					} else if (bn->handlerfunc == bin_false) {
 					    ic_flags |= PSH_CMD_IC_FAST_FALSE;
+					} else if (bn->handlerfunc == bin_emulate &&
+						   argc == 3) {
+					    char s1[4], s2[4];
+					    const char *a1 = psh_decode_wc_str(
+						state->prog->strs, cmdpc[2], s1);
+					    const char *a2 = psh_decode_wc_str(
+						state->prog->strs, cmdpc[3], s2);
+					    int fully = -1;
+					    if ((a1[0] == '-' || a1[0] == Dash) &&
+						a2[0] != '\0' &&
+						a2[0] != '-' && a2[0] != Dash &&
+						a2[0] != '+') {
+						if (a1[1] == 'L' && a1[2] == '\0')
+						    fully = 0;
+						else if ((a1[1] == 'L' && a1[2] == 'R' && a1[3] == '\0') ||
+							 (a1[1] == 'R' && a1[2] == 'L' && a1[3] == '\0'))
+						    fully = 1;
+					    }
+					    if (fully >= 0) {
+						char ch = a2[0] == 'r' ? a2[1] : a2[0];
+						int em = (ch == 'c') ? EMULATE_CSH :
+							 (ch == 'k') ? EMULATE_KSH :
+							 (ch == 's' || ch == 'b') ? EMULATE_SH :
+							 EMULATE_ZSH;
+						if (fully)
+						    em |= EMULATE_FULLY;
+						ic_flags |= PSH_CMD_IC_FAST_EMUL;
+						fast_val = em;
+					    }
+					} else if (bn->handlerfunc == bin_setopt &&
+						   argc >= 2 && argc <= 5 &&
+						   psh_optiontab_is_std()) {
+					    int isun = (bn->funcid == BIN_UNSETOPT);
+					    int ok_so = 1, oi;
+					    unsigned char nfo = 0, flo = 0;
+					    for (oi = 1; oi < argc; oi++) {
+						char sb[4];
+						const char *oa = psh_decode_wc_str(
+						    state->prog->strs,
+						    cmdpc[1 + oi], sb);
+						int optno;
+						if (!oa[0] || oa[0] == '-' ||
+						    oa[0] == Dash || oa[0] == '+') {
+						    ok_so = 0;
+						    break;
+						}
+						optno = optlookup(oa);
+						if (!optno) {
+						    ok_so = 0;
+						    break;
+						}
+						if (isun)
+						    optno = -optno;
+						if (optno == LOCALOPTIONS) {
+						    if (oi == 1 && !flo)
+							flo = 1;
+						    else {
+							ok_so = 0;
+							break;
+						    }
+						} else if (psh_optno_is_simple(optno)) {
+						    fast_opts[nfo++] = (short)optno;
+						} else {
+						    ok_so = 0;
+						    break;
+						}
+					    }
+					    if (ok_so) {
+						ic_flags |= PSH_CMD_IC_FAST_SETOPT;
+						n_fast_opts = nfo;
+						fast_localopts = flo;
+					    }
 					}
 				    } else if (is_builtin &&
 					       ctype == WC_TYPESET &&
@@ -2543,6 +2719,11 @@ execpline(Estate state, wordcode slcode, int how, int last1)
 					ic->fast_val = fast_val;
 					ic->flags = ic_flags;
 					ic->local_mode = local_mode;
+					ic->n_fast_opts = n_fast_opts;
+					ic->fast_localopts = fast_localopts;
+					if (ic_flags & PSH_CMD_IC_FAST_SETOPT)
+					    memcpy(ic->fast_opts, fast_opts,
+						   sizeof(fast_opts));
 				    }
 				}
 			    }
@@ -2605,7 +2786,8 @@ execpline_resolved:
 		     * with zero LinkList or option-struct allocations. */
 		    if (ic_flags & (PSH_CMD_IC_FAST_RET | PSH_CMD_IC_FAST_BRK |
 				    PSH_CMD_IC_FAST_CONT | PSH_CMD_IC_FAST_TRUE |
-				    PSH_CMD_IC_FAST_FALSE)) {
+				    PSH_CMD_IC_FAST_FALSE | PSH_CMD_IC_FAST_EMUL |
+				    PSH_CMD_IC_FAST_SETOPT)) {
 			int handled = 0;
 			if (ic_flags & PSH_CMD_IC_FAST_RET) {
 			    if ((locallevel || sourcelevel) &&
@@ -2614,6 +2796,17 @@ execpline_resolved:
 				breaks = loops;
 				if (fast_val >= 0)
 				    lastval = fast_val;
+				handled = 1;
+			    }
+			} else if (ic_flags & PSH_CMD_IC_FAST_EMUL) {
+			    psh_fast_emulate_local(fast_val);
+			    lastval = 0;
+			    handled = 1;
+			} else if (ic_flags & PSH_CMD_IC_FAST_SETOPT) {
+			    if (psh_optiontab_is_std()) {
+				psh_fast_setopt_codes(fast_opts, n_fast_opts,
+						      fast_localopts);
+				lastval = 0;
 				handled = 1;
 			    }
 			} else if (ic_flags & PSH_CMD_IC_FAST_CONT) {
@@ -2646,6 +2839,28 @@ execpline_resolved:
 			    use_cmdoutval = 0;
 			    setunderscore(ecrawstr(state->prog,
 						   cmdpc + argc, NULL));
+			    state->pc = cmdpc + 1 + argc;
+			    pipestats[0] = lastval;
+			    numpipestats = 1;
+			    if ((slflags & WC_SUBLIST_NOT) && !errflag)
+				lastval = !lastval;
+			    return lastval;
+			}
+		    }
+
+		    if (is_shfunc && ctype == WC_SIMPLE && !isset(XTRACE) &&
+			!isset(MAGICEQUALSUBST)) {
+			int fj_ret = 0;
+			if (psh_fjit_try_call_wc((Shfunc)hn, state->prog,
+						 cmdpc, argc, &fj_ret)) {
+			    if (!IN_EVAL_TRAP() && !ineval &&
+				WC_PIPE_LINENO(code))
+				lineno = WC_PIPE_LINENO(code) - 1;
+			    if (noerrexit & NOERREXIT_UNTIL_EXEC)
+				noerrexit = 0;
+			    doneps4 = 0;
+			    use_cmdoutval = 0;
+			    lastval = fj_ret;
 			    state->pc = cmdpc + 1 + argc;
 			    pipestats[0] = lastval;
 			    numpipestats = 1;
@@ -3807,6 +4022,57 @@ addvars(Estate state, Wordcode pc, int addflags)
 			    WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC)) {
 			state->pc += 2;
 			continue;
+		    }
+		}
+	    }
+	} else if (!xtr && !(addflags & ADDVAR_EXPORT) &&
+		   WC_ASSIGN_TYPE(ac) == WC_ASSIGN_ARRAY &&
+		   paramtab == realparamtab &&
+		   !isset(ALLEXPORT) && !isset(GLOBASSIGN) &&
+		   !isset(AUTONAMEDIRS)) {
+	    wordcode nwc = state->pc[0];
+	    int nargs = WC_ASSIGN_NUM(ac);
+	    int is_inc = (WC_ASSIGN_TYPE2(ac) == WC_ASSIGN_INC);
+	    if (!(nwc & 1) && nargs <= 1) {
+		char *strs = state->prog->strs;
+		char nshort[4], vshort[4], vnum[32];
+		const char *nm = psh_decode_wc_str(strs, nwc, nshort);
+		Wordcode nsite = !(state->prog->flags & EF_HEAP) ? &state->pc[0] : NULL;
+		if (!strchr(nm, '[')) {
+		    if (nargs == 0 && !is_inc) {
+			if (psh_fast_arr_clear(nsite, nm)) {
+			    state->pc += 1;
+			    continue;
+			}
+		    } else if (nargs == 1 && is_inc) {
+			wordcode vwc = state->pc[1];
+			const char *rhs = NULL;
+			size_t rlen = 0;
+			int r_ok = 0, quoted = 0;
+			if (!(vwc & 1)) {
+			    rhs = psh_decode_wc_str(strs, vwc, vshort);
+			    rlen = strlen(rhs);
+			    r_ok = 1;
+			} else {
+			    const char *raw_v = psh_decode_wc_str(strs, vwc, vshort);
+			    Wordcode vsite = !(state->prog->flags & EF_HEAP) ? &state->pc[1] : NULL;
+			    if (psh_peek_word_value_site(vsite, raw_v, &quoted,
+							 &rhs, &rlen, vnum) && quoted)
+				r_ok = 1;
+			}
+			if (r_ok && psh_fast_arr_push_one(nsite, nm, rhs, rlen)) {
+			    state->pc += 2;
+			    continue;
+			}
+		    } else if (nargs == 1 && !is_inc && (state->pc[1] & 1)) {
+			const char *raw_v = psh_decode_wc_str(strs, state->pc[1], vshort);
+			const char *csrc = NULL;
+			size_t cslen = 0;
+			if (psh_try_charsplit_raw(raw_v, &csrc, &cslen) &&
+			    psh_fast_assign_charsplit(nsite, nm, csrc, cslen)) {
+			    state->pc += 2;
+			    continue;
+			}
 		    }
 		}
 	    }
@@ -6305,10 +6571,10 @@ psh_try_nofork_getoutput(Eprog prog, int qt)
     if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN)))
 	return NULL;
     if (ltype & Z_SIMPLE) {
-	if (wc_code(pc[1]) != WC_SIMPLE)
+	if (wc_code(pc[2]) != WC_SIMPLE)
 	    return NULL;
-	argc = WC_SIMPLE_ARGC(pc[1]);
-	argpc = pc + 2;
+	argc = WC_SIMPLE_ARGC(pc[2]);
+	argpc = pc + 3;
     } else {
 	if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
 	    WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
@@ -6491,10 +6757,10 @@ psh_try_posix_spawn_getoutput(Eprog prog, int qt)
     if (!(ltype & Z_END) || (ltype & (Z_TIMED | Z_ASYNC | Z_DISOWN)))
 	return NULL;
     if (ltype & Z_SIMPLE) {
-	if (wc_code(pc[1]) != WC_SIMPLE)
+	if (wc_code(pc[2]) != WC_SIMPLE)
 	    return NULL;
-	argc = WC_SIMPLE_ARGC(pc[1]);
-	argpc = pc + 2;
+	argc = WC_SIMPLE_ARGC(pc[2]);
+	argpc = pc + 3;
     } else {
 	if (wc_code(pc[1]) != WC_SUBLIST || WC_SUBLIST_FLAGS(pc[1]) ||
 	    WC_SUBLIST_TYPE(pc[1]) != WC_SUBLIST_END)
@@ -7395,6 +7661,8 @@ execfuncdef(Estate state, Eprog redir_prog)
     plen = nprg * sizeof(wordcode);
     len = plen + (npats * sizeof(Patprog)) + nstrs;
     tracing_flags = do_tracing ? PM_TAGGED_LOCAL : 0;
+    if (tracing_flags)
+	psh_any_traced_funcs = 1;
 
     if (htok && names) {
 	execsubst(names);
@@ -7620,6 +7888,16 @@ execshfunc(Shfunc shf, LinkList args)
 	last_file_list = jobtab[thisjob].filelist;
 	jobtab[thisjob].filelist = NULL;
 	deletejob(jobtab + thisjob, 0);
+    }
+
+    if (!isset(XTRACE) && !shf->redir && !(shf->node.flags & PM_UNDEFINED)) {
+	int fj_ret = 0;
+	if (psh_fjit_try_call_list(shf, args, &fj_ret)) {
+	    lastval = fj_ret;
+	    if (!list_pipe)
+		deletefilelist(last_file_list, 0);
+	    return;
+	}
     }
 
     if (isset(XTRACE)) {
@@ -7924,10 +8202,13 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	char **old_borrowed_pp = psh_borrowed_pparams;
 	unsigned long entry_pp_mut_gen = psh_pparams_mut_gen;
 	char *old_borrowed_argzero = psh_borrowed_argzero;
+	struct funcsave *prev_active_fs = psh_active_funcsave;
 	int opts_on_cow = 0;
 
 	funcsave->saved_opts = NULL;
 	funcsave->prev_cow = NULL;
+	funcsave->saved_cow_chain = NULL;
+	funcsave->cow_shield = 0;
 	funcsave->scriptname = scriptname;
 	funcsave->argv0 = NULL;
 	funcsave->breaks = breaks;
@@ -7937,6 +8218,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	funcsave->pipestats = NULL;
 	funcsave->numpipestats = numpipestats;
 	funcsave->noerrexit = noerrexit;
+	psh_active_funcsave = funcsave;
 	if (trap_state == TRAP_STATE_PRIMED)
 	    trap_return--;
 	/*
@@ -7975,8 +8257,15 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	startpatternscope();
 
 	pptab = pparams;
-	if (!(flags & PM_UNDEFINED))
-	    scriptname = dupstring(name);
+	if (!(flags & PM_UNDEFINED)) {
+	    size_t nlen = strlen(name);
+	    if (nlen < sizeof(funcsave->name_buf)) {
+		memcpy(funcsave->name_buf, name, nlen + 1);
+		scriptname = funcsave->name_buf;
+	    } else {
+		scriptname = dupstring(name);
+	    }
+	}
 	funcsave->zoptind = zoptind;
 	funcsave->optcind = optcind;
 	if (!isset(POSIXBUILTINS)) {
@@ -8004,7 +8293,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    opts_on_cow = 1;
 	} else {
 	    psh_opts_cow_materialize();
-	    funcsave->saved_opts = (char *)zalloc(OPT_SIZE);
+	    funcsave->saved_opts = psh_opts_alloc();
 	    memcpy(funcsave->saved_opts, opts, OPT_SIZE);
 
 	    if (sticky_emulation_differs(shfunc->sticky)) {
@@ -8123,7 +8412,21 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	funcstack = &funcsave->fstack;
 
 	funcsave->fstack.flineno = shfunc->lineno;
-	funcsave->fstack.filename = getshfuncfile(shfunc);
+	if (!(shfunc->node.flags & PM_LOADDIR)) {
+	    if (!shfunc->filename) {
+		funcsave->fstack.filename = NULL;
+	    } else {
+		size_t flen = strlen(shfunc->filename);
+		if (flen < sizeof(funcsave->file_buf)) {
+		    memcpy(funcsave->file_buf, shfunc->filename, flen + 1);
+		    funcsave->fstack.filename = funcsave->file_buf;
+		} else {
+		    funcsave->fstack.filename = dupstring(shfunc->filename);
+		}
+	    }
+	} else {
+	    funcsave->fstack.filename = getshfuncfile(shfunc);
+	}
 
 	prog = shfunc->funcdef;
 	DPUTS1(!prog->nref, "function definition %s has zero reference count",
@@ -8199,6 +8502,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	oflags = funcsave->oflags;
 
 	endpatternscope();	/* before restoring old LOCALPATTERNS */
+	psh_active_funcsave = prev_active_fs;
 
 	if (opts_on_cow && !funcsave->saved_opts) {
 	    /* No options were modified during this call; unlink from CoW
@@ -8209,6 +8513,34 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 	    opts[LOCALOPTIONS] = funcsave->saved_localoptions;
 	    opts[LOCALLOOPS] = funcsave->saved_localloops;
 	    opts[WARNNESTEDVAR] = funcsave->saved_warnnestedvar;
+	} else if (funcsave->cow_shield) {
+	    if (!funcsave->restore_sticky && isset(LOCALOPTIONS) &&
+		opts[PRIVILEGED] == funcsave->saved_opts[PRIVILEGED] &&
+		opts[RESTRICTED] == funcsave->saved_opts[RESTRICTED]) {
+		memcpy(opts, funcsave->saved_opts, OPT_SIZE);
+		emulation = funcsave->emulation;
+		psh_opts_cow_head = funcsave->saved_cow_chain;
+	    } else {
+		psh_opts_flush_chain_from(funcsave->saved_cow_chain,
+					  funcsave->saved_opts);
+		if (funcsave->restore_sticky) {
+		    memcpy(opts, funcsave->saved_opts, OPT_SIZE);
+		    emulation = funcsave->emulation;
+		    sticky = funcsave->sticky;
+		} else if (isset(LOCALOPTIONS)) {
+		    funcsave->saved_opts[PRIVILEGED] = opts[PRIVILEGED];
+		    funcsave->saved_opts[RESTRICTED] = opts[RESTRICTED];
+		    memcpy(opts, funcsave->saved_opts, OPT_SIZE);
+		    emulation = funcsave->emulation;
+		} else {
+		    opts[XTRACE] = funcsave->saved_opts[XTRACE];
+		    opts[PRINTEXITVALUE] = funcsave->saved_opts[PRINTEXITVALUE];
+		    opts[LOCALOPTIONS] = funcsave->saved_opts[LOCALOPTIONS];
+		    opts[LOCALLOOPS] = funcsave->saved_opts[LOCALLOOPS];
+		    opts[WARNNESTEDVAR] = funcsave->saved_opts[WARNNESTEDVAR];
+		}
+	    }
+	    psh_opts_free(funcsave->saved_opts);
 	} else {
 	    if (funcsave->restore_sticky) {
 		memcpy(opts, funcsave->saved_opts, OPT_SIZE);
@@ -8226,7 +8558,7 @@ doshfunc(Shfunc shfunc, LinkList doshargs, int noreturnval)
 		opts[LOCALLOOPS] = funcsave->saved_opts[LOCALLOOPS];
 		opts[WARNNESTEDVAR] = funcsave->saved_opts[WARNNESTEDVAR];
 	    }
-	    zfree(funcsave->saved_opts, OPT_SIZE);
+	    psh_opts_free(funcsave->saved_opts);
 	}
 
 	if (opts[LOCALLOOPS]) {

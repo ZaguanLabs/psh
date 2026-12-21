@@ -5,10 +5,10 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
 while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc13**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
+is **1.0.0-rc14**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
 `psh/toml`, `psh/sqlite`, `psh/util`, and `psh/prof` modules, and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc13.md) ·
+[Release notes](../Releases/1.0.0-rc14.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Pshd runtime](../Pshd/README.md) ·
@@ -16,14 +16,14 @@ is **1.0.0-rc13**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/js
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc13.tar.xz` from
+Download the attached `psh-1.0.0-rc14.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc13.tar.xz
-cd psh-1.0.0-rc13
+tar -xf psh-1.0.0-rc14.tar.xz
+cd psh-1.0.0-rc14
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -38,6 +38,22 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in rc14
+
+Four compiler-grade execution waves (**Waves A, B, C1, and C2**) add fast-path
+`emulate -L`/locals/substitutions, typed numeric array shadow views, a
+zero-dependency x86-64 hot-loop JIT (`Src/psh_x64.h`, `Src/psh_jit.[ch]`), and
+a whole-function x86-64 Super-IR JIT (`Src/psh_fjit.[ch]`, with `PSH_NO_JIT=1`
+fallback) — achieving **8.78×** geometric-mean speedup over rc13 across all 14
+customer workloads (**2.22×–29.40×**; **8.23×** across all 18 customer + app
+benchmarks) and **57.32×** geometric-mean speedup over pristine Zsh 5.9.2
+(**20.90×–172.67×**; **50.77×** across all 18 benchmarks), with `chat-layout`
+and `coder-layout` up to **29.4×** faster than rc13 (**172.7×** vs Zsh) and
+`zjson-encode-array` **19.25×** faster than rc13 (**64.0×** vs Zsh), while
+keeping `bin/psh` strictly **`libc.so.6`-only** with lazy JIT slab allocation
+and zero new compatibility departures.
+[rc14 release notes](../Releases/1.0.0-rc14.md)
 
 ## New in rc13
 
@@ -185,7 +201,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc13
+## Help test rc14
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

@@ -3394,3 +3394,14 @@ typedef int convchar_t;
 #define ZWS(s)	s
 
 #endif /* MULTIBYTE_SUPPORT */
+
+/* Shadow numeric array view (owned by Src/params.c, consumed by Src/math.c and JIT). */
+struct psh_num_arr_view {
+    mnumber *vals;
+    unsigned char *tags; /* 0=unparsed, 1=clean, 2=dirty, 3=non-numeric */
+    size_t len;
+    size_t *dirty_lo;
+    size_t *dirty_hi;
+    char **arr;
+    Param pm;
+};

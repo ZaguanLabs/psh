@@ -1,5 +1,15 @@
 # psh — Performance SHell
 
+psh **1.0.0-rc14** delivers four compiler-grade execution waves (**Waves A, B,
+C1, and C2**) — fast-path `emulate -L`/locals/substitutions, typed numeric array
+shadow views, a zero-dependency x86-64 hot-loop JIT (`Src/psh_x64.h`,
+`Src/psh_jit.[ch]`), and a whole-function x86-64 Super-IR JIT (`Src/psh_fjit.[ch]`,
+with `PSH_NO_JIT=1` fallback) — running **8.78×** geomean faster than rc13 across
+all 14 customer workloads (**2.22×–29.40×**) and **57.32×** geomean faster than
+stock Zsh 5.9.2 (**20.90×–172.67×**) while keeping `bin/psh` strictly
+`libc.so.6`-only and 100% unchanged Oh My Zsh compatible.
+[rc14 release notes](Releases/1.0.0-rc14.md)
+
 psh **1.0.0-rc13** fixes a critical `psh/pshd` regression from rc11/rc12 where
 `cli_inf.pending_fd` was left zero-initialized in `.bss` (`0` instead of `-1`),
 causing the first `pshd_open`, `pshd_close`, `pshd_attach`, or module unload to
@@ -66,7 +76,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc13 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0-rc14 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including

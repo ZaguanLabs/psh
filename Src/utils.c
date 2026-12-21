@@ -4031,6 +4031,42 @@ findsep(char **s, char *sep, int quote)
 
     MB_METACHARINIT();
     if (!sep) {
+	if (!isset(MULTIBYTE) || psh_ctype_is_utf8()) {
+	    for (t = *s; *t; ) {
+		unsigned char uc = (unsigned char)*t;
+		if (uc < 0x80 && !(quote && uc == '\\')) {
+		    if (isep((char)uc))
+			break;
+		    t++;
+		    continue;
+		}
+		if (quote && uc == '\\') {
+		    if (t[1] == '\\') {
+			chuck(t);
+			t++;
+			continue;
+		    } else {
+			ilen = MB_METACHARLENCONV(t+1, &c);
+			if (WC_ZISTYPE(c, ISEP)) {
+			    chuck(t);
+			    t += ilen;
+			} else {
+			    if (isep(*t))
+				break;
+			    t++;
+			}
+			continue;
+		    }
+		}
+		ilen = MB_METACHARLENCONV(t, &c);
+		if (WC_ZISTYPE(c, ISEP))
+		    break;
+		t += ilen;
+	    }
+	    i = (t > *s);
+	    *s = t;
+	    return i;
+	}
 	for (t = *s; *t; t += ilen) {
 	    if (quote && *t == '\\') {
 		if (t[1] == '\\') {
@@ -4396,12 +4432,17 @@ static int typtab_flags = 0;
 
 /* initialize the ztypes table */
 
+static int psh_typtab_ascii_only;
+static int psh_typtab_wide_valid;
+static int psh_typtab_last_emul_sh = -1;
+
 /**/
 void
 inittyptab(void)
 {
     int t0;
     char *s;
+    int ascii_only = 1;
 
     if (!(typtab_flags & ZTF_INIT)) {
 	typtab_flags = ZTF_INIT;
@@ -4461,6 +4502,8 @@ inittyptab(void)
 #endif
      for (s = ifs ? ifs : CURRENT_DEFAULT_IFS; *s; s++) {
 	int c = (unsigned char) (*s == Meta ? *++s ^ 32 : *s);
+	if (!isascii(c))
+	    ascii_only = 0;
 #ifdef MULTIBYTE_SUPPORT
 	if (isset(MULTIBYTE) && !isascii(c)) {
 	    /* see comment for wordchars below */
@@ -4482,6 +4525,8 @@ inittyptab(void)
 #endif
     for (s = wordchars ? wordchars : DEFAULT_WORDCHARS; *s; s++) {
 	int c = (unsigned char) (*s == Meta ? *++s ^ 32 : *s);
+	if (!isascii(c))
+	    ascii_only = 0;
 #ifdef MULTIBYTE_SUPPORT
 	if (isset(MULTIBYTE) && !isascii(c)) {
 	    /*
@@ -4508,7 +4553,28 @@ inittyptab(void)
     for (s = PATCHARS; *s; s++)
 	typtab[(unsigned char) *s] |= IPATTERN;
 
+    psh_typtab_ascii_only = ascii_only;
+    psh_typtab_wide_valid = isset(MULTIBYTE) ? 1 : 0;
+    psh_typtab_last_emul_sh = !!EMULATION(EMULATE_KSH|EMULATE_SH);
+
     unqueue_signals();
+}
+
+/* Called when only opts[MULTIBYTE] changed (not BANGHIST/IFS/WORDCHARS).
+ * Under MULTIBYTE_SUPPORT, typtab[256] is invariant for pure-ASCII IFS and
+ * WORDCHARS, and ifs_wide/wordchars_wide stay valid once built. */
+/**/
+void
+psh_inittyptab_multibyte_only(void)
+{
+#ifdef MULTIBYTE_SUPPORT
+    if ((typtab_flags & ZTF_INIT) &&
+	psh_typtab_ascii_only &&
+	psh_typtab_last_emul_sh == !!EMULATION(EMULATE_KSH|EMULATE_SH) &&
+	(!isset(MULTIBYTE) || psh_typtab_wide_valid))
+	return;
+#endif
+    inittyptab();
 }
 
 /**/
@@ -4572,6 +4638,9 @@ wcsitype(wchar_t c, int itype)
 
     if (!isset(MULTIBYTE))
 	return zistype(c, itype);
+
+    if ((wint_t)c < 0x80u && psh_ctype_is_utf8())
+	return zistype((int)c, itype);
 
     /*
      * Strategy:  the shell requires that the multibyte representation

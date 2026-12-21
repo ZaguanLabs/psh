@@ -142,6 +142,7 @@ execfor(Estate state, int do_exec)
 							    PM_UPPER)) &&
 				PM_TYPE(apm->node.flags) == PM_ARRAY &&
 				apm->gsu.a == &stdarray_gsu) {
+				psh_num_arr_flush(apm);
 				src_arr = apm->u.arr;
 				matched_arr = 1;
 			    }

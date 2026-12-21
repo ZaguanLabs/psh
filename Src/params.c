@@ -1018,6 +1018,737 @@ static inline void psh_invalidate_elem_caps_for(UNUSED(Param pm)) {}
 static inline void psh_invalidate_arr_cap(UNUSED(Param pm)) {}
 #endif
 
+/* =========================================================================
+ * B1: Slab-backed single-character arrays for arr=("${(@s::)str}")
+ * B2: Shadow numeric arrays for zero-strtod / zero-malloc math array loops
+ * ========================================================================= */
+
+#define PSH_ARR_SLAB_MAX 32
+
+struct psh_arr_slab {
+    Param pm;
+    char **arr;
+    char *slab;
+    size_t slab_bytes;
+    size_t count;
+    unsigned char ascii_stride2;
+};
+
+static struct psh_arr_slab *psh_arr_slabs;
+static uint32_t psh_arr_slab_mask;
+
+static inline int
+psh_slab_find_slot(Param pm)
+{
+    uint32_t m = psh_arr_slab_mask;
+    if (!m)
+	return -1;
+    while (m) {
+	int idx = __builtin_ctz(m);
+	m &= m - 1;
+	if (psh_arr_slabs[idx].pm == pm)
+	    return idx;
+    }
+    return -1;
+}
+
+/**/
+void
+psh_slab_materialize(Param pm)
+{
+    int slot;
+    char **arr, *slab;
+    size_t count, slab_bytes, i;
+    unsigned char ascii;
+
+    if (!psh_arr_slab_mask)
+	return;
+    queue_signals();
+    slot = psh_slab_find_slot(pm);
+    if (slot < 0) {
+	unqueue_signals();
+	return;
+    }
+    arr = psh_arr_slabs[slot].arr;
+    slab = psh_arr_slabs[slot].slab;
+    slab_bytes = psh_arr_slabs[slot].slab_bytes;
+    count = psh_arr_slabs[slot].count;
+    ascii = psh_arr_slabs[slot].ascii_stride2;
+    psh_arr_slabs[slot].pm = NULL;
+    psh_arr_slab_mask &= ~(1U << slot);
+
+    if (pm->u.arr == arr && arr) {
+	if (ascii) {
+	    for (i = 0; i < count; i++) {
+		char *ns = (char *)zalloc(2);
+		ns[0] = arr[i][0];
+		ns[1] = '\0';
+		arr[i] = ns;
+	    }
+	} else {
+	    for (i = 0; i < count; i++)
+		arr[i] = ztrdup(arr[i]);
+	}
+    }
+    zfree(slab, slab_bytes);
+    unqueue_signals();
+}
+
+static int
+psh_slab_free_arr(Param pm, char **arr)
+{
+    int slot;
+    char *slab;
+    size_t slab_bytes, count;
+
+    if (!psh_arr_slab_mask)
+	return 0;
+    queue_signals();
+    slot = psh_slab_find_slot(pm);
+    if (slot < 0 || psh_arr_slabs[slot].arr != arr) {
+	unqueue_signals();
+	return 0;
+    }
+    slab = psh_arr_slabs[slot].slab;
+    slab_bytes = psh_arr_slabs[slot].slab_bytes;
+    count = psh_arr_slabs[slot].count;
+    psh_arr_slabs[slot].pm = NULL;
+    psh_arr_slab_mask &= ~(1U << slot);
+    zfree(slab, slab_bytes);
+    zfree(arr, (count + 1) * sizeof(char *));
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_slab_get_ascii_raw(Param pm, const char **slab_out, size_t *count_out)
+{
+    int slot;
+    if (!psh_arr_slab_mask)
+	return 0;
+    slot = psh_slab_find_slot(pm);
+    if (slot >= 0 && psh_arr_slabs[slot].arr == pm->u.arr &&
+	psh_arr_slabs[slot].ascii_stride2) {
+	*slab_out = psh_arr_slabs[slot].slab;
+	*count_out = psh_arr_slabs[slot].count;
+	return 1;
+    }
+    return 0;
+}
+
+static inline int
+psh_slab_count(Param pm, size_t *count_out)
+{
+    int slot;
+    if (!psh_arr_slab_mask)
+	return 0;
+    slot = psh_slab_find_slot(pm);
+    if (slot >= 0 && psh_arr_slabs[slot].arr == pm->u.arr) {
+	*count_out = psh_arr_slabs[slot].count;
+	return 1;
+    }
+    return 0;
+}
+
+static int
+psh_slab_register(Param pm, char **arr, char *slab, size_t slab_bytes,
+		  size_t count, unsigned char ascii_stride2)
+{
+    int slot;
+    uint32_t free_mask;
+
+    if (!psh_arr_slabs) {
+	queue_signals();
+	psh_arr_slabs = (struct psh_arr_slab *)
+	    calloc(PSH_ARR_SLAB_MAX, sizeof(*psh_arr_slabs));
+	unqueue_signals();
+	if (!psh_arr_slabs)
+	    return 0;
+    }
+    free_mask = ~psh_arr_slab_mask;
+    if (!free_mask) {
+	psh_slab_materialize(psh_arr_slabs[0].pm);
+	free_mask = ~psh_arr_slab_mask;
+	if (!free_mask)
+	    return 0;
+    }
+    slot = __builtin_ctz(free_mask);
+    psh_arr_slabs[slot].pm = pm;
+    psh_arr_slabs[slot].arr = arr;
+    psh_arr_slabs[slot].slab = slab;
+    psh_arr_slabs[slot].slab_bytes = slab_bytes;
+    psh_arr_slabs[slot].count = count;
+    psh_arr_slabs[slot].ascii_stride2 = ascii_stride2;
+    psh_arr_slab_mask |= (1U << slot);
+    return 1;
+}
+
+static int
+psh_build_charsplit_slab(const char *src, size_t slen,
+			 char ***arr_out, char **slab_out,
+			 size_t *slab_bytes_out, size_t *count_out,
+			 unsigned char *ascii_out)
+{
+    unsigned char mb = isset(MULTIBYTE) ? 1 : 0;
+    char **arr, *slab;
+    size_t count = 0, slab_bytes = 0, i;
+
+    if (slen == 0 || (mb && !psh_ctype_is_utf8()))
+	return 0;
+
+    if (psh_is_plain_ascii(src, slen)) {
+	count = slen;
+	slab_bytes = slen * 2;
+	arr = (char **)zalloc((count + 1) * sizeof(char *));
+	slab = (char *)zalloc(slab_bytes);
+	for (i = 0; i < slen; i++) {
+	    char *dst = slab + (i << 1);
+	    dst[0] = src[i];
+	    dst[1] = '\0';
+	    arr[i] = dst;
+	}
+	arr[count] = NULL;
+	*arr_out = arr;
+	*slab_out = slab;
+	*slab_bytes_out = slab_bytes;
+	*count_out = count;
+	*ascii_out = 1;
+	return 1;
+    }
+
+    {
+	const char *p = src, *end = src + slen;
+	char *dst;
+	if (mb)
+	    MB_METACHARINIT();
+	while (p < end) {
+	    int clen = ((unsigned char)*p <= 0x7f) ? 1 :
+		       (!mb ? (1 + (*p == Meta && p + 1 < end)) :
+			MB_METACHARLEN((char *)p));
+	    if (clen <= 0 || p + clen > end)
+		return 0;
+	    count++;
+	    slab_bytes += (size_t)clen + 1;
+	    p += clen;
+	}
+	arr = (char **)zalloc((count + 1) * sizeof(char *));
+	slab = (char *)zalloc(slab_bytes);
+	p = src;
+	dst = slab;
+	i = 0;
+	if (mb)
+	    MB_METACHARINIT();
+	while (p < end) {
+	    int clen = ((unsigned char)*p <= 0x7f) ? 1 :
+		       (!mb ? (1 + (*p == Meta && p + 1 < end)) :
+			MB_METACHARLEN((char *)p));
+	    arr[i++] = dst;
+	    memcpy(dst, p, (size_t)clen);
+	    dst += clen;
+	    *dst++ = '\0';
+	    p += clen;
+	}
+	arr[count] = NULL;
+	*arr_out = arr;
+	*slab_out = slab;
+	*slab_bytes_out = slab_bytes;
+	*count_out = count;
+	*ascii_out = 0;
+	return 1;
+    }
+}
+
+/* =========================================================================
+ * B2: Shadow Numeric Arrays (zero-strtod reads & deferred-format writes)
+ * ========================================================================= */
+
+#define PSH_NUM_ARR_MAX 32
+
+struct psh_num_arr {
+    Param pm;
+    char **arr;
+    size_t len;
+    size_t cap;
+    mnumber *vals;
+    unsigned char *tags; /* 0=unparsed, 1=clean, 2=dirty, 3=non-numeric */
+    size_t dirty_lo;
+    size_t dirty_hi;
+};
+
+static struct psh_num_arr *psh_num_arrs;
+static uint32_t psh_num_arr_mask;
+static unsigned psh_num_arr_evict_cursor;
+
+static inline int
+psh_num_arr_find_slot(Param pm)
+{
+    uint32_t m = psh_num_arr_mask;
+    if (!m)
+	return -1;
+    while (m) {
+	int idx = __builtin_ctz(m);
+	m &= m - 1;
+	if (psh_num_arrs[idx].pm == pm)
+	    return idx;
+    }
+    return -1;
+}
+
+static char *
+psh_format_mnumber_str(mnumber val, int *pushed_heap)
+{
+    if (val.type & MN_INTEGER) {
+	char buf[32];
+	char *p = buf + sizeof(buf);
+	zlong v = val.u.l;
+	zulong uv = (v < 0) ? (zulong)(-(v + 1)) + 1 : (zulong)v;
+	size_t len;
+	char *res;
+	*--p = '\0';
+	do {
+	    *--p = (char)('0' + (uv % 10));
+	    uv /= 10;
+	} while (uv);
+	if (v < 0)
+	    *--p = '-';
+	len = (size_t)((buf + sizeof(buf)) - p);
+	res = (char *)zalloc(len);
+	memcpy(res, p, len);
+	return res;
+    }
+    if (!*pushed_heap) {
+	pushheap();
+	*pushed_heap = 1;
+    }
+    return ztrdup(convfloat(val.u.d, 0, 0, NULL));
+}
+
+static void
+psh_num_arr_flush_slot(int slot)
+{
+    struct psh_num_arr *na = &psh_num_arrs[slot];
+    size_t lo = na->dirty_lo, hi = na->dirty_hi, i;
+    int pushed_heap = 0;
+
+    if (hi <= lo || !na->arr || na->pm->u.arr != na->arr) {
+	na->dirty_lo = na->len;
+	na->dirty_hi = 0;
+	return;
+    }
+    if (hi > na->len)
+	hi = na->len;
+    queue_signals();
+    for (i = lo; i < hi; i++) {
+	if (na->tags[i] == 2) {
+	    char *ns = psh_format_mnumber_str(na->vals[i], &pushed_heap);
+	    psh_invalidate_elem_cap_one(na->pm, i + 1);
+	    zsfree(na->arr[i]);
+	    na->arr[i] = ns;
+	    na->tags[i] = 1;
+	}
+    }
+    na->dirty_lo = na->len;
+    na->dirty_hi = 0;
+    if (pushed_heap)
+	popheap();
+    unqueue_signals();
+}
+
+/**/
+void
+psh_num_arr_flush(Param pm)
+{
+    int slot;
+    if (!psh_num_arr_mask)
+	return;
+    slot = psh_num_arr_find_slot(pm);
+    if (slot >= 0 && psh_num_arrs[slot].dirty_hi > psh_num_arrs[slot].dirty_lo)
+	psh_num_arr_flush_slot(slot);
+}
+
+static void
+psh_num_arr_drop_slot(int slot)
+{
+    struct psh_num_arr *na = &psh_num_arrs[slot];
+    queue_signals();
+    free(na->vals);
+    free(na->tags);
+    na->vals = NULL;
+    na->tags = NULL;
+    na->pm = NULL;
+    na->arr = NULL;
+    na->len = 0;
+    na->cap = 0;
+    na->dirty_lo = 0;
+    na->dirty_hi = 0;
+    psh_num_arr_mask &= ~(1U << slot);
+    unqueue_signals();
+}
+
+/**/
+void
+psh_num_arr_flush_and_drop(Param pm)
+{
+    int slot;
+    if (!psh_num_arr_mask)
+	return;
+    slot = psh_num_arr_find_slot(pm);
+    if (slot >= 0) {
+	if (psh_num_arrs[slot].dirty_hi > psh_num_arrs[slot].dirty_lo)
+	    psh_num_arr_flush_slot(slot);
+	psh_num_arr_drop_slot(slot);
+    }
+}
+
+static void
+psh_num_arr_discard(Param pm)
+{
+    int slot;
+    if (!psh_num_arr_mask)
+	return;
+    slot = psh_num_arr_find_slot(pm);
+    if (slot >= 0)
+	psh_num_arr_drop_slot(slot);
+}
+
+static void
+psh_num_arr_touch_elem(Param pm, size_t idx0, int need_flush)
+{
+    int slot;
+    struct psh_num_arr *na;
+    if (!psh_num_arr_mask)
+	return;
+    slot = psh_num_arr_find_slot(pm);
+    if (slot < 0)
+	return;
+    na = &psh_num_arrs[slot];
+    if (na->arr != pm->u.arr) {
+	psh_num_arr_drop_slot(slot);
+	return;
+    }
+    if (idx0 < na->len) {
+	if (need_flush && na->tags[idx0] == 2) {
+	    int pushed_heap = 0;
+	    char *ns = psh_format_mnumber_str(na->vals[idx0], &pushed_heap);
+	    zsfree(na->arr[idx0]);
+	    na->arr[idx0] = ns;
+	    if (pushed_heap)
+		popheap();
+	}
+	na->tags[idx0] = 0;
+    }
+}
+
+static int array_length_owned(Param pm);
+static int array_length_full(Param pm, char **arr);
+
+static struct psh_num_arr *
+psh_num_arr_get_or_create(Param pm)
+{
+    int slot;
+    size_t len, cap;
+    struct psh_num_arr *na;
+
+    if (!pm || PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu || pm->env || pm->ename ||
+	(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_SPECIAL | PM_TIED |
+			   PM_ARRAY_EXPOSED)))
+	return NULL;
+
+    slot = psh_num_arr_find_slot(pm);
+    if (slot >= 0) {
+	na = &psh_num_arrs[slot];
+	if (na->arr == pm->u.arr)
+	    return na;
+	psh_num_arr_drop_slot(slot);
+    }
+
+    queue_signals();
+    if (!psh_num_arrs) {
+	psh_num_arrs = (struct psh_num_arr *)
+	    calloc(PSH_NUM_ARR_MAX, sizeof(*psh_num_arrs));
+	if (!psh_num_arrs) {
+	    unqueue_signals();
+	    return NULL;
+	}
+    }
+    {
+	uint32_t free_mask = ~psh_num_arr_mask;
+	if (!free_mask) {
+	    slot = (int)(psh_num_arr_evict_cursor++ & (PSH_NUM_ARR_MAX - 1));
+	    if (psh_num_arrs[slot].dirty_hi > psh_num_arrs[slot].dirty_lo)
+		psh_num_arr_flush_slot(slot);
+	    psh_num_arr_drop_slot(slot);
+	} else {
+	    slot = __builtin_ctz(free_mask);
+	}
+    }
+
+    len = pm->u.arr ? (size_t)(array_length_owned(pm) ?
+			       array_length_full(pm, pm->u.arr) :
+			       arrlen(pm->u.arr)) : 0;
+    cap = len < 16 ? 16 : len;
+    na = &psh_num_arrs[slot];
+    na->vals = (mnumber *)malloc(cap * sizeof(mnumber));
+    na->tags = (unsigned char *)calloc(cap, sizeof(unsigned char));
+    if (!na->vals || !na->tags) {
+	free(na->vals);
+	free(na->tags);
+	na->vals = NULL;
+	na->tags = NULL;
+	unqueue_signals();
+	return NULL;
+    }
+    na->pm = pm;
+    na->arr = pm->u.arr;
+    na->len = len;
+    na->cap = cap;
+    na->dirty_lo = len;
+    na->dirty_hi = 0;
+    psh_num_arr_mask |= (1U << slot);
+    unqueue_signals();
+    return na;
+}
+
+/**/
+int
+psh_num_arr_acquire(Param pm, struct psh_num_arr_view *view_out)
+{
+    struct psh_num_arr *na = psh_num_arr_get_or_create(pm);
+    if (!na)
+	return 0;
+    view_out->vals = na->vals;
+    view_out->tags = na->tags;
+    view_out->len = na->len;
+    view_out->dirty_lo = &na->dirty_lo;
+    view_out->dirty_hi = &na->dirty_hi;
+    view_out->arr = na->arr;
+    view_out->pm = pm;
+    return 1;
+}
+
+/**/
+int
+psh_num_arr_fill_elem(struct psh_num_arr_view *v, size_t pos, mnumber *out)
+{
+    mnumber mn;
+    if (pos >= v->len || !v->arr)
+	return 0;
+    if (psh_parse_math_elem_num(v->arr[pos], &mn)) {
+	v->vals[pos] = mn;
+	v->tags[pos] = 1;
+	*out = mn;
+	return 1;
+    }
+    v->tags[pos] = 3;
+    return 0;
+}
+
+/**/
+int
+psh_num_arr_read(Param pm, zlong idx1, mnumber *out)
+{
+    struct psh_num_arr *na;
+    size_t pos;
+
+    if (idx1 == 0) {
+	out->type = MN_INTEGER;
+	out->u.l = 0;
+	return 1;
+    }
+    na = psh_num_arr_get_or_create(pm);
+    if (!na)
+	return 0;
+    if (idx1 < 0) {
+	zlong p = (zlong)na->len + idx1;
+	if (p < 0 || p >= (zlong)na->len) {
+	    if (isset(UNSET)) {
+		out->type = MN_INTEGER;
+		out->u.l = 0;
+		return 1;
+	    }
+	    return 0;
+	}
+	pos = (size_t)p;
+    } else if ((size_t)idx1 > na->len) {
+	if (isset(UNSET)) {
+	    out->type = MN_INTEGER;
+	    out->u.l = 0;
+	    return 1;
+	}
+	return 0;
+    } else {
+	pos = (size_t)(idx1 - 1);
+    }
+
+    if (na->tags[pos] == 1 || na->tags[pos] == 2) {
+	*out = na->vals[pos];
+	return 1;
+    }
+    if (na->tags[pos] == 3)
+	return 0;
+    if (psh_parse_math_elem_num(na->arr[pos], out)) {
+	na->vals[pos] = *out;
+	na->tags[pos] = 1;
+	return 1;
+    }
+    na->tags[pos] = 3;
+    return 0;
+}
+
+/**/
+int
+psh_num_arr_write(Param pm, zlong idx1, mnumber val,
+		  size_t *orig_len_out, unsigned char *prev_tag_out,
+		  mnumber *prev_val_out)
+{
+    struct psh_num_arr *na;
+    size_t pos;
+
+    if (idx1 <= 0 || idx1 > INT_MAX)
+	return 0;
+    if (!pm || PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu || pm->env || pm->ename ||
+	(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_READONLY |
+			   PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNIQUE | PM_ARRAY_EXPOSED)))
+	return 0;
+    if (psh_arr_slab_mask)
+	psh_slab_materialize(pm);
+    na = psh_num_arr_get_or_create(pm);
+    if (!na)
+	return 0;
+    pos = (size_t)(idx1 - 1);
+    if (orig_len_out)
+	*orig_len_out = na->len;
+
+    if (pos >= na->len) {
+	size_t new_len = pos + 1;
+	size_t old_len = na->len;
+	size_t i;
+	char **new_arr;
+	if (new_len > old_len + 1024)
+	    return 0;
+#ifndef ZSH_MEM
+	if (psh_arr_caps || psh_arr_caps_ensure()) {
+	    struct psh_arr_cap *ac =
+		&psh_arr_caps[((uintptr_t)pm >> 4) & (PSH_ARR_CAP_SIZE - 1)];
+	    size_t need = new_len + 1;
+	    size_t cur_cap = (na->arr && ac->pm == pm && ac->arr == na->arr) ?
+			     ac->cap : 0;
+	    if (cur_cap >= need) {
+		new_arr = na->arr;
+	    } else {
+		size_t ncap = cur_cap ? cur_cap : 16;
+		while (ncap < need)
+		    ncap = (ncap < 65536) ? (ncap << 1) : (ncap + (ncap >> 1));
+		new_arr = na->arr ?
+		    (char **)zrealloc(na->arr, ncap * sizeof(char *)) :
+		    (char **)zalloc(ncap * sizeof(char *));
+		cur_cap = ncap;
+	    }
+	    for (i = old_len; i < new_len; i++)
+		new_arr[i] = ztrdup("");
+	    new_arr[new_len] = NULL;
+	    pm->u.arr = new_arr;
+	    na->arr = new_arr;
+	    ac->pm = pm;
+	    ac->arr = new_arr;
+	    ac->len = new_len;
+	    ac->cap = cur_cap;
+	} else
+#endif
+	{
+	    new_arr = na->arr ?
+		(char **)zrealloc(na->arr, (new_len + 1) * sizeof(char *)) :
+		(char **)zalloc((new_len + 1) * sizeof(char *));
+	    for (i = old_len; i < new_len; i++)
+		new_arr[i] = ztrdup("");
+	    new_arr[new_len] = NULL;
+	    pm->u.arr = new_arr;
+	    na->arr = new_arr;
+	}
+	if (new_len > na->cap) {
+	    size_t ncap = na->cap ? na->cap : 16;
+	    mnumber *nv;
+	    unsigned char *nt;
+	    while (ncap < new_len)
+		ncap = (ncap < 65536) ? (ncap << 1) : (ncap + (ncap >> 1));
+	    queue_signals();
+	    nv = (mnumber *)realloc(na->vals, ncap * sizeof(mnumber));
+	    nt = (unsigned char *)realloc(na->tags, ncap * sizeof(unsigned char));
+	    unqueue_signals();
+	    if (!nv || !nt) {
+		if (nv) na->vals = nv;
+		if (nt) na->tags = nt;
+		na->len = new_len;
+		return 0;
+	    }
+	    memset(nt + na->cap, 0, ncap - na->cap);
+	    na->vals = nv;
+	    na->tags = nt;
+	    na->cap = ncap;
+	}
+	if (old_len < new_len)
+	    memset(na->tags + old_len, 0, new_len - old_len);
+	na->len = new_len;
+	if (new_len >= 64) {
+	    unsigned aslot = ((size_t)pm >> 4) & 63;
+	    array_lengths[aslot].pm = pm;
+	    array_lengths[aslot].array = na->arr;
+	    array_lengths[aslot].bound = (unsigned)new_len;
+	}
+	if (prev_tag_out)
+	    *prev_tag_out = 0;
+    } else {
+	if (prev_tag_out)
+	    *prev_tag_out = na->tags[pos];
+	if (prev_val_out)
+	    *prev_val_out = na->vals[pos];
+    }
+
+    pm->node.flags &= ~PM_DEFAULTED;
+    na->vals[pos] = val;
+    na->tags[pos] = 2;
+    if (pos < na->dirty_lo)
+	na->dirty_lo = pos;
+    if (pos + 1 > na->dirty_hi)
+	na->dirty_hi = pos + 1;
+    return 1;
+}
+
+/**/
+void
+psh_num_arr_rollback(Param pm, zlong idx1, size_t orig_len,
+		     unsigned char prev_tag, mnumber prev_val)
+{
+    int slot;
+    struct psh_num_arr *na;
+    size_t pos;
+
+    if (!psh_num_arr_mask || idx1 <= 0)
+	return;
+    slot = psh_num_arr_find_slot(pm);
+    if (slot < 0)
+	return;
+    na = &psh_num_arrs[slot];
+    pos = (size_t)(idx1 - 1);
+    if (orig_len < na->len && na->arr) {
+	size_t i;
+	for (i = orig_len; i < na->len; i++)
+	    zsfree(na->arr[i]);
+	na->arr[orig_len] = NULL;
+	na->len = orig_len;
+	if (na->dirty_hi > orig_len)
+	    na->dirty_hi = orig_len;
+	invalidate_array_length(pm);
+    } else if (pos < na->len) {
+	na->tags[pos] = prev_tag;
+	na->vals[pos] = prev_val;
+    }
+}
+
 /**/
 static void
 invalidate_array_length(Param pm)
@@ -1036,8 +1767,10 @@ invalidate_array_length(Param pm)
 char **
 getarrayreadonly(Param pm)
 {
-    if (pm->gsu.a == &stdarray_gsu)
+    if (pm->gsu.a == &stdarray_gsu) {
+	psh_num_arr_flush(pm);
 	return pm->u.arr ? pm->u.arr : &nullarray;
+    }
     pm->node.flags |= PM_ARRAY_EXPOSED;
     return pm->gsu.a->getfn(pm);
 }
@@ -1103,6 +1836,7 @@ psh_math_array_elem(Param pm, zlong idx, const char **elem_out)
     }
     if (idx < 0 || idx > INT_MAX)
 	return 0;
+    psh_num_arr_flush(pm);
     arr = pm->u.arr;
     if (!arr) {
 	if (isset(UNSET)) {
@@ -1681,7 +2415,7 @@ assigngetset(Param pm)
 /* Bounded freelist of recycled struct param heap blocks to avoid malloc/free
  * churn on local variable creation and function scope teardown.  Every block
  * remains a genuine zalloc(sizeof(struct param)) allocation. */
-#define PARAM_POOL_MAX 64
+#define PARAM_POOL_MAX 256
 static Param param_pool;
 static int param_pool_count;
 
@@ -1907,7 +2641,11 @@ enum {
     PSH_WIC_MISS  = 1,
     PSH_WIC_LIT   = 2,
     PSH_WIC_POS   = 3,
-    PSH_WIC_PARAM = 4
+    PSH_WIC_PARAM = 4,
+    PSH_WIC_POS_LEN   = 5,
+    PSH_WIC_PARAM_LEN = 6,
+    PSH_WIC_ELEM      = 7,
+    PSH_WIC_HASH2     = 8
 };
 
 struct psh_word_ic_entry {
@@ -1915,15 +2653,19 @@ struct psh_word_ic_entry {
     unsigned long eprog_gen;
     unsigned long param_gen;
     Param pm;
+    Param pm2;
+    Param pm3;
     const char *ptr;
     unsigned int len;
-    unsigned int tail_k;
+    int tail_k;
     int local_lvl;
     unsigned char kind;
     unsigned char quoted;
-    unsigned char flags; /* bit 0: has_def, bit 1: def_colon, bit 2: inline_lit */
+    unsigned char flags; /* bit 0: has_def, bit 1: def_colon, bit 2: inline_lit, bit 3: width_m/idx_var */
     unsigned char pos_idx;
     char lit[28];
+    char lit2[20];
+    char lit3[20];
 };
 
 static struct psh_word_ic_entry *psh_word_ic;
@@ -2087,6 +2829,168 @@ psh_peek_eval_pm(Param pm, int quoted, int has_def, int def_colon,
     return 0;
 }
 
+static inline int
+psh_peek_fmt_zlong(zlong v, int quoted, int *quoted_out,
+		   const char **val_out, size_t *len_out, char numbuf[32])
+{
+    if (quoted_out)
+	*quoted_out = quoted;
+    if (!len_out) {
+	*val_out = "1";
+	return 1;
+    }
+    if (!numbuf)
+	return 0;
+    {
+	char *q = numbuf + 31;
+	zulong uv = (v < 0) ? (zulong)0 - (zulong)v : (zulong)v;
+	*q = '\0';
+	do {
+	    *--q = (char)('0' + (uv % 10));
+	    uv /= 10;
+	} while (uv);
+	if (v < 0)
+	    *--q = '-';
+	*val_out = q;
+	*len_out = (size_t)((numbuf + 31) - q);
+	return 1;
+    }
+}
+
+static inline int
+psh_peek_eval_idx_pm(Param ipm, zlong *out)
+{
+    if (!ipm || (ipm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL)))
+	return 0;
+    if (PM_TYPE(ipm->node.flags) == PM_INTEGER && ipm->gsu.i == &stdinteger_gsu) {
+	*out = ipm->u.val;
+	return 1;
+    }
+    if (PM_TYPE(ipm->node.flags) == PM_SCALAR && ipm->gsu.s == &stdscalar_gsu) {
+	const char *sv = ipm->u.str;
+	if (!sv || !*sv) { *out = 0; return 1; }
+	{
+	    const unsigned char *q = (const unsigned char *)sv;
+	    zlong iv = 0;
+	    int neg = 0, dig = 0;
+	    if (*q == '-') { neg = 1; q++; }
+	    else if (*q == '+') q++;
+	    while ((unsigned char)(*q - '0') <= 9U && dig < 12) {
+		iv = iv * 10 + (zlong)(*q - '0');
+		q++; dig++;
+	    }
+	    if (*q == '\0' && dig > 0) {
+		*out = neg ? -iv : iv;
+		return 1;
+	    }
+	}
+    }
+    return 0;
+}
+
+static inline int
+psh_peek_append_key_pm(Param kpm, char *dst, size_t cap, size_t *pos_io)
+{
+    size_t pos = *pos_io;
+    if (!kpm || (kpm->node.flags & PM_UNSET)) {
+	if (unset(UNSET))
+	    return 0;
+	return 1;
+    }
+    if (kpm->node.flags & (PM_AUTOLOAD|PM_SPECIAL|PM_TIED|
+			   PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|PM_LOWER|PM_UPPER))
+	return 0;
+    if (PM_TYPE(kpm->node.flags) == PM_INTEGER &&
+	kpm->gsu.i == &stdinteger_gsu && !kpm->base && !kpm->width) {
+	char tmp[24], *q = tmp + 23;
+	zlong v = kpm->u.val;
+	zulong uv = (v < 0) ? (zulong)0 - (zulong)v : (zulong)v;
+	size_t n;
+	do { *--q = (char)('0' + (uv % 10)); uv /= 10; } while (uv);
+	if (v < 0) *--q = '-';
+	n = (size_t)((tmp + 23) - q);
+	if (pos + n >= cap)
+	    return 0;
+	memcpy(dst + pos, q, n);
+	*pos_io = pos + n;
+	return 1;
+    }
+    if (PM_TYPE(kpm->node.flags) == PM_SCALAR && kpm->gsu.s == &stdscalar_gsu) {
+	const char *sv = kpm->u.str;
+	size_t n = sv ? strlen(sv) : 0;
+	if (pos + n >= cap)
+	    return 0;
+	if (n)
+	    memcpy(dst + pos, sv, n);
+	*pos_io = pos + n;
+	return 1;
+    }
+    return 0;
+}
+
+static inline int
+psh_peek_eval_hash2(Param pm, Param k1pm, Param k2pm, int sep_ch, int has_k2,
+		    int quoted, int has_def, int def_colon,
+		    const char *def_start, size_t def_len,
+		    int *quoted_out, const char **val_out, size_t *len_out)
+{
+    char keybuf[96];
+    size_t klen = 0;
+    Param epm = NULL;
+
+    if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+				  PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+				  PM_LOWER|PM_UPPER)) ||
+	PM_TYPE(pm->node.flags) != PM_HASHED || pm->gsu.h != &stdhash_gsu)
+	return 0;
+    if (pm->u.hash &&
+	(pm->u.hash->getnode != realparamtab->getnode ||
+	 pm->u.hash->hash != hasher || pm->u.hash->cmpnodes != strcmp))
+	return 0;
+    if (!psh_peek_append_key_pm(k1pm, keybuf, sizeof(keybuf), &klen))
+	return 0;
+    if (sep_ch) {
+	if (klen + 1 >= sizeof(keybuf))
+	    return 0;
+	keybuf[klen++] = (char)sep_ch;
+    }
+    if (has_k2 && !psh_peek_append_key_pm(k2pm, keybuf, sizeof(keybuf), &klen))
+	return 0;
+    keybuf[klen] = '\0';
+    if (pm->u.hash)
+	epm = (Param)gethashnode2(pm->u.hash, keybuf);
+    if (!epm || (epm->node.flags & PM_UNSET)) {
+	if (has_def) {
+	    if (quoted_out) *quoted_out = quoted;
+	    if (len_out) { *val_out = def_start; *len_out = def_len; }
+	    else *val_out = def_len ? "x" : "";
+	    return 1;
+	}
+	if (unset(UNSET))
+	    return 0;
+	if (quoted_out) *quoted_out = quoted;
+	*val_out = "";
+	if (len_out) *len_out = 0;
+	return 1;
+    }
+    if (PM_TYPE(epm->node.flags) != PM_SCALAR || epm->gsu.s != &stdscalar_gsu ||
+	(epm->node.flags & (PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|PM_LOWER|PM_UPPER)))
+	return 0;
+    {
+	const char *sv = epm->u.str ? epm->u.str : "";
+	if (has_def && def_colon && !*sv) {
+	    if (quoted_out) *quoted_out = quoted;
+	    if (len_out) { *val_out = def_start; *len_out = def_len; }
+	    else *val_out = def_len ? "x" : "";
+	    return 1;
+	}
+	if (quoted_out) *quoted_out = quoted;
+	*val_out = sv;
+	if (len_out) *len_out = strlen(sv);
+	return 1;
+    }
+}
+
 /**/
 int
 psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
@@ -2146,6 +3050,130 @@ psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
 		    *quoted_out = ic->quoted;
 		return 1;
 	    }
+	    case PSH_WIC_POS_LEN: {
+		int idx = ic->pos_idx;
+		char **pp = pparams;
+		char *sv;
+		zlong cnt;
+		while (idx > 0 && pp && *pp) {
+		    pp++;
+		    idx--;
+		}
+		if (!pp || !*pp) {
+		    if (unset(UNSET))
+			return 0;
+		    cnt = 0;
+		} else {
+		    sv = *pp;
+		    if (!*sv)
+			cnt = 0;
+		    else if (!isset(MULTIBYTE))
+			cnt = (zlong)ztrlen(sv);
+		    else
+			cnt = (zlong)mb_metastrlenend(sv, (ic->flags & 8) ? 1 : 0, NULL);
+		}
+		return psh_peek_fmt_zlong(cnt, ic->quoted, quoted_out,
+					  val_out, len_out, numbuf);
+	    }
+	    case PSH_WIC_PARAM_LEN: {
+		Param pm;
+		zlong cnt;
+		if (paramtab != realparamtab)
+		    return 0;
+		if (ic->param_gen == psh_param_struct_gen &&
+		    ic->local_lvl == locallevel) {
+		    pm = ic->pm;
+		} else {
+		    pm = (Param)gethashnode2(realparamtab, ic->lit);
+		    ic->pm = pm;
+		    ic->param_gen = psh_param_struct_gen;
+		    ic->local_lvl = locallevel;
+		}
+		if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+					      PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+					      PM_LOWER|PM_UPPER)))
+		    return 0;
+		if (ic->flags & 8) {
+		    char *sv;
+		    if (PM_TYPE(pm->node.flags) != PM_SCALAR ||
+			pm->gsu.s != &stdscalar_gsu)
+			return 0;
+		    sv = pm->u.str;
+		    cnt = (!sv || !*sv) ? 0 : (zlong)mb_metastrlenend(sv, 1, NULL);
+		} else if (!psh_fast_param_len(pm, &cnt)) {
+		    return 0;
+		}
+		return psh_peek_fmt_zlong(cnt, ic->quoted, quoted_out,
+					  val_out, len_out, numbuf);
+	    }
+	    case PSH_WIC_ELEM: {
+		Param pm, ipm = NULL;
+		zlong idx;
+		const char *ev = NULL;
+		size_t elen = 0;
+		if (paramtab != realparamtab || isset(KSHARRAYS))
+		    return 0;
+		if (ic->param_gen == psh_param_struct_gen &&
+		    ic->local_lvl == locallevel) {
+		    pm = ic->pm;
+		    ipm = ic->pm2;
+		} else {
+		    pm = (Param)gethashnode2(realparamtab, ic->lit);
+		    ipm = (ic->flags & 8) ?
+			(Param)gethashnode2(realparamtab, ic->lit2) : NULL;
+		    ic->pm = pm;
+		    ic->pm2 = ipm;
+		    ic->param_gen = psh_param_struct_gen;
+		    ic->local_lvl = locallevel;
+		}
+		if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+					      PM_TIED|PM_LEFT|PM_RIGHT_B|
+					      PM_RIGHT_Z|PM_LOWER|PM_UPPER)))
+		    return 0;
+		if (ic->flags & 8) {
+		    if (!psh_peek_eval_idx_pm(ipm, &idx))
+			return 0;
+		} else {
+		    idx = (zlong)ic->tail_k;
+		}
+		if (!psh_fast_param_elem(pm, idx, &ev, &elen))
+		    return 0;
+		if (quoted_out)
+		    *quoted_out = ic->quoted;
+		if (len_out) {
+		    *val_out = ev;
+		    *len_out = elen;
+		} else {
+		    *val_out = elen ? "x" : "";
+		}
+		return 1;
+	    }
+	    case PSH_WIC_HASH2: {
+		Param pm, k1pm, k2pm = NULL;
+		if (paramtab != realparamtab)
+		    return 0;
+		if (ic->param_gen == psh_param_struct_gen &&
+		    ic->local_lvl == locallevel) {
+		    pm = ic->pm;
+		    k1pm = ic->pm2;
+		    k2pm = ic->pm3;
+		} else {
+		    pm = (Param)gethashnode2(realparamtab, ic->lit);
+		    k1pm = (Param)gethashnode2(realparamtab, ic->lit2);
+		    k2pm = (ic->flags & 8) ?
+			(Param)gethashnode2(realparamtab, ic->lit3) : NULL;
+		    ic->pm = pm;
+		    ic->pm2 = k1pm;
+		    ic->pm3 = k2pm;
+		    ic->param_gen = psh_param_struct_gen;
+		    ic->local_lvl = locallevel;
+		}
+		return psh_peek_eval_hash2(pm, k1pm, k2pm, ic->tail_k,
+					   (ic->flags & 8) != 0,
+					   ic->quoted, ic->flags & 1,
+					   ic->flags & 2, ic->ptr, ic->len,
+					   quoted_out, val_out, len_out);
+	    }
 	    case PSH_WIC_PARAM: {
 		Param pm;
 		if (paramtab != realparamtab)
@@ -2161,7 +3189,7 @@ psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
 		}
 		return psh_peek_eval_pm(pm, ic->quoted,
 					ic->flags & 1, ic->flags & 2,
-					ic->ptr, ic->len, ic->tail_k,
+					ic->ptr, ic->len, (size_t)ic->tail_k,
 					quoted_out, val_out, len_out, numbuf);
 	    }
 	    default:
@@ -2326,6 +3354,117 @@ psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
 	p++;
     }
 
+    /* Length / display-width expansions: ${#1}..${#9}, ${#var}, ${(m)#var} */
+    if (braced) {
+	const char *lp = p;
+	int width_m = 0;
+	if ((*lp == '(' || *lp == Inpar) && lp[1] == 'm' &&
+	    (lp[2] == ')' || lp[2] == Outpar)) {
+	    width_m = 1;
+	    lp += 3;
+	}
+	if (*lp == Pound || *lp == '#') {
+	    lp++;
+	    if (*lp >= '1' && *lp <= '9' && lp[1] == Outbrace) {
+		const char *end = lp + 2;
+		if (quoted) {
+		    if (*end != Dnull)
+			goto cache_miss;
+		    end++;
+		}
+		if (*end != '\0')
+		    goto cache_miss;
+		{
+		    int idx = *lp - '1';
+		    char **pp = pparams;
+		    char *sv;
+		    zlong cnt;
+		    if (ic) {
+			ic->pc = site_pc;
+			ic->eprog_gen = psh_eprog_gen;
+			ic->kind = PSH_WIC_POS_LEN;
+			ic->quoted = (unsigned char)quoted;
+			ic->pos_idx = (unsigned char)idx;
+			ic->flags = width_m ? 8 : 0;
+		    }
+		    while (idx > 0 && pp && *pp) { pp++; idx--; }
+		    if (!pp || !*pp) {
+			if (unset(UNSET))
+			    return 0;
+			cnt = 0;
+		    } else {
+			sv = *pp;
+			if (!*sv)
+			    cnt = 0;
+			else if (!isset(MULTIBYTE))
+			    cnt = (zlong)ztrlen(sv);
+			else
+			    cnt = (zlong)mb_metastrlenend(sv, width_m, NULL);
+		    }
+		    return psh_peek_fmt_zlong(cnt, quoted, quoted_out,
+					      val_out, len_out, numbuf);
+		}
+	    }
+	    if ((unsigned char)*lp <= 0x7f &&
+		(typtab[(unsigned char)*lp] & IIDENT) && !idigit(*lp)) {
+		char nbuf[28];
+		size_t nl = 0;
+		while ((unsigned char)*lp <= 0x7f &&
+		       (typtab[(unsigned char)*lp] & IIDENT)) {
+		    if (nl >= sizeof(nbuf) - 1)
+			goto cache_miss;
+		    nbuf[nl++] = *lp++;
+		}
+		if (*lp == Outbrace) {
+		    const char *end = lp + 1;
+		    if (quoted) {
+			if (*end != Dnull)
+			    goto cache_miss;
+			end++;
+		    }
+		    if (*end != '\0')
+			goto cache_miss;
+		    if (paramtab != realparamtab)
+			return 0;
+		    nbuf[nl] = '\0';
+		    {
+			Param pm = (Param)gethashnode2(realparamtab, nbuf);
+			zlong cnt;
+			if (ic) {
+			    ic->pc = site_pc;
+			    ic->eprog_gen = psh_eprog_gen;
+			    ic->param_gen = psh_param_struct_gen;
+			    ic->local_lvl = locallevel;
+			    ic->pm = pm;
+			    ic->kind = PSH_WIC_PARAM_LEN;
+			    ic->quoted = (unsigned char)quoted;
+			    ic->flags = width_m ? 8 : 0;
+			    memcpy(ic->lit, nbuf, nl + 1);
+			}
+			if (!pm || (pm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+						      PM_LEFT|PM_RIGHT_B|PM_RIGHT_Z|
+						      PM_LOWER|PM_UPPER)))
+			    return 0;
+			if (width_m) {
+			    char *sv;
+			    if (PM_TYPE(pm->node.flags) != PM_SCALAR ||
+				pm->gsu.s != &stdscalar_gsu)
+				return 0;
+			    sv = pm->u.str;
+			    cnt = (!sv || !*sv) ? 0 :
+				(zlong)mb_metastrlenend(sv, 1, NULL);
+			} else if (!psh_fast_param_len(pm, &cnt)) {
+			    return 0;
+			}
+			return psh_peek_fmt_zlong(cnt, quoted, quoted_out,
+						  val_out, len_out, numbuf);
+		    }
+		}
+	    }
+	    goto cache_miss;
+	}
+    }
+
     /* Positional parameter $1..$9, ${1}..${9}, ${1:-def}, ${1-def} */
     if (*p >= '1' && *p <= '9') {
 	int idx = *p - '1';
@@ -2427,6 +3566,220 @@ psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
 	    p++;
 	}
 	namebuf[nlen] = '\0';
+	/* Indexed/scalar single element $var[idx] / ${var[idx]} / "${var[idx]}"
+	 * or 1-2 var assoc lookup ${map[$k]-def} / $map[$x,$y] */
+	if (*p == '[' || *p == Inbrack) {
+	    char close_br = (*p == Inbrack) ? Outbrack : ']';
+	    const char *sp = p + 1;
+
+	    /* Case 1: composite assoc key [$x,$y] or [$k] */
+	    if (*sp == String || *sp == Qstring || *sp == '$') {
+		char k1[20], k2[20];
+		size_t k1l = 0, k2l = 0;
+		int sep_ch = 0, has_k2 = 0;
+		const char *kp = sp + 1;
+		int kbr = (*kp == Inbrace || *kp == '{');
+		if (kbr) kp++;
+		if ((unsigned char)*kp <= 0x7f &&
+		    (typtab[(unsigned char)*kp] & IIDENT) && !idigit(*kp)) {
+		    while ((unsigned char)*kp <= 0x7f &&
+			   (typtab[(unsigned char)*kp] & IIDENT)) {
+			if (k1l >= sizeof(k1) - 1) { k1l = 0; break; }
+			k1[k1l++] = *kp++;
+		    }
+		}
+		if (k1l > 0) {
+		    if (kbr) {
+			if (*kp != Outbrace && *kp != '}') k1l = 0;
+			else kp++;
+		    }
+		}
+		if (k1l > 0 && *kp != close_br) {
+		    unsigned char sc = (unsigned char)*kp;
+		    if (sc == (unsigned char)Comma) { sep_ch = ','; kp++; }
+		    else if (sc == (unsigned char)Dash) { sep_ch = '-'; kp++; }
+		    else if (sc >= 0x20 && sc <= 0x7e && !itok((char)sc)) {
+			sep_ch = (int)sc;
+			kp++;
+		    } else {
+			k1l = 0;
+		    }
+		    if (k1l > 0 && (*kp == String || *kp == Qstring || *kp == '$')) {
+			int kbr2;
+			kp++;
+			kbr2 = (*kp == Inbrace || *kp == '{');
+			if (kbr2) kp++;
+			if ((unsigned char)*kp <= 0x7f &&
+			    (typtab[(unsigned char)*kp] & IIDENT) && !idigit(*kp)) {
+			    while ((unsigned char)*kp <= 0x7f &&
+				   (typtab[(unsigned char)*kp] & IIDENT)) {
+				if (k2l >= sizeof(k2) - 1) { k2l = 0; break; }
+				k2[k2l++] = *kp++;
+			    }
+			}
+			if (k2l > 0 && kbr2) {
+			    if (*kp != Outbrace && *kp != '}') k2l = 0;
+			    else kp++;
+			}
+			if (k2l > 0) has_k2 = 1;
+			else k1l = 0;
+		    }
+		}
+		if (k1l > 0 && *kp == close_br) {
+		    const char *ap = kp + 1;
+		    int h_def = 0, h_col = 0;
+		    const char *hd_s = NULL;
+		    size_t hd_l = 0;
+		    int tail_ok = 1;
+		    if (braced) {
+			if (*ap == ':' && (ap[1] == '-' || ap[1] == Dash)) {
+			    h_def = 1; h_col = 1; ap += 2;
+			} else if (*ap == '-' || *ap == Dash) {
+			    h_def = 1; ap += 1;
+			}
+			if (h_def) {
+			    hd_s = ap;
+			    while (*ap != Outbrace) {
+				if (!*ap || *ap == Meta || itok(*ap)) {
+				    tail_ok = 0; break;
+				}
+				ap++;
+			    }
+			    hd_l = (size_t)(ap - hd_s);
+			}
+			if (!tail_ok || *ap != Outbrace)
+			    tail_ok = 0;
+			else
+			    ap++;
+		    }
+		    if (tail_ok && quoted) {
+			if (*ap != Dnull) tail_ok = 0;
+			else ap++;
+		    }
+		    if (tail_ok && *ap == '\0' && paramtab == realparamtab) {
+			Param hpm, k1pm, k2pm = NULL;
+			k1[k1l] = '\0';
+			k2[k2l] = '\0';
+			hpm = (Param)gethashnode2(realparamtab, namebuf);
+			k1pm = (Param)gethashnode2(realparamtab, k1);
+			if (has_k2)
+			    k2pm = (Param)gethashnode2(realparamtab, k2);
+			if (ic && nlen < (int)sizeof(ic->lit)) {
+			    ic->pc = site_pc;
+			    ic->eprog_gen = psh_eprog_gen;
+			    ic->param_gen = psh_param_struct_gen;
+			    ic->local_lvl = locallevel;
+			    ic->pm = hpm;
+			    ic->pm2 = k1pm;
+			    ic->pm3 = k2pm;
+			    ic->kind = PSH_WIC_HASH2;
+			    ic->quoted = (unsigned char)quoted;
+			    ic->flags = (unsigned char)((h_def ? 1 : 0) |
+							(h_col ? 2 : 0) |
+							(has_k2 ? 8 : 0));
+			    ic->ptr = hd_s;
+			    ic->len = (unsigned int)hd_l;
+			    ic->tail_k = sep_ch;
+			    memcpy(ic->lit, namebuf, (size_t)nlen + 1);
+			    memcpy(ic->lit2, k1, k1l + 1);
+			    if (has_k2)
+				memcpy(ic->lit3, k2, k2l + 1);
+			}
+			return psh_peek_eval_hash2(hpm, k1pm, k2pm, sep_ch,
+						   has_k2, quoted, h_def, h_col,
+						   hd_s, hd_l, quoted_out,
+						   val_out, len_out);
+		    }
+		}
+	    }
+
+	    /* Case 2: single element $arr[idx] / $str[i] where idx is plain
+	     * non-zero int literal or plain ASCII ident variable. */
+	    if (!isset(KSHARRAYS) && paramtab == realparamtab) {
+		int idx_is_var = 0;
+		zlong lit_idx = 0;
+		char ivar[20];
+		size_t ivlen = 0;
+		const char *ep = sp;
+		int idx_ok = 0;
+
+		if (*ep == '-' || *ep == Dash ||
+		    (unsigned char)(*ep - '0') <= 9U) {
+		    int neg = 0, dig = 0;
+		    if (*ep == '-' || *ep == Dash) { neg = 1; ep++; }
+		    while ((unsigned char)(*ep - '0') <= 9U && dig < 9) {
+			lit_idx = lit_idx * 10 + (*ep - '0');
+			ep++; dig++;
+		    }
+		    if (dig > 0 && *ep == close_br && lit_idx > 0) {
+			if (neg) lit_idx = -lit_idx;
+			idx_ok = 1;
+		    }
+		} else if ((unsigned char)*ep <= 0x7f &&
+			   (typtab[(unsigned char)*ep] & IIDENT) && !idigit(*ep)) {
+		    while ((unsigned char)*ep <= 0x7f &&
+			   (typtab[(unsigned char)*ep] & IIDENT)) {
+			if (ivlen >= sizeof(ivar) - 1) { ivlen = 0; break; }
+			ivar[ivlen++] = *ep++;
+		    }
+		    if (ivlen > 0 && *ep == close_br) {
+			ivar[ivlen] = '\0';
+			idx_is_var = 1;
+			idx_ok = 1;
+		    }
+		}
+		if (idx_ok) {
+		    const char *ap = ep + 1;
+		    int tail_ok = 1;
+		    if (braced) {
+			if (*ap != Outbrace) tail_ok = 0;
+			else ap++;
+		    }
+		    if (tail_ok && quoted) {
+			if (*ap != Dnull) tail_ok = 0;
+			else ap++;
+		    }
+		    if (tail_ok && *ap == '\0') {
+			Param epm = (Param)gethashnode2(realparamtab, namebuf);
+			Param ipm = idx_is_var ?
+			    (Param)gethashnode2(realparamtab, ivar) : NULL;
+			zlong idx_val = lit_idx;
+			const char *ev = NULL;
+			size_t elen = 0;
+
+			if (epm && !(epm->node.flags & (PM_UNSET|PM_AUTOLOAD|PM_SPECIAL|
+							PM_TIED|PM_LEFT|PM_RIGHT_B|
+							PM_RIGHT_Z|PM_LOWER|PM_UPPER)) &&
+			    (PM_TYPE(epm->node.flags) == PM_ARRAY ||
+			     PM_TYPE(epm->node.flags) == PM_SCALAR)) {
+			    if (ic && nlen < (int)sizeof(ic->lit)) {
+				ic->pc = site_pc;
+				ic->eprog_gen = psh_eprog_gen;
+				ic->param_gen = psh_param_struct_gen;
+				ic->local_lvl = locallevel;
+				ic->pm = epm;
+				ic->pm2 = ipm;
+				ic->kind = PSH_WIC_ELEM;
+				ic->quoted = (unsigned char)quoted;
+				ic->flags = idx_is_var ? 8 : 0;
+				ic->tail_k = (int)lit_idx;
+				memcpy(ic->lit, namebuf, (size_t)nlen + 1);
+				if (idx_is_var)
+				    memcpy(ic->lit2, ivar, ivlen + 1);
+			    }
+			    if (idx_is_var && !psh_peek_eval_idx_pm(ipm, &idx_val))
+				return 0;
+			    if (!psh_fast_param_elem(epm, idx_val, &ev, &elen))
+				return 0;
+			    if (quoted_out) *quoted_out = quoted;
+			    if (len_out) { *val_out = ev; *len_out = elen; }
+			    else *val_out = elen ? "x" : "";
+			    return 1;
+			}
+		    }
+		}
+	    }
+	}
 	if (braced) {
 	    if (*p == ':' && (p[1] == '-' || p[1] == Dash)) {
 		has_def = 1;
@@ -2496,7 +3849,7 @@ psh_peek_word_value_site(Wordcode site_pc, const char *raw, int *quoted_out,
 	    ic->flags = (unsigned char)((has_def ? 1 : 0) | (def_colon ? 2 : 0));
 	    ic->ptr = def_start;
 	    ic->len = (unsigned int)def_len;
-	    ic->tail_k = (unsigned int)tail_k;
+	    ic->tail_k = (int)tail_k;
 	    memcpy(ic->lit, namebuf, (size_t)nlen + 1);
 	}
 	return psh_peek_eval_pm(pm, quoted, has_def, def_colon,
@@ -2707,6 +4060,22 @@ psh_fast_assign_word_site(Wordcode name_pc, const char *name,
 	    if (rlen == 0) {
 		if (pm->u.str) {
 		    queue_signals();
+#ifndef ZSH_MEM
+		    if (psh_scalar_caps) {
+			struct psh_scalar_cap *sc =
+			    &psh_scalar_caps[((uintptr_t)pm >> 4) &
+					     (PSH_SCALAR_CAP_SIZE - 1)];
+			if (sc->gen == psh_scalar_cap_gen && sc->pm == pm &&
+			    sc->ptr == pm->u.str && sc->cap <= 256) {
+			    invalidate_scalar_cursor_only(pm);
+			    pm->u.str[0] = '\0';
+			    sc->len = 0;
+			    sc->ascii = 1;
+			    unqueue_signals();
+			    return 1;
+			}
+		    }
+#endif
 		    invalidate_scalar_cursor(pm);
 		    zsfree(pm->u.str);
 		    pm->u.str = NULL;
@@ -2716,14 +4085,50 @@ psh_fast_assign_word_site(Wordcode name_pc, const char *name,
 	    }
 	    if (rhs == pm->u.str && pm->u.str[rlen] == '\0')
 		return 1;
+#ifndef ZSH_MEM
+	    if (pm->u.str && psh_scalar_caps) {
+		struct psh_scalar_cap *sc;
+		queue_signals();
+		sc = &psh_scalar_caps[((uintptr_t)pm >> 4) &
+				      (PSH_SCALAR_CAP_SIZE - 1)];
+		if (sc->gen == psh_scalar_cap_gen && sc->pm == pm &&
+		    sc->ptr == pm->u.str && sc->cap >= rlen + 1) {
+		    invalidate_scalar_cursor_only(pm);
+		    memmove(pm->u.str, rhs, rlen);
+		    pm->u.str[rlen] = '\0';
+		    sc->len = rlen;
+		    sc->ascii = psh_is_plain_ascii(pm->u.str, rlen);
+		    unqueue_signals();
+		    return 1;
+		}
+		unqueue_signals();
+	    }
+#endif
 	    {
-		char *ns = (char *)zalloc(rlen + 1);
+		size_t alloc_cap = (rlen < 32) ? 32 : (rlen + 1);
+		char *ns = (char *)zalloc(alloc_cap);
 		memcpy(ns, rhs, rlen);
 		ns[rlen] = '\0';
 		queue_signals();
 		invalidate_scalar_cursor(pm);
 		zsfree(pm->u.str);
 		pm->u.str = ns;
+#ifndef ZSH_MEM
+		if (!psh_scalar_caps)
+		    psh_scalar_caps = (struct psh_scalar_cap *)
+			zshcalloc(PSH_SCALAR_CAP_SIZE * sizeof(*psh_scalar_caps));
+		if (psh_scalar_caps) {
+		    struct psh_scalar_cap *sc =
+			&psh_scalar_caps[((uintptr_t)pm >> 4) &
+					 (PSH_SCALAR_CAP_SIZE - 1)];
+		    sc->pm = pm;
+		    sc->ptr = ns;
+		    sc->len = rlen;
+		    sc->cap = alloc_cap;
+		    sc->gen = psh_scalar_cap_gen;
+		    sc->ascii = psh_is_plain_ascii(ns, rlen);
+		}
+#endif
 		unqueue_signals();
 	    }
 	    return 1;
@@ -3101,7 +4506,11 @@ psh_try_fast_hash_assign(const char *s, size_t slen, unsigned hv,
 	ns[rlen] = '\0';
 	epm->u.str = ns;
     }
-    addhashnode(ht, ztrdup(key), epm);
+    {
+	char *kdup = (char *)zalloc(klen + 1);
+	memcpy(kdup, key, klen + 1);
+	addhashnode(ht, kdup, epm);
+    }
     unqueue_signals();
     return pm;
 }
@@ -3181,17 +4590,33 @@ psh_try_fast_arr_assign(const char *s, size_t slen, unsigned hv,
 	    pm->u.arr &&
 	    psh_parse_fast_arr_idx(sub, &idx) &&
 	    array_length_ge(pm, pm->u.arr, (unsigned)idx)) {
-	    char **slotp = &pm->u.arr[idx - 1];
+	    char **slotp;
+	    char *slab_dup = NULL;
+	    if (!owned_val && psh_arr_slab_mask && psh_slab_find_slot(pm) >= 0) {
+		slab_dup = (char *)zalloc(rlen + 1);
+		if (rlen) memcpy(slab_dup, rhs, rlen);
+		slab_dup[rlen] = '\0';
+		rhs = slab_dup;
+	    }
+	    psh_slab_materialize(pm);
+	    psh_num_arr_touch_elem(pm, (size_t)(idx - 1), augment);
+	    slotp = &pm->u.arr[idx - 1];
 	    pm->node.flags &= ~PM_DEFAULTED;
 	    if (!augment) {
 		psh_invalidate_elem_cap_one(pm, (size_t)idx);
-		zsfree(*slotp);
 		if (owned_val) {
+		    zsfree(*slotp);
 		    *slotp = owned_val;
+		} else if (slab_dup) {
+		    zsfree(*slotp);
+		    *slotp = slab_dup;
+		} else if (rhs == *slotp && (*slotp)[rlen] == '\0') {
+		    /* Exact self-assignment a[i]="${a[i]}" is a no-op */
 		} else {
 		    char *ns = (char *)zalloc(rlen + 1);
-		    memcpy(ns, rhs, rlen);
+		    if (rlen) memcpy(ns, rhs, rlen);
 		    ns[rlen] = '\0';
+		    zsfree(*slotp);
 		    *slotp = ns;
 		}
 		unqueue_signals();
@@ -3204,18 +4629,24 @@ psh_try_fast_arr_assign(const char *s, size_t slen, unsigned hv,
 	    if (rlen == 0) {
 		if (owned_val)
 		    zsfree(owned_val);
+		if (slab_dup)
+		    zsfree(slab_dup);
 		unqueue_signals();
 		return pm;
 	    }
 	    if (!*slotp || !**slotp) {
 		psh_invalidate_elem_cap_one(pm, (size_t)idx);
-		zsfree(*slotp);
 		if (owned_val) {
+		    zsfree(*slotp);
 		    *slotp = owned_val;
+		} else if (slab_dup) {
+		    zsfree(*slotp);
+		    *slotp = slab_dup;
 		} else {
 		    char *ns = (char *)zalloc(rlen + 1);
 		    memcpy(ns, rhs, rlen);
 		    ns[rlen] = '\0';
+		    zsfree(*slotp);
 		    *slotp = ns;
 		}
 		unqueue_signals();
@@ -3236,6 +4667,8 @@ psh_try_fast_arr_assign(const char *s, size_t slen, unsigned hv,
 #endif
 	    if (owned_val)
 		zsfree(owned_val);
+	    if (slab_dup)
+		zsfree(slab_dup);
 	    unqueue_signals();
 	    return pm;
 	}
@@ -3339,6 +4772,370 @@ psh_fast_local_commit_array(const char *name, Param oldpm, int mode,
     }
 }
 
+/* Recognize "${(@s::)var}" or "${(@s::)1}"..9 and return borrowed scalar bytes. */
+/**/
+int
+psh_try_charsplit_raw(const char *raw, const char **src_out, size_t *slen_out)
+{
+    const char *p = raw;
+
+    if (p[0] != Dnull || p[1] != Qstring || p[2] != Inbrace)
+	return 0;
+    p += 3;
+    if ((p[0] != '(' && p[0] != Inpar) ||
+	p[1] != '@' || p[2] != 's' || p[3] != ':' || p[4] != ':' ||
+	(p[5] != ')' && p[5] != Outpar))
+	return 0;
+    p += 6;
+
+    if ((unsigned char)(*p - '1') <= 8U && p[1] == Outbrace &&
+	p[2] == Dnull && p[3] == '\0') {
+	int idx = *p - '1';
+	const char *sv;
+	if (!pparams || !arrlen_ge(pparams, (unsigned)(idx + 1)))
+	    return 0;
+	sv = pparams[idx];
+	if (!sv || !*sv)
+	    return 0;
+	*src_out = sv;
+	*slen_out = strlen(sv);
+	return 1;
+    }
+
+    if ((unsigned char)*p <= 0x7f && (typtab[(unsigned char)*p] & IIDENT) &&
+	!idigit(*p)) {
+	const char *idbeg = p;
+	unsigned hv = 0;
+	size_t idlen;
+	unsigned hsize, bucket;
+	HashNode hp;
+	Param pm;
+
+	do {
+	    hv += (hv << 5) + (unsigned char)*p;
+	    p++;
+	} while ((unsigned char)*p <= 0x7f &&
+		 (typtab[(unsigned char)*p] & IIDENT));
+	if (*p != Outbrace || p[1] != Dnull || p[2] != '\0')
+	    return 0;
+	if (!psh_paramtab_is_standard())
+	    return 0;
+	idlen = (size_t)(p - idbeg);
+	hsize = (unsigned)realparamtab->hsize;
+	bucket = ((hsize & (hsize - 1)) == 0)
+	    ? (hv & (hsize - 1)) : (hv % hsize);
+	for (hp = realparamtab->nodes[bucket]; hp; hp = hp->next) {
+	    if ((unsigned char)hp->nam[0] == (unsigned char)idbeg[0] &&
+		(idlen == 1 || memcmp(hp->nam + 1, idbeg + 1, idlen - 1) == 0) &&
+		hp->nam[idlen] == '\0')
+		break;
+	}
+	if (!hp)
+	    return 0;
+	pm = (Param)hp;
+	if (PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	    pm->gsu.s != &stdscalar_gsu ||
+	    (pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_SPECIAL |
+			       PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z |
+			       PM_LOWER | PM_UPPER)))
+	    return 0;
+	if (!pm->u.str || !*pm->u.str)
+	    return 0;
+	*src_out = pm->u.str;
+	*slen_out = strlen(pm->u.str);
+	return 1;
+    }
+    return 0;
+}
+
+/**/
+int
+psh_fast_local_commit_charsplit(const char *name, Param oldpm, int mode,
+				const char *src, size_t slen)
+{
+    char **arr = NULL, *slab = NULL;
+    size_t slab_bytes = 0, count = 0;
+    unsigned char ascii = 0;
+    Param pm;
+
+    if (!psh_build_charsplit_slab(src, slen, &arr, &slab,
+				  &slab_bytes, &count, &ascii))
+	return 0;
+    queue_signals();
+    if (mode == 2) {
+	pm = oldpm;
+	arrsetfn(pm, arr);
+    } else {
+	pm = psh_fast_local_alloc(PM_ARRAY);
+	pm->gsu.a = &stdarray_gsu;
+	pm->u.arr = arr;
+	pm->old = oldpm;
+	(void)addhashnode2(realparamtab, ztrdup(name), pm);
+    }
+    if (!psh_slab_register(pm, arr, slab, slab_bytes, count, ascii)) {
+	/* Extremely unlikely OOM: materialize immediately into individual strings */
+	size_t i;
+	for (i = 0; i < count; i++)
+	    arr[i] = ztrdup(arr[i]);
+	zfree(slab, slab_bytes);
+    }
+    if (count >= 64) {
+	unsigned aslot = ((size_t)pm >> 4) & 63;
+	array_lengths[aslot].pm = pm;
+	array_lengths[aslot].array = arr;
+	array_lengths[aslot].bound = (unsigned)count;
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_fast_assign_charsplit(Wordcode name_pc, const char *name,
+			  const char *src, size_t slen)
+{
+    Param pm;
+    char **arr = NULL, *slab = NULL;
+    size_t slab_bytes = 0, count = 0;
+    unsigned char ascii = 0;
+    int was_scalar = 0;
+
+    if (slen == 0 || !psh_paramtab_is_standard())
+	return 0;
+    if (name_pc && (psh_assign_ic || psh_assign_ic_ensure())) {
+	size_t slot = (((uintptr_t)name_pc >> 2) ^
+		       ((uintptr_t)name_pc >> 11)) & (PSH_ASSIGN_IC_SIZE - 1);
+	struct psh_assign_ic_entry *ae = &psh_assign_ic[slot];
+	if (ae->pc == name_pc && ae->eprog_gen == psh_eprog_gen &&
+	    ae->param_gen == psh_param_struct_gen &&
+	    ae->local_lvl == locallevel) {
+	    pm = ae->pm;
+	} else {
+	    pm = (Param)gethashnode2(realparamtab, name);
+	    ae->pc = name_pc;
+	    ae->eprog_gen = psh_eprog_gen;
+	    ae->param_gen = psh_param_struct_gen;
+	    ae->local_lvl = locallevel;
+	    ae->pm = pm;
+	}
+    } else {
+	pm = (Param)gethashnode2(realparamtab, name);
+    }
+
+    if (!pm || pm->env || pm->ename)
+	return 0;
+    if (pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			  PM_EXPORTED | PM_UNIQUE | PM_LEFT | PM_RIGHT_B |
+			  PM_RIGHT_Z | PM_LOWER | PM_UPPER | PM_NAMEDDIR))
+	return 0;
+    if (isset(WARNNESTEDVAR) && pm->level < locallevel)
+	return 0;
+    if (PM_TYPE(pm->node.flags) == PM_ARRAY) {
+	if (pm->gsu.a != &stdarray_gsu || (pm->node.flags & PM_UNSET))
+	    return 0;
+    } else if (PM_TYPE(pm->node.flags) == PM_SCALAR) {
+	if (pm->gsu.s != &stdscalar_gsu)
+	    return 0;
+	if ((pm->node.flags & PM_UNSET) && pm->level < locallevel)
+	    return 0;
+	was_scalar = 1;
+    } else {
+	return 0;
+    }
+
+    if (!psh_build_charsplit_slab(src, slen, &arr, &slab,
+				  &slab_bytes, &count, &ascii))
+	return 0;
+
+    queue_signals();
+    if (was_scalar) {
+	invalidate_scalar_cursor(pm);
+	zsfree(pm->u.str);
+	pm->u.arr = arr;
+	pm->node.flags = (pm->node.flags & ~(PM_SCALAR | PM_UNSET | PM_DEFAULTED)) |
+			 PM_ARRAY;
+	pm->gsu.a = &stdarray_gsu;
+	psh_param_struct_gen++;
+    } else {
+	pm->node.flags &= ~PM_DEFAULTED;
+	arrsetfn(pm, arr);
+    }
+    if (!psh_slab_register(pm, arr, slab, slab_bytes, count, ascii)) {
+	size_t i;
+	for (i = 0; i < count; i++)
+	    arr[i] = ztrdup(arr[i]);
+	zfree(slab, slab_bytes);
+    }
+    if (count >= 64) {
+	unsigned aslot = ((size_t)pm >> 4) & 63;
+	array_lengths[aslot].pm = pm;
+	array_lengths[aslot].array = arr;
+	array_lengths[aslot].bound = (unsigned)count;
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/* Fast arr=() clear for WC_ASSIGN_ARRAY with 0 elements. */
+/**/
+int
+psh_fast_arr_clear(Wordcode name_pc, const char *name)
+{
+    Param pm;
+
+    if (!psh_paramtab_is_standard())
+	return 0;
+    if (name_pc && (psh_assign_ic || psh_assign_ic_ensure())) {
+	size_t slot = (((uintptr_t)name_pc >> 2) ^
+		       ((uintptr_t)name_pc >> 11)) & (PSH_ASSIGN_IC_SIZE - 1);
+	struct psh_assign_ic_entry *ae = &psh_assign_ic[slot];
+	if (ae->pc == name_pc && ae->eprog_gen == psh_eprog_gen &&
+	    ae->param_gen == psh_param_struct_gen &&
+	    ae->local_lvl == locallevel) {
+	    pm = ae->pm;
+	} else {
+	    pm = (Param)gethashnode2(realparamtab, name);
+	    ae->pc = name_pc;
+	    ae->eprog_gen = psh_eprog_gen;
+	    ae->param_gen = psh_param_struct_gen;
+	    ae->local_lvl = locallevel;
+	    ae->pm = pm;
+	}
+    } else {
+	pm = (Param)gethashnode2(realparamtab, name);
+    }
+    if (!pm || pm->env || pm->ename ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_UNIQUE | PM_LEFT |
+			   PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER | PM_UPPER |
+			   PM_NAMEDDIR)))
+	return 0;
+    if (isset(WARNNESTEDVAR) && pm->level < locallevel)
+	return 0;
+
+    queue_signals();
+    pm->node.flags &= ~PM_DEFAULTED;
+    if (!pm->u.arr || !pm->u.arr[0]) {
+	psh_num_arr_discard(pm);
+	unqueue_signals();
+	return 1;
+    }
+    {
+	char **empty = (char **)zalloc(sizeof(char *));
+	*empty = NULL;
+	arrsetfn(pm, empty);
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/* Fast arr+=("$x") / arr+=(lit) single-element append for WC_ASSIGN_ARRAY. */
+/**/
+int
+psh_fast_arr_push_one(Wordcode name_pc, const char *name,
+		      const char *rhs, size_t rlen)
+{
+    Param pm;
+    char **old, **new_arr;
+    char *elem;
+    size_t len;
+
+    if (!psh_paramtab_is_standard())
+	return 0;
+    if (name_pc && (psh_assign_ic || psh_assign_ic_ensure())) {
+	size_t slot = (((uintptr_t)name_pc >> 2) ^
+		       ((uintptr_t)name_pc >> 11)) & (PSH_ASSIGN_IC_SIZE - 1);
+	struct psh_assign_ic_entry *ae = &psh_assign_ic[slot];
+	if (ae->pc == name_pc && ae->eprog_gen == psh_eprog_gen &&
+	    ae->param_gen == psh_param_struct_gen &&
+	    ae->local_lvl == locallevel) {
+	    pm = ae->pm;
+	} else {
+	    pm = (Param)gethashnode2(realparamtab, name);
+	    ae->pc = name_pc;
+	    ae->eprog_gen = psh_eprog_gen;
+	    ae->param_gen = psh_param_struct_gen;
+	    ae->local_lvl = locallevel;
+	    ae->pm = pm;
+	}
+    } else {
+	pm = (Param)gethashnode2(realparamtab, name);
+    }
+    if (!pm || pm->env || pm->ename ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_UNIQUE | PM_ARRAY_EXPOSED |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER |
+			   PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    if (isset(WARNNESTEDVAR) && pm->level < locallevel)
+	return 0;
+
+    queue_signals();
+    /* Copy rhs BEFORE psh_slab_materialize(pm) in case rhs aliases pm's slab */
+    elem = (char *)zalloc(rlen + 1);
+    if (rlen)
+	memcpy(elem, rhs, rlen);
+    elem[rlen] = '\0';
+    if (psh_arr_slab_mask)
+	psh_slab_materialize(pm);
+    if (psh_num_arr_mask)
+	psh_num_arr_flush_and_drop(pm);
+    pm->node.flags &= ~PM_DEFAULTED;
+    old = pm->u.arr;
+#ifndef ZSH_MEM
+    if (psh_arr_caps || psh_arr_caps_ensure()) {
+	struct psh_arr_cap *ac =
+	    &psh_arr_caps[((uintptr_t)pm >> 4) & (PSH_ARR_CAP_SIZE - 1)];
+	size_t cur_cap;
+	if (old && ac->pm == pm && ac->arr == old) {
+	    len = ac->len;
+	    cur_cap = ac->cap;
+	} else {
+	    len = old ? (size_t)(array_length_owned(pm) ?
+				 array_length_full(pm, old) : arrlen(old)) : 0;
+	    cur_cap = 0;
+	}
+	if (cur_cap >= len + 2) {
+	    new_arr = old;
+	} else {
+	    size_t ncap = cur_cap ? cur_cap : 16;
+	    while (ncap < len + 2)
+		ncap = (ncap < 65536) ? (ncap << 1) : (ncap + (ncap >> 1));
+	    new_arr = old ? (char **)zrealloc(old, ncap * sizeof(char *)) :
+			    (char **)zalloc(ncap * sizeof(char *));
+	    pm->u.arr = new_arr;
+	    cur_cap = ncap;
+	}
+	new_arr[len] = elem;
+	new_arr[len + 1] = NULL;
+	ac->pm = pm;
+	ac->arr = new_arr;
+	ac->len = len + 1;
+	ac->cap = cur_cap;
+    } else
+#endif
+    {
+	len = old ? (size_t)arrlen(old) : 0;
+	new_arr = old ? (char **)zrealloc(old, (len + 2) * sizeof(char *)) :
+			(char **)zalloc((len + 2) * sizeof(char *));
+	new_arr[len] = elem;
+	new_arr[len + 1] = NULL;
+	pm->u.arr = new_arr;
+    }
+    if (len + 1 >= 64) {
+	unsigned aslot = ((size_t)pm >> 4) & 63;
+	array_lengths[aslot].pm = pm;
+	array_lengths[aslot].array = pm->u.arr;
+	array_lengths[aslot].bound = (unsigned)(len + 1);
+    }
+    unqueue_signals();
+    return 1;
+}
+
 /**/
 void
 psh_fast_local_commit_hash(const char *name, Param oldpm, int mode,
@@ -3365,6 +5162,803 @@ psh_fast_local_commit_hash(const char *name, Param oldpm, int mode,
 	(void)addhashnode2(realparamtab, ztrdup(name), pm);
 	unqueue_signals();
     }
+}
+
+/* =========================================================================
+ * Direct Param* fast helpers for Whole-Function JIT (Src/psh_fjit.c)
+ * ========================================================================= */
+
+/**/
+Param
+psh_pm_resolve_std(const char *name, size_t nlen, unsigned hv)
+{
+    unsigned hsize, bucket;
+    HashNode hp;
+    unsigned char c0;
+
+    if (!nlen || !psh_paramtab_is_standard())
+	return NULL;
+    c0 = (unsigned char)name[0];
+    hsize = (unsigned)realparamtab->hsize;
+    bucket = ((hsize & (hsize - 1)) == 0) ? (hv & (hsize - 1)) : (hv % hsize);
+    for (hp = realparamtab->nodes[bucket]; hp; hp = hp->next) {
+	if ((unsigned char)hp->nam[0] == c0 &&
+	    (nlen == 1 || memcmp(hp->nam + 1, name + 1, nlen - 1) == 0) &&
+	    hp->nam[nlen] == '\0')
+	    return (Param)hp;
+    }
+    return NULL;
+}
+
+/**/
+int
+psh_pm_scalar_get(Param pm, const char **ptr_out, size_t *len_out,
+		  unsigned char *ascii_out)
+{
+    const char *sv;
+    if (!pm || PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	pm->gsu.s != &stdscalar_gsu ||
+	(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_SPECIAL |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z |
+			   PM_LOWER | PM_UPPER)))
+	return 0;
+    sv = pm->u.str;
+    if (!sv || !*sv) {
+	*ptr_out = "";
+	*len_out = 0;
+	if (ascii_out) *ascii_out = 1;
+	return 1;
+    }
+#ifndef ZSH_MEM
+    if (psh_scalar_caps) {
+	struct psh_scalar_cap *sc =
+	    &psh_scalar_caps[((uintptr_t)pm >> 4) & (PSH_SCALAR_CAP_SIZE - 1)];
+	if (sc->gen == psh_scalar_cap_gen && sc->pm == pm && sc->ptr == sv) {
+	    *ptr_out = sv;
+	    *len_out = sc->len;
+	    if (ascii_out) *ascii_out = sc->ascii;
+	    return 1;
+	}
+    }
+    {
+	size_t slen = strlen(sv);
+	unsigned char asc = 0;
+	if (slen >= 64 && !(pm->node.flags & PM_TIED)) {
+	    queue_signals();
+	    psh_record_scalar_exact(pm, pm->u.str, slen);
+	    if (psh_scalar_caps) {
+		struct psh_scalar_cap *sc =
+		    &psh_scalar_caps[((uintptr_t)pm >> 4) &
+				     (PSH_SCALAR_CAP_SIZE - 1)];
+		asc = sc->ascii;
+	    }
+	    unqueue_signals();
+	} else if (ascii_out) {
+	    asc = psh_is_plain_ascii(sv, slen);
+	}
+	*ptr_out = sv;
+	*len_out = slen;
+	if (ascii_out) *ascii_out = asc;
+	return 1;
+    }
+#else
+    *ptr_out = sv;
+    *len_out = strlen(sv);
+    if (ascii_out) *ascii_out = 0;
+    return 1;
+#endif
+}
+
+/**/
+int
+psh_pm_scalar_set(Param pm, const char *s, size_t len, unsigned char ascii_hint)
+{
+    if (!pm || pm->env || PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	pm->gsu.s != &stdscalar_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_LEFT | PM_RIGHT_B |
+			   PM_RIGHT_Z | PM_LOWER | PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    pm->node.flags &= ~PM_DEFAULTED;
+    if (len == 0) {
+	if (pm->u.str) {
+	    queue_signals();
+#ifndef ZSH_MEM
+	    if (psh_scalar_caps) {
+		struct psh_scalar_cap *sc =
+		    &psh_scalar_caps[((uintptr_t)pm >> 4) &
+				     (PSH_SCALAR_CAP_SIZE - 1)];
+		if (sc->gen == psh_scalar_cap_gen && sc->pm == pm &&
+		    sc->ptr == pm->u.str && sc->cap <= 65536) {
+		    invalidate_scalar_cursor_only(pm);
+		    pm->u.str[0] = '\0';
+		    sc->len = 0;
+		    sc->ascii = 1;
+		    unqueue_signals();
+		    return 1;
+		}
+	    }
+#endif
+	    invalidate_scalar_cursor(pm);
+	    zsfree(pm->u.str);
+	    pm->u.str = NULL;
+	    unqueue_signals();
+	}
+	return 1;
+    }
+    if (s == pm->u.str && pm->u.str[len] == '\0')
+	return 1;
+#ifndef ZSH_MEM
+    if (pm->u.str && psh_scalar_caps) {
+	struct psh_scalar_cap *sc;
+	queue_signals();
+	sc = &psh_scalar_caps[((uintptr_t)pm >> 4) & (PSH_SCALAR_CAP_SIZE - 1)];
+	if (sc->gen == psh_scalar_cap_gen && sc->pm == pm &&
+	    sc->ptr == pm->u.str && sc->cap >= len + 1) {
+	    invalidate_scalar_cursor_only(pm);
+	    memmove(pm->u.str, s, len);
+	    pm->u.str[len] = '\0';
+	    sc->len = len;
+	    sc->ascii = ascii_hint ? 1 : psh_is_plain_ascii(pm->u.str, len);
+	    unqueue_signals();
+	    return 1;
+	}
+	unqueue_signals();
+    }
+    {
+	size_t alloc_cap = len + 1 < 64 ? 64 : (len + 1);
+	char *ns = (char *)zalloc(alloc_cap);
+	struct psh_scalar_cap *sc;
+	memcpy(ns, s, len);
+	ns[len] = '\0';
+	queue_signals();
+	invalidate_scalar_cursor(pm);
+	zsfree(pm->u.str);
+	pm->u.str = ns;
+	if (!psh_scalar_caps)
+	    psh_scalar_caps = (struct psh_scalar_cap *)
+		zshcalloc(PSH_SCALAR_CAP_SIZE * sizeof(*psh_scalar_caps));
+	if (psh_scalar_caps) {
+	    sc = &psh_scalar_caps[((uintptr_t)pm >> 4) &
+				  (PSH_SCALAR_CAP_SIZE - 1)];
+	    sc->pm = pm;
+	    sc->ptr = ns;
+	    sc->len = len;
+	    sc->cap = alloc_cap;
+	    sc->gen = psh_scalar_cap_gen;
+	    sc->ascii = ascii_hint ? 1 : psh_is_plain_ascii(ns, len);
+	}
+	unqueue_signals();
+    }
+#else
+    {
+	char *ns = (char *)zalloc(len + 1);
+	memcpy(ns, s, len);
+	ns[len] = '\0';
+	queue_signals();
+	invalidate_scalar_cursor(pm);
+	zsfree(pm->u.str);
+	pm->u.str = ns;
+	unqueue_signals();
+    }
+#endif
+    return 1;
+}
+
+/**/
+int
+psh_pm_scalar_append(Param pm, const char *s, size_t len, unsigned char ascii_hint)
+{
+    if (!pm || pm->env || PM_TYPE(pm->node.flags) != PM_SCALAR ||
+	pm->gsu.s != &stdscalar_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_LEFT | PM_RIGHT_B |
+			   PM_RIGHT_Z | PM_LOWER | PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    pm->node.flags &= ~PM_DEFAULTED;
+    if (len == 0)
+	return 1;
+    if (!pm->u.str || !pm->u.str[0])
+	return psh_pm_scalar_set(pm, s, len, ascii_hint);
+    queue_signals();
+#ifndef ZSH_MEM
+    invalidate_scalar_cursor_only(pm);
+    psh_append_scalar_owned(pm, s, len);
+#else
+    {
+	size_t olen = strlen(pm->u.str);
+	char *ns = (char *)zalloc(olen + len + 1);
+	memcpy(ns, pm->u.str, olen);
+	memcpy(ns + olen, s, len);
+	ns[olen + len] = '\0';
+	invalidate_scalar_cursor(pm);
+	zsfree(pm->u.str);
+	pm->u.str = ns;
+    }
+#endif
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+zlong
+psh_pm_arr_len(Param pm)
+{
+    size_t sl_cnt;
+    if (!pm || (pm->node.flags & (PM_UNSET | PM_AUTOLOAD)))
+	return 0;
+    if (PM_TYPE(pm->node.flags) == PM_ARRAY) {
+	char **arr;
+	if (pm->gsu.a == &stdarray_gsu && !pm->env && !pm->ename &&
+	    !(pm->node.flags & (PM_SPECIAL | PM_TIED))) {
+	    arr = pm->u.arr;
+	    if (!arr || !arr[0])
+		return 0;
+	    if (psh_arr_slab_mask && psh_slab_count(pm, &sl_cnt))
+		return (zlong)sl_cnt;
+#ifndef ZSH_MEM
+	    if (psh_arr_caps) {
+		struct psh_arr_cap *ac =
+		    &psh_arr_caps[((uintptr_t)pm >> 4) & (PSH_ARR_CAP_SIZE - 1)];
+		if (ac->pm == pm && ac->arr == arr)
+		    return (zlong)ac->len;
+	    }
+#endif
+	    if (array_length_owned(pm)) {
+		zlong r;
+		queue_signals();
+		r = (zlong)array_length_full(pm, arr);
+		unqueue_signals();
+		return r;
+	    }
+	    return (zlong)arrlen(arr);
+	}
+	arr = getarrayreadonly(pm);
+	return arr ? (zlong)arrlen(arr) : 0;
+    }
+    if (PM_TYPE(pm->node.flags) == PM_HASHED) {
+	HashTable ht = pm->gsu.h->getfn(pm);
+	return ht ? (zlong)ht->ct : 0;
+    }
+    return 0;
+}
+
+/**/
+int
+psh_pm_arr_elem_get(Param pm, zlong idx1, const char **ptr_out, size_t *len_out,
+		    unsigned char *asc_out)
+{
+    const char *slab;
+    size_t count;
+    char **arr;
+    zlong alen, pos;
+
+    if (!pm || (pm->node.flags & (PM_UNSET | PM_AUTOLOAD)) ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY)
+	return 0;
+    if (pm->gsu.a == &stdarray_gsu && !pm->env && !pm->ename &&
+	!(pm->node.flags & (PM_SPECIAL | PM_TIED | PM_LEFT | PM_RIGHT_B |
+			    PM_RIGHT_Z | PM_LOWER | PM_UPPER))) {
+	if (psh_arr_slab_mask && psh_slab_get_ascii_raw(pm, &slab, &count)) {
+	    pos = (idx1 < 0) ? ((zlong)count + idx1) : (idx1 - 1);
+	    if (pos < 0 || (size_t)pos >= count) {
+		*ptr_out = "";
+		*len_out = 0;
+		if (asc_out) *asc_out = 1;
+		return 1;
+	    }
+	    *ptr_out = slab + (size_t)pos * 2;
+	    *len_out = 1;
+	    if (asc_out) *asc_out = 1;
+	    return 1;
+	}
+	if (psh_num_arr_mask)
+	    psh_num_arr_flush(pm);
+	arr = pm->u.arr;
+	alen = psh_pm_arr_len(pm);
+	pos = (idx1 < 0) ? (alen + idx1) : (idx1 - 1);
+	if (!arr || pos < 0 || pos >= alen || !arr[pos]) {
+	    *ptr_out = "";
+	    *len_out = 0;
+	    if (asc_out) *asc_out = 1;
+	    return 1;
+	}
+	*ptr_out = arr[pos];
+	*len_out = arr[pos][0] ? (arr[pos][1] ? strlen(arr[pos]) : 1) : 0;
+	if (asc_out)
+	    *asc_out = (*len_out == 0 || (*len_out == 1 && (unsigned char)arr[pos][0] < 0x80))
+		? 1 : 0;
+	return 1;
+    }
+    arr = getarrayreadonly(pm);
+    alen = arr ? (zlong)arrlen(arr) : 0;
+    pos = (idx1 < 0) ? (alen + idx1) : (idx1 - 1);
+    if (!arr || pos < 0 || pos >= alen || !arr[pos]) {
+	*ptr_out = "";
+	*len_out = 0;
+	if (asc_out) *asc_out = 1;
+	return 1;
+    }
+    *ptr_out = arr[pos];
+    *len_out = strlen(arr[pos]);
+    if (asc_out) *asc_out = 0;
+    return 1;
+}
+
+/**/
+zlong
+psh_pm_arr_revsearch_bm(Param pm, zlong start1, const uint64_t bm[4], int negated)
+{
+    const char *slab;
+    size_t count, i;
+    char **arr;
+    zlong alen;
+
+    if (!pm || (pm->node.flags & (PM_UNSET | PM_AUTOLOAD)) ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY)
+	return 1;
+    if (start1 < 1) start1 = 1;
+    if (pm->gsu.a == &stdarray_gsu && !pm->env && !pm->ename &&
+	!(pm->node.flags & (PM_SPECIAL | PM_TIED)) &&
+	psh_arr_slab_mask && psh_slab_get_ascii_raw(pm, &slab, &count)) {
+	for (i = (size_t)(start1 - 1); i < count; i++) {
+	    unsigned char b = (unsigned char)slab[i * 2];
+	    int hit = (int)((bm[b >> 6] >> (b & 63)) & 1ULL) ^ negated;
+	    if (hit)
+		return (zlong)(i + 1);
+	}
+	return (zlong)(count + 1);
+    }
+    if (psh_num_arr_mask)
+	psh_num_arr_flush(pm);
+    arr = getarrayreadonly(pm);
+    alen = psh_pm_arr_len(pm);
+    for (i = (size_t)(start1 - 1); (zlong)i < alen; i++) {
+	const char *e = arr[i];
+	unsigned char b;
+	int hit;
+	if (!e || !e[0])
+	    continue;
+	if (e[0] == Meta && e[1] && !e[2]) {
+	    b = (unsigned char)(e[1] ^ 32);
+	    hit = (int)((bm[b >> 6] >> (b & 63)) & 1ULL) ^ negated;
+	} else if (!e[1]) {
+	    b = (unsigned char)e[0];
+	    hit = (int)((bm[b >> 6] >> (b & 63)) & 1ULL) ^ negated;
+	} else {
+	    hit = negated ? 1 : 0;
+	}
+	if (hit)
+	    return (zlong)(i + 1);
+    }
+    return alen + 1;
+}
+
+/**/
+int
+psh_pm_arr_clear(Param pm)
+{
+    if (!pm || pm->env || pm->ename ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_UNIQUE | PM_LEFT |
+			   PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER | PM_UPPER |
+			   PM_NAMEDDIR)))
+	return 0;
+    queue_signals();
+    pm->node.flags &= ~PM_DEFAULTED;
+    if (!pm->u.arr || !pm->u.arr[0]) {
+	psh_num_arr_discard(pm);
+	unqueue_signals();
+	return 1;
+    }
+    {
+	char **empty = (char **)zalloc(sizeof(char *));
+	*empty = NULL;
+	arrsetfn(pm, empty);
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_pm_arr_push(Param pm, const char *s, size_t len)
+{
+    char **old, **new_arr;
+    char *elem;
+    size_t alen;
+
+    if (!pm || pm->env || pm->ename ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_UNIQUE | PM_ARRAY_EXPOSED |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER |
+			   PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    queue_signals();
+    /* Copy s BEFORE psh_slab_materialize(pm) in case s aliases pm's slab */
+    elem = (char *)zalloc(len + 1);
+    if (len)
+	memcpy(elem, s, len);
+    elem[len] = '\0';
+    if (psh_arr_slab_mask)
+	psh_slab_materialize(pm);
+    if (psh_num_arr_mask)
+	psh_num_arr_flush_and_drop(pm);
+    pm->node.flags &= ~PM_DEFAULTED;
+    old = pm->u.arr;
+#ifndef ZSH_MEM
+    if (psh_arr_caps || psh_arr_caps_ensure()) {
+	struct psh_arr_cap *ac =
+	    &psh_arr_caps[((uintptr_t)pm >> 4) & (PSH_ARR_CAP_SIZE - 1)];
+	size_t cur_cap;
+	if (old && ac->pm == pm && ac->arr == old) {
+	    alen = ac->len;
+	    cur_cap = ac->cap;
+	} else {
+	    alen = old ? (size_t)(array_length_owned(pm) ?
+				  array_length_full(pm, old) : arrlen(old)) : 0;
+	    cur_cap = 0;
+	}
+	if (cur_cap >= alen + 2) {
+	    new_arr = old;
+	} else {
+	    size_t ncap = cur_cap ? cur_cap : 16;
+	    while (ncap < alen + 2)
+		ncap = (ncap < 65536) ? (ncap << 1) : (ncap + (ncap >> 1));
+	    new_arr = old ? (char **)zrealloc(old, ncap * sizeof(char *)) :
+			    (char **)zalloc(ncap * sizeof(char *));
+	    pm->u.arr = new_arr;
+	    cur_cap = ncap;
+	}
+	new_arr[alen] = elem;
+	new_arr[alen + 1] = NULL;
+	ac->pm = pm;
+	ac->arr = new_arr;
+	ac->len = alen + 1;
+	ac->cap = cur_cap;
+    } else
+#endif
+    {
+	alen = old ? (size_t)arrlen(old) : 0;
+	new_arr = old ? (char **)zrealloc(old, (alen + 2) * sizeof(char *)) :
+			(char **)zalloc((alen + 2) * sizeof(char *));
+	new_arr[alen] = elem;
+	new_arr[alen + 1] = NULL;
+	pm->u.arr = new_arr;
+    }
+    if (alen + 1 >= 64) {
+	unsigned aslot = ((size_t)pm >> 4) & 63;
+	array_lengths[aslot].pm = pm;
+	array_lengths[aslot].array = pm->u.arr;
+	array_lengths[aslot].bound = (unsigned)(alen + 1);
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_pm_arr_elem_set(Param pm, zlong idx1, const char *s, size_t len, int augment)
+{
+    size_t alen, pos;
+    char **old, **new_arr;
+
+    if (idx1 <= 0 || idx1 > INT_MAX || !pm || pm->env || pm->ename ||
+	PM_TYPE(pm->node.flags) != PM_ARRAY ||
+	pm->gsu.a != &stdarray_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_UNIQUE | PM_ARRAY_EXPOSED |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER |
+			   PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    queue_signals();
+    {
+	char *slab_dup = NULL;
+	if (psh_arr_slab_mask && psh_slab_find_slot(pm) >= 0) {
+	    slab_dup = (char *)zalloc(len + 1);
+	    if (len) memcpy(slab_dup, s, len);
+	    slab_dup[len] = '\0';
+	    s = slab_dup;
+	    psh_slab_materialize(pm);
+	}
+	pos = (size_t)(idx1 - 1);
+	old = pm->u.arr;
+	alen = old ? (size_t)(array_length_owned(pm) ?
+			      array_length_full(pm, old) : arrlen(old)) : 0;
+	if (pos >= alen) {
+	    size_t new_len = pos + 1, i;
+	    if (new_len > alen + 4096) {
+		if (slab_dup) zsfree(slab_dup);
+		unqueue_signals();
+		return 0;
+	    }
+	    if (psh_num_arr_mask)
+		psh_num_arr_flush_and_drop(pm);
+#ifndef ZSH_MEM
+	    if (psh_arr_caps || psh_arr_caps_ensure()) {
+		struct psh_arr_cap *ac =
+		    &psh_arr_caps[((uintptr_t)pm >> 4) & (PSH_ARR_CAP_SIZE - 1)];
+		size_t cur_cap = (old && ac->pm == pm && ac->arr == old) ? ac->cap : 0;
+		if (cur_cap >= new_len + 1) {
+		    new_arr = old;
+		} else {
+		    size_t ncap = cur_cap ? cur_cap : 16;
+		    while (ncap < new_len + 1)
+			ncap = (ncap < 65536) ? (ncap << 1) : (ncap + (ncap >> 1));
+		    new_arr = old ? (char **)zrealloc(old, ncap * sizeof(char *)) :
+				    (char **)zalloc(ncap * sizeof(char *));
+		    pm->u.arr = new_arr;
+		    cur_cap = ncap;
+		}
+		for (i = alen; i < pos; i++)
+		    new_arr[i] = ztrdup("");
+		if (slab_dup) {
+		    new_arr[pos] = slab_dup;
+		    slab_dup = NULL;
+		} else {
+		    char *ns = (char *)zalloc(len + 1);
+		    if (len) memcpy(ns, s, len);
+		    ns[len] = '\0';
+		    new_arr[pos] = ns;
+		}
+		new_arr[new_len] = NULL;
+		ac->pm = pm;
+		ac->arr = new_arr;
+		ac->len = new_len;
+		ac->cap = cur_cap;
+	    } else
+#endif
+	    {
+		new_arr = old ? (char **)zrealloc(old, (new_len + 1) * sizeof(char *)) :
+				(char **)zalloc((new_len + 1) * sizeof(char *));
+		for (i = alen; i < pos; i++)
+		    new_arr[i] = ztrdup("");
+		if (slab_dup) {
+		    new_arr[pos] = slab_dup;
+		    slab_dup = NULL;
+		} else {
+		    char *ns = (char *)zalloc(len + 1);
+		    if (len) memcpy(ns, s, len);
+		    ns[len] = '\0';
+		    new_arr[pos] = ns;
+		}
+		new_arr[new_len] = NULL;
+		pm->u.arr = new_arr;
+	    }
+	    pm->node.flags &= ~PM_DEFAULTED;
+	    if (new_len >= 64) {
+		unsigned aslot = ((size_t)pm >> 4) & 63;
+		array_lengths[aslot].pm = pm;
+		array_lengths[aslot].array = pm->u.arr;
+		array_lengths[aslot].bound = (unsigned)new_len;
+	    }
+	    unqueue_signals();
+	    return 1;
+	}
+
+	psh_num_arr_touch_elem(pm, pos, augment);
+	pm->node.flags &= ~PM_DEFAULTED;
+	if (!augment) {
+	    char *ns = slab_dup;
+	    if (!ns) {
+		ns = (char *)zalloc(len + 1);
+		if (len) memcpy(ns, s, len);
+		ns[len] = '\0';
+	    }
+	    psh_invalidate_elem_cap_one(pm, (size_t)idx1);
+	    zsfree(pm->u.arr[pos]);
+	    pm->u.arr[pos] = ns;
+	} else if (len > 0) {
+	    if (!pm->u.arr[pos] || !pm->u.arr[pos][0]) {
+		char *ns = slab_dup;
+		if (!ns) {
+		    ns = (char *)zalloc(len + 1);
+		    memcpy(ns, s, len);
+		    ns[len] = '\0';
+		}
+		psh_invalidate_elem_cap_one(pm, (size_t)idx1);
+		zsfree(pm->u.arr[pos]);
+		pm->u.arr[pos] = ns;
+	    } else {
+#ifndef ZSH_MEM
+		psh_append_elem_owned(pm, (size_t)idx1, &pm->u.arr[pos], s, len);
+#else
+		size_t olen = strlen(pm->u.arr[pos]);
+		char *ns = (char *)zalloc(olen + len + 1);
+		memcpy(ns, pm->u.arr[pos], olen);
+		memcpy(ns + olen, s, len);
+		ns[olen + len] = '\0';
+		zsfree(pm->u.arr[pos]);
+		pm->u.arr[pos] = ns;
+#endif
+		if (slab_dup) zsfree(slab_dup);
+	    }
+	} else if (slab_dup) {
+	    zsfree(slab_dup);
+	}
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_pm_assoc_clear(Param pm)
+{
+    HashTable ht;
+    if (!pm || pm->env ||
+	PM_TYPE(pm->node.flags) != PM_HASHED ||
+	pm->gsu.h != &stdhash_gsu ||
+	(pm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL | PM_TIED |
+			   PM_UNSET | PM_EXPORTED | PM_LEFT | PM_RIGHT_B |
+			   PM_RIGHT_Z | PM_LOWER | PM_UPPER | PM_NAMEDDIR)))
+	return 0;
+    queue_signals();
+    pm->node.flags &= ~PM_DEFAULTED;
+    ht = pm->u.hash;
+    if (!ht) {
+	pm->u.hash = newparamtable(17, pm->node.nam);
+    } else if (ht->freenode == freeparamnode && ht->hsize <= 8192) {
+	/* Empty in place preserving bucket table size (avoids repeated rehashes) */
+	if (ht->ct > 0) {
+	    int i;
+	    for (i = 0; i < ht->hsize; i++) {
+		HashNode hn = ht->nodes[i], nxt;
+		ht->nodes[i] = NULL;
+		while (hn) {
+		    nxt = hn->next;
+		    freeparamnode(hn);
+		    hn = nxt;
+		}
+	    }
+	    ht->ct = 0;
+	}
+    } else {
+	hashsetfn(pm, newparamtable(17, pm->node.nam));
+    }
+    unqueue_signals();
+    return 1;
+}
+
+/**/
+int
+psh_pm_assoc_get(Param pm, const char *key, size_t klen,
+		 const char **val_out, size_t *vlen_out)
+{
+    HashTable ht;
+    unsigned hv = 0, hsize, bucket;
+    const unsigned char *p = (const unsigned char *)key;
+    size_t i;
+    HashNode hp;
+    Param epm;
+
+    if (!pm || PM_TYPE(pm->node.flags) != PM_HASHED ||
+	pm->gsu.h != &stdhash_gsu || !pm->u.hash ||
+	(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_SPECIAL |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z |
+			   PM_LOWER | PM_UPPER)))
+	return -1;
+    ht = pm->u.hash;
+    if (ht->getnode != getparamnode || ht->hash != hasher ||
+	ht->cmpnodes != strcmp)
+	return -1;
+    for (i = 0; i < klen; i++)
+	hv += (hv << 5) + p[i];
+    hsize = (unsigned)ht->hsize;
+    bucket = ((hsize & (hsize - 1)) == 0) ? (hv & (hsize - 1)) : (hv % hsize);
+    for (hp = ht->nodes[bucket]; hp; hp = hp->next) {
+	if (memcmp(hp->nam, key, klen) == 0 && hp->nam[klen] == '\0')
+	    break;
+    }
+    if (!hp)
+	return 0; /* absent */
+    epm = (Param)hp;
+    if ((epm->node.flags & (PM_UNSET | PM_SPECIAL | PM_LEFT | PM_RIGHT_B |
+			    PM_RIGHT_Z | PM_LOWER | PM_UPPER)) ||
+	PM_TYPE(epm->node.flags) != PM_SCALAR ||
+	epm->gsu.s != &stdscalar_gsu)
+	return -1;
+    *val_out = epm->u.str ? epm->u.str : "";
+    *vlen_out = (*val_out)[0] ? ((*val_out)[1] ? strlen(*val_out) : 1) : 0;
+    return 1; /* found */
+}
+
+/**/
+int
+psh_pm_assoc_set(Param pm, const char *key, size_t klen,
+		 const char *val, size_t vlen)
+{
+    HashTable ht;
+    unsigned hv = 0, hsize, bucket;
+    const unsigned char *p = (const unsigned char *)key;
+    size_t i;
+    HashNode hp;
+    Param epm;
+
+    if (!pm || pm->env || PM_TYPE(pm->node.flags) != PM_HASHED ||
+	pm->gsu.h != &stdhash_gsu ||
+	(pm->node.flags & (PM_UNSET | PM_AUTOLOAD | PM_READONLY | PM_RESTRICTED |
+			   PM_EXPORTED | PM_NAMEDDIR | PM_TIED | PM_SPECIAL |
+			   PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z | PM_LOWER |
+			   PM_UPPER)))
+	return 0;
+    ht = pm->u.hash;
+    if (!ht) {
+	queue_signals();
+	ht = pm->u.hash = newparamtable(17, pm->node.nam);
+	unqueue_signals();
+    }
+    if (ht->getnode != getparamnode || ht->addnode != addhashnode ||
+	ht->hash != hasher || ht->cmpnodes != strcmp)
+	return 0;
+
+    for (i = 0; i < klen; i++)
+	hv += (hv << 5) + p[i];
+    queue_signals();
+    hsize = (unsigned)ht->hsize;
+    bucket = ((hsize & (hsize - 1)) == 0) ? (hv & (hsize - 1)) : (hv % hsize);
+    for (hp = ht->nodes[bucket]; hp; hp = hp->next) {
+	if (memcmp(hp->nam, key, klen) == 0 && hp->nam[klen] == '\0')
+	    break;
+    }
+    if (hp) {
+	epm = (Param)hp;
+	if ((epm->node.flags & (PM_READONLY | PM_RESTRICTED | PM_SPECIAL |
+				PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z |
+				PM_LOWER | PM_UPPER)) ||
+	    PM_TYPE(epm->node.flags) != PM_SCALAR ||
+	    epm->gsu.s != &stdscalar_gsu) {
+	    unqueue_signals();
+	    return 0;
+	}
+	{
+	    char *ns = (char *)zalloc(vlen + 1);
+	    if (vlen) memcpy(ns, val, vlen);
+	    ns[vlen] = '\0';
+	    epm->node.flags &= ~PM_UNSET;
+	    invalidate_scalar_cursor(epm);
+	    zsfree(epm->u.str);
+	    epm->u.str = ns;
+	}
+	unqueue_signals();
+	return 1;
+    }
+
+    if (param_pool) {
+	epm = param_pool;
+	param_pool = (Param)epm->node.next;
+	param_pool_count--;
+	memset(epm, 0, sizeof(*epm));
+    } else {
+	epm = (Param)zshcalloc(sizeof(*epm));
+    }
+    epm->node.flags = PM_SCALAR | PM_HASHELEM;
+    epm->gsu.s = &stdscalar_gsu;
+    {
+	char *ns = (char *)zalloc(vlen + 1);
+	if (vlen) memcpy(ns, val, vlen);
+	ns[vlen] = '\0';
+	epm->u.str = ns;
+    }
+    {
+	char *kdup = (char *)zalloc(klen + 1);
+	memcpy(kdup, key, klen);
+	kdup[klen] = '\0';
+	if (ht->ct + 1 < ht->hsize * 2) {
+	    epm->node.nam = kdup;
+	    epm->node.next = ht->nodes[bucket];
+	    ht->nodes[bucket] = &epm->node;
+	    ht->ct++;
+	} else {
+	    addhashnode(ht, kdup, epm);
+	}
+    }
+    unqueue_signals();
+    return 1;
 }
 
 /* Empty dummy function for special hash parameters. */
@@ -3857,6 +6451,13 @@ psh_fast_param_len(Param pm, zlong *out)
     case PM_ARRAY:
 	if (isset(KSHARRAYS) || pm->gsu.a != &stdarray_gsu)
 	    return 0;
+	{
+	    size_t scount;
+	    if (psh_slab_count(pm, &scount)) {
+		*out = (zlong)scount;
+		return 1;
+	    }
+	}
 	*out = pm->u.arr ? (zlong)(array_length_owned(pm) ?
 				   array_length_full(pm, pm->u.arr) :
 				   arrlen(pm->u.arr)) : 0;
@@ -3899,6 +6500,7 @@ psh_fast_param_elem(Param pm, zlong idx, const char **val_out, size_t *len_out)
 	int owned;
 	if (pm->gsu.a != &stdarray_gsu)
 	    return 0;
+	psh_num_arr_flush(pm);
 	owned = array_length_owned(pm);
 	arr = pm->u.arr;
 	if (idx > 0) {
@@ -4270,12 +6872,28 @@ psh_fast_arr_revsearch_class(Param pm, zlong beg, const uint64_t mask[2],
 {
     char **arr, **p;
     zlong r;
+    const char *slab;
+    size_t scount;
 
     if (beg < 0 || isset(KSHARRAYS) ||
 	PM_TYPE(pm->node.flags) != PM_ARRAY ||
 	pm->gsu.a != &stdarray_gsu)
 	return 0;
 
+    if (psh_slab_get_ascii_raw(pm, &slab, &scount)) {
+	size_t idx = ((size_t)beg < scount) ? (size_t)beg : scount;
+	for (; idx < scount; idx++) {
+	    unsigned char c0 = (unsigned char)slab[idx << 1];
+	    if ((mask[c0 >> 6] >> (c0 & 63)) & 1ULL) {
+		*res_out = (zlong)idx + 1;
+		return 1;
+	    }
+	}
+	*res_out = (zlong)scount + 1;
+	return 1;
+    }
+
+    psh_num_arr_flush(pm);
     arr = pm->u.arr;
     if (!arr || !*arr) {
 	*res_out = 1;
@@ -4317,12 +6935,28 @@ psh_fast_arr_revsearch_lit(Param pm, zlong beg, const char *needle,
 {
     char **arr, **p;
     zlong r;
+    const char *slab;
+    size_t scount;
 
     if (beg < 0 || isset(KSHARRAYS) ||
 	PM_TYPE(pm->node.flags) != PM_ARRAY ||
 	pm->gsu.a != &stdarray_gsu)
 	return 0;
 
+    if (nlen == 1 && psh_slab_get_ascii_raw(pm, &slab, &scount)) {
+	char c0 = needle[0];
+	size_t idx = ((size_t)beg < scount) ? (size_t)beg : scount;
+	for (; idx < scount; idx++) {
+	    if (slab[idx << 1] == c0) {
+		*res_out = (zlong)idx + 1;
+		return 1;
+	    }
+	}
+	*res_out = (zlong)scount + 1;
+	return 1;
+    }
+
+    psh_num_arr_flush(pm);
     arr = pm->u.arr;
     if (!arr || !*arr) {
 	*res_out = 1;
@@ -4378,12 +7012,49 @@ psh_fast_arr_join_prep(Param pm, int has_slice, zlong idx1, zlong idx2,
     char **arr;
     zlong alen, s0, e0, k;
     size_t total = 0;
+    const char *slab;
+    size_t scount;
 
     if (isset(KSHARRAYS) ||
 	PM_TYPE(pm->node.flags) != PM_ARRAY ||
 	pm->gsu.a != &stdarray_gsu)
 	return 0;
 
+    if (psh_slab_get_ascii_raw(pm, &slab, &scount)) {
+	alen = (zlong)scount;
+	if (alen == 0) {
+	    *arr_out = pm->u.arr;
+	    *s0_out = 1;
+	    *e0_out = 0;
+	    *len_out = 0;
+	    return 1;
+	}
+	if (!has_slice) {
+	    s0 = 0;
+	    e0 = alen - 1;
+	} else {
+	    if (idx1 == 0 || idx2 == 0)
+		return 0;
+	    s0 = (idx1 < 0) ? (alen + idx1) : (idx1 - 1);
+	    e0 = (idx2 < 0) ? (alen + idx2) : (idx2 - 1);
+	    if (e0 >= alen)
+		e0 = alen - 1;
+	}
+	if (s0 < 0 || s0 >= alen || e0 < 0 || s0 > e0) {
+	    *arr_out = pm->u.arr;
+	    *s0_out = 1;
+	    *e0_out = 0;
+	    *len_out = 0;
+	    return 1;
+	}
+	*arr_out = pm->u.arr;
+	*s0_out = s0;
+	*e0_out = e0;
+	*len_out = (size_t)(e0 - s0 + 1);
+	return 1;
+    }
+
+    psh_num_arr_flush(pm);
     arr = pm->u.arr;
     if (!arr || !*arr) {
 	*arr_out = arr;
@@ -6202,14 +8873,19 @@ setarrvalue_len(Value v, char **val, int pre_assignment_length)
 	     v->pm->node.nam);
 	return;
     } else {
-	int cache_length = queue_signal_level() && array_length_owned(v->pm) &&
-	    !(v->pm->node.flags & PM_UNIQUE);
-	char **const old = getarrayreadonly(v->pm);
+	int cache_length;
+	char **old;
 	char **new;
 	char **p, **q, **r; /* index variables */
 	const int value_length = arrlen(val);
 	int post_assignment_length;
 	int i;
+
+	psh_slab_materialize(v->pm);
+	psh_num_arr_flush_and_drop(v->pm);
+	cache_length = queue_signal_level() && array_length_owned(v->pm) &&
+	    !(v->pm->node.flags & PM_UNIQUE);
+	old = getarrayreadonly(v->pm);
 
 	/* For a size-preserving replacement at nonnegative indices, it is
 	 * enough to check that the old array reaches the end of the slice.
@@ -6518,6 +9194,9 @@ shiftownedarray(char *name, int back)
 	!array_length_owned(pm) || !(old = pm->u.arr) || !*old)
 	return 0;
 
+    psh_slab_materialize(pm);
+    psh_num_arr_flush_and_drop(pm);
+    old = pm->u.arr;
     length = arrlen(old);
     kept = zalloc(length * sizeof(*kept));
     if (back) {
@@ -7629,6 +10308,8 @@ strsetfn(Param pm, char *x)
 mod_export char **
 arrgetfn(Param pm)
 {
+    psh_slab_materialize(pm);
+    psh_num_arr_flush_and_drop(pm);
     pm->node.flags |= PM_ARRAY_EXPOSED;
     psh_invalidate_elem_caps_for(pm);
     return pm->u.arr ? pm->u.arr : &nullarray;
@@ -7641,10 +10322,13 @@ mod_export void
 arrsetfn(Param pm, char **x)
 {
     invalidate_array_length(pm);
+    psh_num_arr_discard(pm);
     if (!x || (pm->u.arr && pm->u.arr != x))
 	pm->node.flags &= ~PM_ARRAY_EXPOSED;
-    if (pm->u.arr && pm->u.arr != x)
-	freearray(pm->u.arr);
+    if (pm->u.arr && pm->u.arr != x) {
+	if (!psh_slab_free_arr(pm, pm->u.arr))
+	    freearray(pm->u.arr);
+    }
     if (pm->node.flags & PM_UNIQUE)
 	uniqarray(x);
     pm->u.arr = x;
@@ -10003,8 +12687,12 @@ freeparamnode(HashNode hn)
      * a parameter is going out of scope.  It's not clear which
      * of these applies here, but passing 1 has always worked.
      */
-    if (delunset)
+    if (delunset) {
 	pm->gsu.s->unsetfn(pm, 1);
+    } else {
+	psh_slab_materialize(pm);
+	psh_num_arr_flush_and_drop(pm);
+    }
     zsfree(pm->node.nam);
     /* If this variable was tied by the user, ename was ztrdup'd */
     if (!(pm->node.flags & PM_SPECIAL))

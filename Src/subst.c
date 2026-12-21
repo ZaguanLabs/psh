@@ -471,23 +471,37 @@ subst_is_glob_meta(unsigned char c)
     }
 }
 
-/* Fast path for ${(j::)arr} and ${(j::)arr[e1,e2]}. */
+/* Fast path for ${(j:SEP:)arr} and ${(j:SEP:)arr[e1,e2]} (0 <= seplen <= 16). */
 PSH_NOINLINE int
 try_simple_arr_join(LinkList l, LinkNode n, char **str, int qt, char *s)
 {
-    const char *idbeg;
+    const char *idbeg, *sep;
     unsigned hv = 0;
-    size_t idlen, vlen = 0, pl, sl;
+    size_t idlen, seplen, vlen = 0, jlen, pl, sl;
     Param pm;
     int has_slice = 0;
     zlong idx1 = 0, idx2 = 0, s0 = 1, e0 = 0, k;
     char **arr = NULL;
     char *aptr = *str, *fstr, *ostr, *y, *dst;
 
-    if (s[1] != 'j' || s[2] != ':' || s[3] != ':' ||
-	(s[4] != ')' && s[4] != Outpar))
+    if (s[1] != 'j' || s[2] != ':')
 	return 0;
-    s += 5;
+    {
+	char *sp = s + 3;
+	sep = sp;
+	while (*sp && *sp != ':') {
+	    unsigned char uc = (unsigned char)*sp;
+	    if (uc < 0x20 || uc >= 0x7f || uc == '\\' || uc == '$' ||
+		uc == '`' || uc == '\'' || uc == '"' ||
+		(size_t)(sp - sep) >= 16)
+		return 0;
+	    sp++;
+	}
+	if (*sp != ':' || (sp[1] != ')' && sp[1] != Outpar))
+	    return 0;
+	seplen = (size_t)(sp - sep);
+	s = sp + 2;
+    }
 
     if (!((unsigned char)*s <= 0x7f &&
 	  (typtab[(unsigned char)*s] & IIDENT) && !idigit(*s)))
@@ -530,33 +544,73 @@ try_simple_arr_join(LinkList l, LinkNode n, char **str, int qt, char *s)
     ostr = (char *)getdata(n);
     pl = (size_t)(aptr - ostr);
     sl = !fstr[0] ? 0 : (!fstr[1] ? 1 : strlen(fstr));
+    jlen = vlen + ((seplen && s0 < e0) ? (size_t)(e0 - s0) * seplen : 0);
 
-    if (!pl && !sl && qt && !vlen) {
+    if (!pl && !sl && qt && !jlen) {
 	y = dupstring(nulstring);
 	setdata(n, (void *)y);
 	*str = y + 1;
 	return 1;
     }
 
-    y = (char *)zhalloc(pl + vlen + sl + 1);
+    y = (char *)zhalloc(pl + jlen + sl + 1);
     if (pl)
 	memcpy(y, ostr, pl);
     dst = y + pl;
-    for (k = s0; k <= e0; k++) {
-	const char *e = arr[k];
-	if (e[0]) {
-	    if (!e[1]) {
-		*dst++ = e[0];
+    {
+	const char *slab;
+	size_t scount;
+	if (s0 <= e0 && psh_slab_get_ascii_raw(pm, &slab, &scount)) {
+	    const char *sp = slab + ((size_t)s0 << 1);
+	    if (!seplen) {
+		for (k = s0; k <= e0; k++) {
+		    *dst++ = *sp;
+		    sp += 2;
+		}
+	    } else if (seplen == 1) {
+		char sc = sep[0];
+		for (k = s0; k <= e0; k++) {
+		    if (k > s0)
+			*dst++ = sc;
+		    *dst++ = *sp;
+		    sp += 2;
+		}
 	    } else {
-		size_t el = strlen(e);
-		memcpy(dst, e, el);
-		dst += el;
+		for (k = s0; k <= e0; k++) {
+		    if (k > s0) {
+			memcpy(dst, sep, seplen);
+			dst += seplen;
+		    }
+		    *dst++ = *sp;
+		    sp += 2;
+		}
+	    }
+	} else {
+	    for (k = s0; k <= e0; k++) {
+		const char *e = arr[k];
+		if (seplen && k > s0) {
+		    if (seplen == 1)
+			*dst++ = sep[0];
+		    else {
+			memcpy(dst, sep, seplen);
+			dst += seplen;
+		    }
+		}
+		if (e[0]) {
+		    if (!e[1]) {
+			*dst++ = e[0];
+		    } else {
+			size_t el = strlen(e);
+			memcpy(dst, e, el);
+			dst += el;
+		    }
+		}
 	    }
 	}
     }
     memcpy(dst, fstr, sl + 1);
     setdata(n, (void *)y);
-    *str = y + pl + vlen + (sl == 1 && fstr[0] == Dnull ? 1 : 0);
+    *str = y + pl + jlen + (sl == 1 && fstr[0] == Dnull ? 1 : 0);
     return 1;
 }
 
@@ -960,6 +1014,71 @@ subst_parse_hash_key(char *sub, char close_br, char keybuf[256],
     return 1;
 }
 
+/* Recognize ##[[:space:]]# (dir=1) or %%[[:space:]]# (dir=2) immediately
+ * followed by Outbrace under EXTENDEDGLOB. Returns dir or 0. */
+static inline int
+subst_parse_trim_space(char *s, char **fstr_out)
+{
+    int dir = 0;
+    if (!isset(EXTENDEDGLOB) || zpc_disables[ZPC_INBRACK] ||
+	zpc_disables[ZPC_HASH])
+	return 0;
+    if ((s[0] == Pound || s[0] == '#') && (s[1] == Pound || s[1] == '#'))
+	dir = 1;
+    else if (s[0] == '%' && s[1] == '%')
+	dir = 2;
+    else
+	return 0;
+    s += 2;
+    if ((s[0] == Inbrack || s[0] == '[') &&
+	(s[1] == Inbrack || s[1] == '[') &&
+	s[2] == ':' && s[3] == 's' && s[4] == 'p' && s[5] == 'a' &&
+	s[6] == 'c' && s[7] == 'e' && s[8] == ':' &&
+	(s[9] == Outbrack || s[9] == ']') &&
+	(s[10] == Outbrack || s[10] == ']') &&
+	(s[11] == Pound || s[11] == '#') &&
+	s[12] == Outbrace) {
+	*fstr_out = s + 13;
+	return dir;
+    }
+    return 0;
+}
+
+static inline int
+subst_apply_ascii_trim(const char **val_io, size_t *len_io, int dir)
+{
+    const char *v = *val_io;
+    size_t l = *len_io;
+    if (dir == 1) {
+	while (l > 0) {
+	    unsigned char c = (unsigned char)*v;
+	    if (c == ' ' || c == '\t' || c == '\n' ||
+		c == '\r' || c == '\v' || c == '\f') {
+		v++; l--;
+	    } else if (c >= 0x80) {
+		return 0; /* possible multibyte space -> fallback */
+	    } else {
+		break;
+	    }
+	}
+    } else {
+	while (l > 0) {
+	    unsigned char c = (unsigned char)v[l - 1];
+	    if (c == ' ' || c == '\t' || c == '\n' ||
+		c == '\r' || c == '\v' || c == '\f') {
+		l--;
+	    } else if (c >= 0x80) {
+		return 0; /* possible multibyte space -> fallback */
+	    } else {
+		break;
+	    }
+	}
+    }
+    *val_io = v;
+    *len_io = l;
+    return 1;
+}
+
 static int
 try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 {
@@ -1087,7 +1206,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	}
     } else if ((unsigned char)(*s - '1') <= 8U) {
 	int ppar = *s - '0';
-	int i, has_def = 0, is_plus = 0, colon = 0;
+	int i, has_def = 0, is_plus = 0, colon = 0, trim_dir = 0;
 	const char *def = NULL;
 	size_t deflen = 0;
 	char next = s[1];
@@ -1098,6 +1217,8 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	    } else if (subst_parse_simple_default(s + 1, &is_plus, &colon,
 						  &def, &deflen, &fstr)) {
 		has_def = 1;
+	    } else if ((trim_dir = subst_parse_trim_space(s + 1, &fstr))) {
+		/* handled after value retrieval */
 	    } else {
 		return 0;
 	    }
@@ -1116,6 +1237,8 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	if (i == ppar) {
 	    val = pparams[ppar - 1];
 	    vlen = strlen(val);
+	    if (trim_dir && !subst_apply_ascii_trim(&val, &vlen, trim_dir))
+		return 0;
 	    if (has_def) {
 		int is_empty = (colon && vlen == 0);
 		if (is_plus) {
@@ -1348,7 +1471,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 		    vlen = (size_t)sublen;
 	    }
 	} else {
-	    int has_def = 0, is_plus = 0, colon = 0;
+	    int has_def = 0, is_plus = 0, colon = 0, trim_dir = 0;
 	    const char *def = NULL;
 	    size_t deflen = 0;
 
@@ -1358,6 +1481,8 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 		} else if (subst_parse_simple_default(s, &is_plus, &colon,
 						      &def, &deflen, &fstr)) {
 		    has_def = 1;
+		} else if ((trim_dir = subst_parse_trim_space(s, &fstr))) {
+		    /* handled after value retrieval */
 		} else {
 		    return 0;
 		}
@@ -1371,7 +1496,7 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 	    }
 	    pm = subst_lookup_param(idbeg, idlen, hv);
 	    if (!pm || (pm->node.flags & PM_UNSET)) {
-		if (!has_def ||
+		if (trim_dir || !has_def ||
 		    (pm && (pm->node.flags & (PM_AUTOLOAD|PM_SPECIAL))))
 		    return 0;
 		if (is_plus) {
@@ -1393,9 +1518,11 @@ try_simple_paramsubst(LinkList l, LinkNode n, char **str, int qt, int pf_flags)
 			return 0;
 		    val = pm->u.str ? pm->u.str : "";
 		    vlen = strlen(val);
+		    if (trim_dir && !subst_apply_ascii_trim(&val, &vlen, trim_dir))
+			return 0;
 		    break;
 		case PM_INTEGER:
-		    if (pm->gsu.i != &stdinteger_gsu ||
+		    if (trim_dir || pm->gsu.i != &stdinteger_gsu ||
 			(pm->base != 0 && pm->base != 10 && pm->base != -10))
 			return 0;
 		    val = subst_format_zlong(pm->u.val,
