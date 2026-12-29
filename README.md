@@ -1,6 +1,6 @@
 # psh — Performance SHell
 
-**psh 1.0.0-rc14**, based on Zsh 5.9.2, is an experimental performance fork.
+**psh 1.0.0**, based on Zsh 5.9.2, is a performance fork of Zsh.
 Performance takes priority, with broad Zsh compatibility and documented breaking
 changes allowed where their benefits justify them. **Oh My Zsh must work
 unchanged.** Universal drop-in compatibility is not promised; undocumented or
@@ -14,6 +14,16 @@ Measurements include gains and regressions.
 The author's Zsh projects are the primary customer workloads. Their profiles
 guide optimization priorities; project kernels and controls accompany focused
 shell benchmarks.
+
+**1.0.0** is the first stable release, promoted directly from `v1.0.0-rc14`
+after over a week of daily soak testing with zero regressions, bugs, or faults —
+combining the Waves A–C2 x86-64 hot-loop and whole-function JITs (**57.32×**
+geomean speedup across all 14 customer workloads and **50.77×** across all 18
+benchmarks over stock Zsh 5.9.2), strictly `libc.so.6`-only `bin/psh`
+(**0.417 ms** / **81 syscalls** cold startup), full ELF hardening, bundled
+`pshd` Protocol v5 runtime, opt-in native `psh/*` modules, seven companion
+projects, and 100% unchanged Oh My Zsh compatibility.
+[1.0.0 release notes](Releases/1.0.0.md)
 
 rc14 delivers four compiler-grade execution waves (**Waves A, B, C1, and C2**):
 fast-path `emulate -L`/locals/substitutions, typed numeric array shadow views, a
@@ -98,7 +108,7 @@ git clone --recurse-submodules git@github.com:ZaguanLabs/psh.git
 cd psh
 python3 Perf/build.py
 ./psh --version
-# psh 1.0.0-rc14 (zsh 5.9.2)
+# psh 1.0.0 (zsh 5.9.2)
 ./psh -dfc 'print -r -- "$ZSH_VERSION"'
 # 5.9.2
 ```

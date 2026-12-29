@@ -1,4 +1,4 @@
-# Compatibility policy for psh 1.0.0-rc14
+# Compatibility policy for psh 1.0.0
 
 psh aims for meaningful performance gains on **Zsh 5.9.2** while preserving
 existing behavior by default. Existing scripts working unchanged is the normal
@@ -401,7 +401,7 @@ controls introduce no installed language, module or ownership difference.
 
 | Surface | Difference and practical consequence |
 | --- | --- |
-| Program identity | Version/help text identifies psh; `psh --version` reports `psh 1.0.0-rc14 (zsh 5.9.2)`. Built-in diagnostic and prompt prefixes use `psh:` when invoked as `psh` (including `psh-*` and `rpsh`, covering `-c`, stdin/interactive errors, `SPROMPT`, `PRINTEXITVALUE`, `IGNOREEOF`, `rm *`, completion listing, and job status messages), while invoking the binary as `zsh` or under `sh`/`ksh`/`csh` `ARGV0` emulation retains upstream `zsh:`. Tools parsing the old `zsh --version` format need to use `$ZSH_VERSION` or `psh-config --zsh-version`. |
+| Program identity | Version/help text identifies psh; `psh --version` reports `psh 1.0.0 (zsh 5.9.2)`. Built-in diagnostic and prompt prefixes use `psh:` when invoked as `psh` (including `psh-*` and `rpsh`, covering `-c`, stdin/interactive errors, `SPROMPT`, `PRINTEXITVALUE`, `IGNOREEOF`, `rm *`, completion listing, and job status messages), while invoking the binary as `zsh` or under `sh`/`ksh`/`csh` `ARGV0` emulation retains upstream `zsh:`. Tools parsing the old `zsh --version` format need to use `$ZSH_VERSION` or `psh-config --zsh-version`. |
 | Language identity | `$ZSH_VERSION` remains `5.9.2`. There is no new reserved `PSH_VERSION` shell parameter. Project versioning does not replace the upstream version used by scripts and module paths. |
 | Global startup | Global startup files live under `/usr/local/psh/etc`, separately from the system Zsh configuration. Personal `.zshenv`, `.zshrc`, `.zprofile`, `.zlogin` and `.zlogout` names retain their meaning. A setup depending on system global startup content may need equivalent psh configuration. |
 | Functions and modules | Default paths are private, versioned psh paths. Bundled stock modules keep their `zsh/*` names and base version. The six added packages provide additional autoload names. Inherited `FPATH`, and user assignments to `fpath` or `module_path`, retain their usual effects. |
@@ -515,18 +515,17 @@ If that removes the problem, include the minimal necessary setup. Do not post
 credentials or an entire private startup configuration. A working Zsh script
 that fails under psh deserves investigation even when every existing test passes.
 
-## RC and promotion policy
+## Release and promotion policy
 
-Public rc0 is released; this branch prepares `1.0.0-rc1`. Source commit, build
-digest and binary hashes distinguish development iterations. The initial private
-tag/draft is retained at `archive/private-v1.0.0-rc0`, and the public rc0 tag and
-assets remain immutable. Earlier source artifacts and installed builds are
-historical checkpoints. Each public tag, `SOURCE-INFO.json` and attached archive must identify
-the same source commit. Public release tags and source archives are immutable;
-fixes after public release get a new candidate/version. Wider
-testing and reported regressions inform promotion to 1.0.0. The RC label is not
-a claim that compatibility review is complete. Existing private releases remain
-available for rollback without changing the account login shell or stable Zsh.
+`1.0.0` is promoted directly from `v1.0.0-rc14` after over a week of clean soak
+testing. Source commit, build digest and binary hashes distinguish iterations.
+The initial private tag/draft is retained at `archive/private-v1.0.0-rc0`, and
+all published `v1.0.0-rc0`–`v1.0.0-rc14` and `v1.0.0` tags and source archives
+remain immutable. Earlier source artifacts and installed builds are historical
+checkpoints. Each public tag, `SOURCE-INFO.json` and attached archive must
+identify the same source commit. Fixes after a public release get a new version.
+Existing installed releases remain available for rollback without changing the
+account login shell or stable Zsh.
 
 ## Unreleased interactive memory reclamation
 

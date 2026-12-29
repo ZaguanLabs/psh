@@ -4,11 +4,11 @@ A Zsh 5.9.2 performance fork for people who do substantial work inside the shell
 
 psh grew out of Zsh applications: editors, chat clients, terminal interfaces and
 graphics experiments. It targets repeated interpreter work in those programs
-while preserving existing Zsh behavior by default. The current release candidate
-is **1.0.0-rc14**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
+while preserving existing Zsh behavior by default. The current stable release
+is **1.0.0**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/json`,
 `psh/toml`, `psh/sqlite`, `psh/util`, and `psh/prof` modules, and seven companion projects.
 
-[Release notes](../Releases/1.0.0-rc14.md) ·
+[Release notes](../Releases/1.0.0.md) ·
 [Compatibility](../COMPATIBILITY.md) ·
 [Installation](../Packaging/README.md) ·
 [Pshd runtime](../Pshd/README.md) ·
@@ -16,14 +16,14 @@ is **1.0.0-rc14**, with bundled `pshd` (`psh/pshd`, protocol v5), opt-in `psh/js
 
 ## Try the source release
 
-Download the attached `psh-1.0.0-rc14.tar.xz` from
+Download the attached `psh-1.0.0.tar.xz` from
 [Releases](https://github.com/ZaguanLabs/psh/releases). It includes the verified
 upstream sources and inlined submodules needed by the build tools, so no Git
 checkout is required.
 
 ```sh
-tar -xf psh-1.0.0-rc14.tar.xz
-cd psh-1.0.0-rc14
+tar -xf psh-1.0.0.tar.xz
+cd psh-1.0.0
 python3 Perf/build.py --which candidate --profile release
 ./psh --version
 ./psh -f
@@ -38,6 +38,17 @@ The complete [installation guide](../Packaging/README.md) covers dependencies,
 native modules, verification, isolated paths and rollback. The packaged release
 is currently validated on Mageia Linux x86-64, with startup integration also tested on
 AlmaLinux. Other platforms are experimental.
+
+## New in 1.0.0
+
+**psh 1.0.0** is promoted directly from `v1.0.0-rc14` after over a week of daily
+soak testing with zero regressions, bugs, or faults — delivering **57.32×**
+geometric-mean speedup across all 14 customer workloads (**20.90×–172.67×**;
+**50.77×** across all 18 benchmarks) over stock Zsh 5.9.2, strictly
+`libc.so.6`-only `bin/psh` (`0.417 ms` / `81` syscalls cold startup), bundled
+`pshd` Protocol v5 runtime, opt-in `psh/{json,toml,sqlite,util,prof}` modules,
+seven companion projects, and 100% unchanged Oh My Zsh compatibility.
+[1.0.0 release notes](../Releases/1.0.0.md)
 
 ## New in rc14
 
@@ -202,7 +213,7 @@ Read [the compatibility policy](../COMPATIBILITY.md) before adopting psh,
 especially for native modules. **Universal drop-in compatibility is not claimed.**
 Unexpected script failures and memory-safety problems are bugs.
 
-## Help test rc14
+## Feedback and bug reports
 
 Try your real scripts and interactive setup. Report differences from Zsh at the
 [issue tracker](https://github.com/ZaguanLabs/psh/issues), with a minimal example,

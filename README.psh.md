@@ -1,5 +1,13 @@
 # psh — Performance SHell
 
+psh **1.0.0** is the first stable release, promoted directly from `v1.0.0-rc14`
+with zero code changes after over a week of clean daily soak testing — combining
+Waves A–C2 x86-64 JIT execution (**57.32×** geomean over stock Zsh 5.9.2 across
+14 customer workloads), strictly `libc.so.6`-only `bin/psh`, bundled `pshd`
+Protocol v5 runtime, opt-in `psh/*` native modules, seven companion projects,
+and 100% unchanged Oh My Zsh compatibility.
+[1.0.0 release notes](Releases/1.0.0.md)
+
 psh **1.0.0-rc14** delivers four compiler-grade execution waves (**Waves A, B,
 C1, and C2**) — fast-path `emulate -L`/locals/substitutions, typed numeric array
 shadow views, a zero-dependency x86-64 hot-loop JIT (`Src/psh_x64.h`,
@@ -76,7 +84,7 @@ updated ZaguanLabs Git submodules. See the [project overview](.github/README.md)
 and [rc5 release notes](Releases/1.0.0-rc5.md). This file retains the detailed
 development history.
 
-psh 1.0.0-rc14 pursues meaningful performance gains on Zsh 5.9.2 while preserving
+psh 1.0.0 pursues meaningful performance gains on Zsh 5.9.2 while preserving
 existing behavior by default. Limited, deliberate differences need substantial
 measured benefit, understood consequences and a documented migration or fallback.
 **Oh My Zsh must work unchanged**, including
